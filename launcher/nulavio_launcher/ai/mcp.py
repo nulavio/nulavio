@@ -40,6 +40,10 @@ BACKLOG = MAX_LINE  # bytes of answers to the client's own messages (ping, error
 QUEUED_CALLS = 64  # tool calls that may wait behind the one in progress (#1036)
 QUEUED_BYTES = MAX_LINE  # bytes of the lines that carried them; one call alone always queues, however large (#1036)
 BUSY = -32000  # JSON-RPC's implementation-defined server error: a tool call refused because too many wait (#1036)
+CALL_WAIT = 30.0  # seconds the end of the session waits for the call in progress before it closes the engines (#646)
+# Seconds it then waits again for that call, which sees the end (an engine start gives up and stops what it launched,
+# Workspace.start) and cleans up before the process may exit (#864).
+AFTER_END = 5.0
 SERVER_INFO = {"name": "nulavio", "title": "Nulavio AI Bridge", "version": __version__}
 INSTRUCTIONS = (
     "Tools to drive the user's Nulavio AI Workspace: an isolated browser profile for this agent. "
@@ -121,8 +125,10 @@ class Server:
         """End the session once: from serve() when the reader stops, or from the writer when stdout closed while the
         reader may wait in readline for a line that never comes. Every call is cancelled, so one waiting for the
         person's answer is denied at once and its request removed, and one still queued never starts. A call still
-        running after the wait starts no engine (Bridge.end). The server's own state comes first: the worker may take
-        the next job before the sweep reaches its event."""
+        running after the wait starts no engine (Bridge.end), and one still starting an engine gives up and stops it:
+        Bridge.end returns only once an engine such a start is stopping has exited (Workspace.stop_engine), and the end
+        then waits a little longer for that call to finish (AFTER_END, #864). The server's own state comes first: the
+        worker may take the next job before the sweep reaches its event."""
         with self._end_lock:
             if self._ended:
                 return
@@ -135,8 +141,10 @@ class Server:
                     self._jobs.append(None)
                     self._job_ready.notify()
                 if self._worker.ident is not None:
-                    self._worker.join(timeout=30)
+                    self._worker.join(timeout=CALL_WAIT)
                 self.bridge.end()
+                if self._worker.ident is not None:
+                    self._worker.join(timeout=AFTER_END)
             except Exception as exc:
                 self._end_error = exc  # serve() raises it, also when the writer ran the end: the CLI sees the failure
         if self._why is not None:
@@ -308,7 +316,8 @@ class Server:
                 return
             if request_id in self._cancels:
                 # Ids are unique among a client's requests in progress: a second one would take the first call's cancel
-                # away from notifications/cancelled and from the end of stdin (#646).
+                # away from notifications/cancelled and from the end of stdin (#646). A call is in progress here until
+                # it has its result: its id is free before that result is written (#887).
                 self._error(request_id, -32600, "a request with this id is still in progress")
                 return
             # The calls waiting behind the one in progress are bounded by count and by bytes; past either limit the call
@@ -321,7 +330,7 @@ class Server:
                 if not busy:
                     self._queued += 1
                     self._queued_bytes += size
-                    self._cancels[request_id] = cancel  # before the worker can see the call, whose end removes it
+                    self._cancels[request_id] = cancel  # before the worker can see the call, which frees the id
                     self._jobs.append((request_id, name, arguments, cancel, modern, size))
                     self._job_ready.notify()
             if busy:  # answered outside the lock: an answer may end the session (_went_away)
@@ -341,6 +350,7 @@ class Server:
                 request_id, name, arguments, cancel, modern, size = job
                 self._queued -= 1  # taken: no longer waiting, also when it was cancelled and never starts
                 self._queued_bytes -= size
+            freed = False
             try:
                 if cancel.is_set() or self._gone.is_set():
                     continue  # cancelled before it started, or its client went away: no response, as the spec requires
@@ -350,10 +360,17 @@ class Server:
                     log(f"nulavio-ai: tool {name} failed: {type(exc).__name__}")
                     result = {"content": [{"type": "text", "text": f"Internal error in {name}"}], "isError": True}
                 if not cancel.is_set() and not self._gone.is_set():
+                    # The id is free once the call has its result, before the result can reach the client: one that
+                    # sends a new call with the same id as soon as it has read the answer is not refused (#887). From
+                    # here a notifications/cancelled for this id no longer reaches the call, whose result is complete;
+                    # the end of the session still drops it while it waits for the writer (_gone).
+                    self._cancels.pop(request_id, None)
+                    freed = True
                     written = self._result(request_id, result, modern, cancel)
                     # The next call starts once this result is written, as when the worker wrote it itself: a client
                     # that does not read gets no more results piling up in memory. The end of stdin stops the wait.
                     while written is not None and not written.wait(0.1) and not self._gone.is_set():
                         pass
             finally:
-                self._cancels.pop(request_id, None)
+                if not freed:  # once freed, the id may already be a new call's: its cancel stays
+                    self._cancels.pop(request_id, None)

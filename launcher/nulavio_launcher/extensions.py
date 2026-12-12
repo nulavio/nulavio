@@ -177,7 +177,13 @@ def installed_in_profile(profile_dir: Path) -> list[dict]:
     profile_dir = Path(profile_dir)
     found: dict[str, dict] = {}
     registry = profile_dir / "extensions.json"
-    if registry.exists():
+    try:
+        there = registry.exists()
+    except OSError:
+        # Python 3.12 raises PermissionError in a folder that cannot be entered (mode 0600 or 0400), where later
+        # Pythons return False (#1293): such a folder is read as an unreadable registry, and nothing raises.
+        there = False
+    if there:
         try:
             data = json.loads(paths.read_private_file(registry).decode("utf-8"))
         except (OSError, ValueError, RecursionError, paths.UnsafePathError):  # RecursionError: nested too deep
@@ -211,21 +217,24 @@ def installed_in_profile(profile_dir: Path) -> list[dict]:
                 "awaiting_approval": bool(addon.get("userDisabled")) and not addon.get("seen", True),
             }
     ext_dir = profile_dir / "extensions"
-    if ext_dir.is_dir():
-        for xpi in sorted(ext_dir.glob("*.xpi")):
-            ext_id = xpi.name[: -len(".xpi")]
-            if ext_id.startswith("langpack-"):
-                continue  # language packs are engine resources, not extensions
-            found.setdefault(
-                ext_id,
-                {
-                    "id": ext_id,
-                    "name": ext_id,
-                    "version": None,
-                    "malformed": False,
-                    "active": None,
-                    "registered": False,
-                    "awaiting_approval": False,
-                },
-            )
+    try:
+        waiting = sorted(ext_dir.glob("*.xpi")) if ext_dir.is_dir() else []
+    except OSError:  # is_dir() raises there as exists() does (#1293): nothing is seen waiting
+        waiting = []
+    for xpi in waiting:
+        ext_id = xpi.name[: -len(".xpi")]
+        if ext_id.startswith("langpack-"):
+            continue  # language packs are engine resources, not extensions
+        found.setdefault(
+            ext_id,
+            {
+                "id": ext_id,
+                "name": ext_id,
+                "version": None,
+                "malformed": False,
+                "active": None,
+                "registered": False,
+                "awaiting_approval": False,
+            },
+        )
     return sorted(found.values(), key=lambda item: item["id"])

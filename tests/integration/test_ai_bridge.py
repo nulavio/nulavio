@@ -17,7 +17,6 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from contextlib import closing
@@ -25,19 +24,20 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import engine_port
 import harness
 from mcp_client import McpClient
 from test_window_band import BAND_PROBE, assert_band
 
 from nulavio_launcher import engine as engine_mod
-from nulavio_launcher import guard
+from nulavio_launcher import guard, prefs
 from nulavio_launcher.ai import audit, policy, registry, tools, workspace
 from nulavio_launcher.ai.bidi import Bidi, script_result
 from nulavio_launcher.vault import sodium, storage
 from nulavio_launcher.vault.core import Vault
 
 
-# Quick actions an agent's window withholds by the nulavio.ai.workspace pref alone (#639): an ordinary one offers them.
+# Quick actions an agent's window withholds (#639): an ordinary one offers them, also with a killed bridge's mark (#827).
 ORDINARY_QUICK_ACTIONS = ["nulavio-assistant", "nulavio-settings", "nulavio-immersive"]
 
 
@@ -56,6 +56,33 @@ def engine_processes(marker: str) -> list[int]:
             except OSError:
                 pass
     return pids
+
+
+def shutdown_state(pid: int, bidi: Bidi, profile: Path, since: float) -> str:
+    """What an engine asked to close was still doing (#1314): its processes (the engine leads its own process group),
+    the main one's threads by name, the BiDi connection and the profile's lock and prefs.js."""
+    lines = [f"{time.monotonic() - since:.1f} s after browser.close, BiDi connection closed: {bidi.disconnected}"]
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+            state, _, group = stat[stat.rindex(")") + 2 :].split()[:3]
+            if int(group) != pid:
+                continue
+            args = (entry / "cmdline").read_bytes().split(b"\0")
+            kind = "main" if int(entry.name) == pid else (args[-2] if len(args) > 1 else b"?").decode(errors="replace")
+            line = f"pid {entry.name} ({kind}): state {state}, wchan {(entry / 'wchan').read_text() or '-'}"
+            if kind == "main":
+                threads = sorted({(task / "comm").read_text().strip() for task in (entry / "task").iterdir()})
+                line += f", threads {', '.join(threads)}"
+            lines.append(line)
+        except (OSError, ValueError):
+            continue
+    prefs_js = profile / "prefs.js"
+    written = f"{time.time() - prefs_js.stat().st_mtime:.1f} s ago" if prefs_js.exists() else "missing"
+    lines.append(f"profile: lock {(profile / 'lock').is_symlink()}, prefs.js written {written}")
+    return "\n".join(lines)
 
 
 @unittest.skipUnless(harness.engine_available(), "needs a Gecko engine")
@@ -366,6 +393,13 @@ class AiBridgeTest(unittest.TestCase):
 
     def ordinary_window_quick_actions(self, profile_dir: Path) -> dict[str, bool]:
         """Start the profile as the user would (no bridge), and say which Nulavio quick actions it withholds."""
+        return self.ordinary_window(profile_dir)[1]
+
+    def ordinary_window(
+        self, profile_dir: Path, *, marks_left: bool = False
+    ) -> tuple[harness.GeckoProfileSession, dict[str, bool]]:
+        """ordinary_window_quick_actions, with the session, which the test may stop to read what the engine saved.
+        `marks_left`: the profile starts with a killed bridge's marks, which its Shell takes out at its start (#827)."""
         session = harness.GeckoProfileSession()  # only its throwaway HOME and engine environment
         self.addCleanup(session.cleanup)
         harness.GeckoProfileSession.enable_marionette(profile_dir)  # test-only lines, after the checks above
@@ -384,9 +418,14 @@ class AiBridgeTest(unittest.TestCase):
         )
         registered = actions + "return arguments[0].every(a => Q.getAction(a));"
         self.assertTrue(harness.wait_until(lambda: m.chrome(registered, [ORDINARY_QUICK_ACTIONS]), 30))
-        self.assertEqual(m.chrome("return Services.prefs.getStringPref('nulavio.ai.workspace', '');"), "")
+        workspace_pref = "return Services.prefs.getStringPref('nulavio.ai.workspace', '');"
+        if not marks_left:
+            self.assertEqual(m.chrome(workspace_pref), "")
         withheld = m.chrome(actions + "return arguments[0].map(a => Q.getAction(a).isUnsupported());", [ORDINARY_QUICK_ACTIONS])
-        return dict(zip(ORDINARY_QUICK_ACTIONS, withheld, strict=True))
+        if marks_left:
+            # Read with the mark possibly still there: the quick actions do not wait for the Shell's clean-up.
+            self.assertTrue(harness.wait_until(lambda: m.chrome(workspace_pref) == "", 10))
+        return session, dict(zip(ORDINARY_QUICK_ACTIONS, withheld, strict=True))
 
     def test_18_profiles_the_agent_may_not_use(self):
         agent, env = self.agent("full_control")
@@ -517,8 +556,9 @@ class AiBridgeTest(unittest.TestCase):
         refused(made if made["isError"] else click("Plain"), "The click" if made["isError"] else "An earlier action")
         self.assertFalse(click("Plain")["isError"])  # dropped: the page goes on without them
 
-        # A page that sends a form by itself when it loads: the navigation says so, and the form waits.
-        refused(c.call("tab_new", url=self.fx.url("/agent-autosubmit")), "The navigation")
+        # A page that sends a form by itself when it loads: the refusal says the tab was opened and the navigation
+        # done (#1329), and the form waits.
+        refused(c.call("tab_new", url=self.fx.url("/agent-autosubmit")), "The tab was opened and the navigation")
         time.sleep(1.0)
         self.assertEqual(sent(), [])
         tabs = {entry["tab"]: entry for entry in c.call("tabs_list")["structuredContent"]["tabs"]}
@@ -780,8 +820,7 @@ class AiBridgeTest(unittest.TestCase):
             def log_message(self, *_args):
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.2", 0), Public)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        server = engine_port.serve("127.0.0.2", Public)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         public = f"http://127.0.0.2:{server.server_address[1]}/moved"
@@ -851,8 +890,7 @@ class AiBridgeTest(unittest.TestCase):
             def log_message(self, *_args):
                 pass
 
-        local = http.server.ThreadingHTTPServer(("127.0.0.3", 0), Local)
-        threading.Thread(target=local.serve_forever, daemon=True).start()
+        local = engine_port.serve("127.0.0.3", Local)
         self.addCleanup(local.server_close)
         self.addCleanup(local.shutdown)
         secret = f"http://127.0.0.3:{local.server_address[1]}/secret"
@@ -879,8 +917,8 @@ class AiBridgeTest(unittest.TestCase):
             def log_message(self, *_args):
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.2", 0), Public)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        # Both servers hold their ports from the engine's own listeners, which it refuses to connect to (#1411).
+        server = engine_port.serve("127.0.0.2", Public)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         port = server.server_address[1]
@@ -904,20 +942,22 @@ class AiBridgeTest(unittest.TestCase):
         bridge = tools.Bridge(agent["id"], "s-rebind", approver=registry.Approver(), headless=True)
         self.addCleanup(bridge.close)
         opened = bridge.call("tab_new", {"url": f"http://127.0.0.2:{port}/page"})
-        self.assertFalse(opened["isError"], opened)
+        # The ports go in every message: a refused port (#1411) is then told apart from the engine's other refusals.
+        bidi = getattr(bridge.workspace, "port", None)
+        ports = f"public 127.0.0.2:{port}, local 127.0.0.3:{local.server_address[1]}, the engine's BiDi port {bidi}"
+        self.assertFalse(opened["isError"], f"{opened} ({ports})")
         # Both reports arrive once the page has run. A prompt left waiting would never answer, so a generous wait still
         # tells that apart from a loaded machine (#571: 10 s was too short once, on the shared test machine).
-        self.assertTrue(harness.wait_until(lambda: len(ran) == 2, timeout=45), ran)
-        self.assertEqual(sorted(ran), ["/ran?fetch=refused", "/ran?popup=opened"])
+        self.assertTrue(harness.wait_until(lambda: len(ran) == 2, timeout=45), f"{ran} ({ports})")
+        self.assertEqual(sorted(ran), ["/ran?fetch=refused", "/ran?popup=opened"], ports)
         time.sleep(2)
-        self.assertEqual(hits, [])
+        self.assertEqual(hits, [], ports)
         # The Bridge let 127.0.0.3 through (it read a public address): what refused it was the engine.
         logged = [json.loads(line) for line in audit.audit_path().read_text().splitlines()]
         self.assertEqual([e for e in logged if "127.0.0.3" in str(e.get("target"))], [])
 
     def serve(self, address: str, handler) -> int:
-        server = http.server.ThreadingHTTPServer((address, 0), handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        server = engine_port.serve(address, handler)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server.server_address[1]
@@ -1036,7 +1076,7 @@ class AiBridgeTest(unittest.TestCase):
         url = f"http://127.0.0.4:{self.serve('127.0.0.4', Local)}/asked"
 
         class Once(registry.Approver):
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 return "once"
 
         agent, _ = self.agent("autonomous", local=False)
@@ -1538,6 +1578,108 @@ class AiBridgeTest(unittest.TestCase):
         self.assertEqual(list(folder.iterdir()), [])
         self.assertEqual(self.fx.requests_to("/page/linked"), [])  # the click never happened
         self.assertNotIn("interact", registry.get(agent["id"]).get("session_grants", {}))
+
+    def test_36_profile_window_closes_and_the_bridge_reopens_it(self):
+        agent, _ = self.agent()
+        work = self.home / "user-profiles" / "work"
+        work.mkdir(parents=True)
+        # A profile the user already uses, as Nulavio makes it (baseline.js): Mozilla's own builds ask to be the default
+        # browser from a profile's second start, the reopen here, and that window-modal question blocks new tabs.
+        own_prefs = prefs_lines(
+            {
+                "termsofuse.acceptedVersion": 4,
+                "termsofuse.acceptedDate": "1761436800000",
+                "browser.shell.checkDefaultBrowser": False,
+            }
+        )
+        (work / "user.js").write_text(own_prefs)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(work)}])
+        registry.grant(agent["id"], "multiple_profiles", "allow")
+        bridge = tools.Bridge(agent["id"], "s-close-window", approver=registry.Approver(), headless=True)
+        self.addCleanup(bridge.close)
+
+        workspace_tab = bridge.call("tab_new", {"url": self.fx.url("/page/workspace")})
+        self.assertFalse(workspace_tab["isError"], workspace_tab)
+        args = {"profile": "Trabalho", "url": self.fx.url("/page/profile")}
+        opened = bridge.call("tab_new", args)
+        self.assertFalse(opened["isError"], opened)
+        target = bridge.profiles["Trabalho"]
+        process, bidi = target.process, target.bidi
+        # A clean Gecko shutdown while the MCP session stays up. The Bridge's stop() is not involved yet.
+        bidi.command("browser.close", {}, timeout=10)
+        closed = time.monotonic()
+        # The engine has exited, cleanly (0): the checks of prefs.js below read what it wrote as it closed. Gecko bounds
+        # that itself: a shutdown phase that makes no progress for toolkit.asyncshutdown.crash_timeout (60 s) and its
+        # additional wait (10 s) is crashed by its terminator, a non-zero exit; Marionette's client waits 70 s for a
+        # quit for that reason (DEFAULT_SHUTDOWN_TIMEOUT). 15 s here was once too short on a loaded runner (#1314).
+        # Nothing on this side holds the shutdown up (the remote agent stops without waiting for this connection), and
+        # the engine's output goes nowhere, so a slow exit says how long it took and one that does not end says what
+        # was still running.
+        try:
+            code = process.wait(timeout=70)
+        except subprocess.TimeoutExpired:
+            self.fail(f"the engine did not exit after browser.close: {shutdown_state(process.pid, bidi, work, closed)}")
+        if time.monotonic() - closed > 15:
+            print(f"\ntest_36: the profile's engine took {time.monotonic() - closed:.1f} s to exit", file=sys.stderr)
+        self.assertEqual(code, 0)
+
+        listed = bridge.call("tabs_list", {})
+        self.assertFalse(listed["isError"], listed)
+        tabs = listed["structuredContent"]["tabs"]
+        self.assertEqual({tab["profile"] for tab in tabs}, {"AI Workspace"})
+        self.assertIn(workspace_tab["structuredContent"]["tab"], [tab["tab"] for tab in tabs])
+        self.assertEqual((work / "user.js").read_text(), own_prefs)
+        saved = (work / "prefs.js").read_text()
+        self.assertIn('user_pref("termsofuse.acceptedVersion", 4);', saved)
+        self.assertFalse(any(f'"{pref}"' in saved for pref in workspace.TEMPORARY_PREFS))
+        self.assertFalse((work / workspace.GUARD_READY).exists())
+
+        reopened = bridge.call("tab_new", args)
+        self.assertFalse(reopened["isError"], reopened)
+        self.assertIsNot(bridge.profiles["Trabalho"].process, process)
+        read = bridge.call("page_read", {"tab": reopened["structuredContent"]["tab"]})
+        self.assertFalse(read["isError"], read)
+        local_file = bridge._local_file
+        bridge.close()
+        self.assertFalse(local_file.exists())
+        self.assertEqual((work / "user.js").read_text(), own_prefs)
+
+    @unittest.skipUnless(harness.nulavio_engine(), "the quick actions and the clean-up are the Nulavio Shell's")
+    def test_37_a_killed_bridges_marks_leave_an_ordinary_window_and_go_at_its_start(self):
+        """#827 (R36): a bridge killed while it drove the profile left its four values in prefs.js. An ordinary start of
+        that profile (the Nulavio engine started as `nulavio run --allow-weakened` starts it, with no bridge)
+        offers the quick actions even with that bridge's PID alive (audit A13: the mark counts only in the engine the
+        bridge started), and its Shell takes the values out, so the engine saves a prefs.js without them: the next
+        `nulavio run` meets no critical Guard finding for them. (With the bridge's process gone, `nulavio run` takes
+        them out itself before its audit: tests/unit/test_profile_and_paths.py, KilledBridgeMarksTest.)"""
+        work = self.home / "user-profiles" / "work"
+        work.mkdir(parents=True)
+        left = {
+            "termsofuse.acceptedVersion": 4,
+            "termsofuse.acceptedDate": "1761436800000",
+            "browser.shell.checkDefaultBrowser": False,
+            "remote.prefs.recommended": False,
+            "nulavio.ai.workspace": f"ag-0123456789ab:{os.getpid()}",  # a live PID, not the engine's bridge
+            "nulavio.ai.target": "profile",
+            "nulavio.ai.target.label": "Trabalho",
+        }
+        (work / "prefs.js").write_text(prefs_lines(left))
+        critical = [f.pref for f in guard.audit(work) if f.severity == "critical"]
+        self.assertEqual(critical, ["remote.prefs.recommended"])  # what `nulavio run` refuses without --allow-weakened
+        session, withheld = self.ordinary_window(work, marks_left=True)
+        self.assertEqual(withheld, {name: False for name in ORDINARY_QUICK_ACTIONS})
+        temporary = sorted(workspace.TEMPORARY_PREFS)
+        kept = "return arguments[0].filter(name => Services.prefs.prefHasUserValue(name));"
+        self.assertEqual(session.client.chrome(kept, [temporary]), [])
+        session.stop()  # a clean quit: the engine writes prefs.js
+        saved = (work / "prefs.js").read_text(encoding="utf-8")
+        self.assertIn('user_pref("termsofuse.acceptedVersion", 4);', saved)
+        self.assertEqual([name for name in temporary if f'"{name}"' in saved], [])
+        # prefs.js alone, as `nulavio run` audits it: it replaces user.js, where the harness wrote its own
+        # remote.prefs.recommended line (enable_marionette), before the audit.
+        saved_values = prefs.read_user_prefs(work / "prefs.js")
+        findings = guard.audit(work, effective=saved_values)
+        self.assertEqual([f.pref for f in findings if f.severity == "critical" and f.pref in workspace.TEMPORARY_PREFS], [])
 
 
 if __name__ == "__main__":

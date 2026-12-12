@@ -17,11 +17,12 @@ import stat
 import struct
 import sys
 import time
+from pathlib import Path
 
 from .. import log, profile
 from . import storage
-from .core import RECOVERY_KDF, Vault, VaultError
-from .providers import Keyring, add_os_keyring, unlock_os_keyring
+from .core import RECOVERY_KDF, Vault, VaultError, printable
+from .providers import Keyring, add_os_keyring, take_back, unlock_os_keyring
 from .storage import Container, recover_interrupted, recover_rekey
 
 
@@ -43,14 +44,40 @@ RECOVERED = {
 }
 
 
-def container(prof: profile.Profile, *, closing: bool = False) -> Container:
-    # Every launcher path that touches a protected profile comes here first, and P.vault is checked before anything
-    # in it is looked for. Put back with a broader mode (0644: nothing in it can be looked up by name), it is made
-    # 0700. A link (one that leads nowhere too), not a folder or another user's is refused ("storage-failed"): a
-    # broken restore, never a profile that is not protected, whose files `nulavio run` would write (#954). A missing
-    # one is a plain profile. Only `closing` (a lock request, the watcher) goes on past a refusal, so that an open
-    # profile is still closed (#952 review, round 3), and nothing in the refused P.vault is looked at then. A lock
-    # request and the watcher then unmount only a gocryptfs volume visible at P, its top mount (#1111, #1129).
+def _refuse_profile_link(prof: profile.Profile) -> None:
+    """Refuse a symbolic link at the profile's own folder P before any mount-table lookup, unmount, or engine signal
+    (#1459): otherwise resolved_folder() follows the link and takes whatever is mounted where it leads for this
+    profile's volume. A missing P is left to the caller (plain/already-locked); any other lstat error fails closed."""
+    try:
+        st = os.lstat(prof.path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if exc.errno == errno.ENOTCONN:
+            return  # dead FUSE mount at P (not a link): lock still unmounts it
+        raise storage.StorageError(
+            "storage-failed",
+            f"profile folder '{printable(prof.name)}' cannot be looked up ({type(exc).__name__})",
+        ) from None
+    if stat.S_ISLNK(st.st_mode):
+        raise storage.StorageError(
+            "storage-failed",
+            f"profile folder '{printable(prof.name)}' is a link; nothing was unmounted or changed",
+        )
+
+
+def _container(prof: profile.Profile, *, closing: bool = False) -> tuple[Container, bool]:
+    """Return `(box, vault_folder_refused)` from a single check of P.vault (#1465).
+
+    Every launcher path that touches a protected profile comes here first, and P.vault is checked before anything
+    in it is looked for. Put back with a broader mode (0644: nothing in it can be looked up by name), it is made
+    0700. A link (one that leads nowhere too), not a folder or another user's is refused ("storage-failed"): a
+    broken restore, never a profile that is not protected, whose files `nulavio run` would write (#954). A missing
+    one is a plain profile. Only `closing` (a lock request, the watcher) goes on past a refusal, so that an open
+    profile is still closed (#952 review, round 3), and nothing in the refused P.vault is looked at then, also when
+    it is refused only at recover_interrupted()'s own look, after this one passed (#973). Returning `refused=True`
+    carries that one look into lock() and autolock() so a P.vault link that goes away mid-lock still keeps #1111's
+    other-file-system guard (#1465)."""
     try:
         Container(prof.path).check_root()
     except storage.UnsafeVaultPath as exc:
@@ -60,10 +87,15 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
         # Nothing is settled or repaired through it (an interrupted protection or new key, the bare folder's mode,
         # a maintenance mount): each would look through the link, and a failure there would stop the lock before
         # the unmount. The unmount makes the bare folder read-only itself (#964 review).
-        return Container(prof.path)
+        return Container(prof.path), True
+    removed: list[dict[str, str]] = []
     try:
-        outcome = recover_interrupted(prof.path)
-    except (storage.UnsafeVaultPath, storage.UnsafeStaging, storage.EngineOnProfile) as exc:
+        # A staged folder while another process holds the protection's lock (#1191): every call but `closing` waits a
+        # moment for it, then refuses ("migrating") below, so `nulavio run`, the helper's `status` and `unlock` start or
+        # open nothing on a P that a protection is still copying into or another call is about to undo. A lock request
+        # and the watcher do not wait, and go on as they did.
+        outcome = recover_interrupted(prof.path, removed=removed, wait=0.0 if closing else storage.MIGRATION_WAIT)
+    except (storage.UnsafeVaultPath, storage.UnsafeStaging, storage.EngineOnProfile, storage.MigrationRunning) as exc:
         # P.vault refused while a protection's copy is left: the copy stays as it is until P.vault is put right.
         # Or what is at P.plaintext-migrating is not a protection's copy (a file, a link, another user's folder; #1032),
         # and the undo would put it where P is: P and the entry stay as they are. With another file system at P, that
@@ -76,16 +108,29 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
         if not closing:
             raise
         log.event("vault.migration-not-settled", profile=prof.name, code=exc.code)
+        if isinstance(exc, storage.UnsafeVaultPath):
+            # P.vault refused at this second look (replaced after the first one passed; its check_root() is the only
+            # UnsafeVaultPath that reaches here): from here on as at the first refusal. No new key is settled and no
+            # bare folder repaired through it; on Python 3.11 to 13 that look raised and stopped the lock before
+            # the unmount (#973). A copy or an engine refused (UnsafeStaging, EngineOnProfile) leaves P.vault as
+            # checked, and the new key is still settled.
+            return Container(prof.path), True
         outcome = None
     if outcome:
         log.event("vault.migration-recovered", profile=prof.name, outcome=outcome)
-        print("nulavio: " + RECOVERED[outcome].format(name=prof.name), file=sys.stderr)  # never stdout: a helper's protocol
+        # Never stdout: a helper's protocol. The name in one line (#1070).
+        print("nulavio: " + RECOVERED[outcome].format(name=printable(prof.name)), file=sys.stderr)
+        _take_back_removed(prof, removed)
     outcome = recover_rekey(prof.path)
     if outcome:
         log.event("vault.rekey-recovered", profile=prof.name, outcome=outcome)
     box = Container(prof.path)
     box.secure_if_locked()
-    return box
+    return box, False
+
+
+def container(prof: profile.Profile, *, closing: bool = False) -> Container:
+    return _container(prof, closing=closing)[0]
 
 
 def is_encrypted(prof: profile.Profile) -> bool:
@@ -106,11 +151,12 @@ def create(name: str, *, password: str | None, keyring: Keyring | None = None, p
     paths.ensure_private_dir(paths.profiles_root())
     box.root.mkdir(mode=0o700)
     vault = Vault.create(box.vault_path)
+    made = None
     try:
         if password:
             vault.add_password(password, kdf)
         if keyring is not None:
-            add_os_keyring(vault, keyring, label="computer login")
+            made = add_os_keyring(vault, keyring, label="computer login")
         code = vault.add_recovery_code(recovery_kdf or RECOVERY_KDF)
         vault.save()
         box.init(vault)
@@ -118,12 +164,86 @@ def create(name: str, *, password: str | None, keyring: Keyring | None = None, p
         profile.create(name, provider=provider, inside_container=True)
         box.unmount()
     except BaseException:
-        box.destroy()
+        try:
+            box.destroy()
+        finally:
+            # The computer login's key, stored before the failure, opens nothing once no key file holds its envelope:
+            # taken back then, or logged as vault.keyring-left (#1323). A clean-up that left the key file keeps it.
+            if made is not None and entry_unused(box, vault):
+                take_back(keyring, made.data["attributes"])
         raise
     finally:
         vault.lock()
     log.event("vault.create", profile=name, methods=[e.method for e in vault.envelopes()])
     return prof, code
+
+
+def entry_unused(box: Container, vault: Vault) -> bool:
+    """Whether a new protected profile or a protection that failed left nothing its computer-login entry opens (#964
+    review, rounds 1 and 2; #1323). Its key file never saved (refused, another request's key file there, no method):
+    nothing, and nothing on disk is looked at. Saved: create()'s clean-up and encrypt_existing()'s undo remove it, so
+    the entry goes only when neither vault.json nor its .bak is there (Container.key_file_gone(): a refused P.vault, a
+    key file there in any form, or a look-up that fails for any other reason than "not there" keeps the entry).
+
+    A protection's own look, made by encrypt_existing() under the migration lock (Vault.key_file_gone), decides when
+    there is one (#974): once the lock is released, another protection of the profile that waited for it may have
+    saved its own key file, which a look from here would take for this one's, keeping an entry that opens nothing."""
+    if "generation" not in vault.meta:  # set by save() before its first write
+        return True
+    if vault.key_file_gone is not None:
+        return vault.key_file_gone
+    return box.key_file_gone()
+
+
+def _used_elsewhere(prof: profile.Profile) -> list[dict[str, str]] | None:
+    """The computer-login entries that the saved key files of the profiles beside `prof` name (each `.vault` folder in
+    its parent and in the profiles folder: vault.json, its .bak, and a new key's staged ones under rekey/), or None
+    when one of them, or a folder, cannot be read: what it names is not known (#974)."""
+    from .. import paths
+
+    used: list[dict[str, str]] = []
+    folders = {prof.path.parent}
+    with contextlib.suppress(OSError):
+        folders.add(paths.profiles_root())
+    for folder in folders:
+        try:
+            with os.scandir(folder) as entries:
+                roots = [Path(entry.path) for entry in entries if entry.name.endswith(".vault")]
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        for root in roots:
+            if root == Container(prof.path).root:
+                continue
+            for saved in ("vault.json", "vault.json.bak", f"{storage.REKEY}/vault.json", f"{storage.REKEY}/vault.json.bak"):
+                try:
+                    used += storage.keyring_attributes_in(root / saved)
+                except ValueError:
+                    return None
+    return used
+
+
+def _take_back_removed(prof: profile.Profile, removed: list[dict[str, str]]) -> None:
+    """After an interrupted protection was undone (recover_interrupted() returned "undone"): the computer-login
+    entries its removed key file named open nothing, and go (#974). An entry that a saved key file of another profile
+    names (its key file copied there, say) stays: it may open that profile. When one of those key files cannot be
+    read, every entry stays, logged as vault.keyring-left with code "in-use-unknown" and its nulavio-envelope (a
+    random id, no secret). One the keyring keeps is logged by take_back(). Once the migration lock is released, so
+    that the keyring, which may prompt, never holds it."""
+    if not removed:
+        return
+    used = _used_elsewhere(prof)
+    if used is None:
+        for attributes in removed:
+            log.event("vault.keyring-left", code="in-use-unknown", envelope=attributes.get("nulavio-envelope"))
+        return
+    from .cli import keyring  # the same Secret Service access as every other computer-login change
+
+    store = keyring()
+    for attributes in removed:
+        if attributes not in used:
+            take_back(store, attributes)
 
 
 def unlock(prof: profile.Profile, *, password: str | None = None, recovery_code: str | None = None,
@@ -143,7 +263,7 @@ def unlock(prof: profile.Profile, *, password: str | None = None, recovery_code:
         vault.lock()
         raise VaultError("metadata-tampered", "the profile's key file was changed outside Nulavio")
     try:
-        box.mount(vault, idle_minutes)
+        vault.found_open = box.mount(vault, idle_minutes) is False  # only an explicit "found it open" (#793)
     except BaseException:  # whatever stopped it: the key does not stay in memory
         vault.lock()
         raise
@@ -160,19 +280,23 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     processes time to close files, then detach the volume regardless. An engine's lock in the profile that cannot be
     read holds that back for one more grace period at most (_Engine, #1054).
     """
-    box = container(prof, closing=True)
-    refused = _refused(box)
+    _refuse_profile_link(prof)
+    box, refused = _container(prof, closing=True)
+    # Carry _container()'s refusal (#1465) AND still refuse if P.vault became unsafe right after _container():
+    # either observation keeps #1111's other-file-system guard active.
+    refused = refused or _refused(box)
     try:
         # Strict reads of the mount table, here and in the unmount below: one that cannot be read (ENOMEM) is not
         # taken for nothing mounted, which did nothing and told the caller the profile was locked while its volume
         # stayed open (#1050), nor for no volume at a P.vault that is gone, which said the profile was not protected
-        # (#1050 review).
-        plain = _plain(box, strict=True)
+        # (#1050 review). When _container() already refused P.vault, that one look keeps it refused even if the link
+        # goes away before the next check (#1465).
+        plain = False if refused else _plain(box, strict=True)
         mounted = not plain and not refused and box.mounted(strict=True)
-    except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop, on Python 3.11 and 3.12
-        raise storage.mount_check_failed(prof.name, exc) from None
+    except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop (storage.UnresolvedFolder, #1109)
+        raise storage.mount_check_failed(printable(prof.name), exc) from None
     if plain:
-        raise VaultError("not-encrypted", f"profile '{prof.name}' is not protected: there is nothing to lock")
+        raise VaultError("not-encrypted", f"profile '{printable(prof.name)}' is not protected: there is nothing to lock")
     if refused:
         # P.vault refused (a link, one that leads nowhere too): by the mount table's type field alone, as #1017
         # decides everywhere else (#1111, option 2). The mount visible at P, the one an unmount there takes, is
@@ -182,33 +306,31 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
         # engine to end (#1127 review). Outside the `try` above: OtherFileSystem is a RuntimeError too.
         mounted = _volume_visible_or_refuse(box, prof)
     if not mounted:
+        # Nothing mounted at P, so an engine with its lock there runs on the bare folder, writing its profile in the
+        # clear: one started on P while a protection stopped between making it writable for fusermount and the mount had
+        # left it so (#1033, #1054). Its lock is read as for an open profile (Profile.running_pid), and the profile is
+        # not said to be locked then: refused with a code of its own, or, with `force`, that engine is stopped as an
+        # open profile's is and the folder made read-only (#1073). No engine there: locked, as before.
+        pid = prof.running_pid()
+        if not pid:
+            return
+        if not force:
+            log.event("vault.lock-bare-folder-in-use", profile=prof.name)
+            raise EngineOnBareFolder(prof.name, pid)
+        pid = _stop_engine(prof, pid, wait=wait)
+        # A repair, as the end of an unmount makes it (#1054): through a handle on P, and only with nothing mounted
+        # there and no engine on it any more.
+        with contextlib.suppress(OSError, RuntimeError, ValueError, storage.StorageError):
+            box._lock_bare_unless_busy(wait=storage.UNMOUNT_LOCK_WAIT)
+        log.event("vault.lock", profile=prof.name, forced=bool(pid), bare=True)
         return
 
     guard = _other_file_system_guard(box, prof) if refused else None
     pid = prof.running_pid()
     if pid:
         if not force:
-            raise profile.ProfileInUse(f"profile '{prof.name}' is open (pid {pid}); close it or use --force")
-        # Signalled only when the engine's two marks name it, the `.parentlock` holder and the `+` link the engine
-        # writes with its own PID, and /proc does not show a later process that got a crashed engine's PID
-        # (Profile.may_signal). Anything else (another tool that took a lock of the engine's shape over a crash's link,
-        # with that PID or another, or an engine starting, before it replaces that link) is left alone (#1142 review,
-        # rounds 2 and 3). The engine removes its link before it lets its lock go, so a look in between sees a holder
-        # and no link: the profile is looked at once more, and one no engine has any more is locked (round 3).
-        if not prof.may_signal(pid):
-            pid = prof.running_pid()
-            if pid and not prof.may_signal(pid):
-                raise profile.ProfileInUse(
-                    f"profile '{prof.name}' is held by pid {pid}, which is not the engine its lock link names; it was "
-                    "not signalled: close it, or try again in a moment"
-                )
-    if pid:
-        os.kill(pid, signal.SIGTERM)
-        deadline = time.monotonic() + wait
-        while prof.running_pid() and time.monotonic() < deadline:
-            time.sleep(0.3)
-        if prof.running_pid():
-            raise profile.ProfileInUse(f"profile '{prof.name}' did not close in {wait:.0f} s")
+            raise profile.ProfileInUse(f"profile '{printable(prof.name)}' is open (pid {pid}); close it or use --force")
+        pid = _stop_engine(prof, pid, wait=wait)
     if after_exit:
         engine = _Engine(prof, box, grace=AUTOLOCK_GRACE)
         budget = 60.0
@@ -219,28 +341,73 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
             budget = max(0.0, budget - spent)
             time.sleep(0.5)
             try:
-                mounted = box.mounted(strict=True)  # strict, as every look of a lock (#1050)
+                mounted = _volume_left(box)  # strict, as every look of a lock (#1050); the volume, not anything (#1101)
             except (OSError, RuntimeError) as exc:
                 # The volume may be gone by then (unmounted by hand) and the state lock is not held here, so nothing
                 # else repairs its bare folder: the same guarded repair as below first, which checks through its
                 # handle that nothing is mounted there, and then the error (#1076 review, round 3).
                 with contextlib.suppress(OSError, RuntimeError, ValueError, storage.StorageError):
                     box._lock_bare_unless_busy(wait=storage.UNMOUNT_LOCK_WAIT)
-                raise storage.mount_check_failed(prof.name, exc) from None
+                raise storage.mount_check_failed(printable(prof.name), exc) from None
             if not mounted:
                 # Unmounted meanwhile (`nulavio vault lock`, or by hand): the bare folder is still made read-only, as
-                # the end of an unmount makes it (#1076 review, round 2).
+                # the end of an unmount makes it (#1076 review, round 2). Another file system alone at P by then is not
+                # this profile's and stays mounted: the profile is locked (#1101); the repair changes nothing under it.
                 box._lock_bare_unless_busy(wait=storage.UNMOUNT_LOCK_WAIT)
                 outcome = "locked"
                 break
             outcome, spent = _unmount_unless_taken(box, prof, engine, wait=budget, strict=True, guard=guard)
         if outcome == "taken":
-            raise profile.ProfileInUse(f"profile '{prof.name}' was opened again while it was being locked; it stays unlocked")
+            raise profile.ProfileInUse(
+                f"profile '{printable(prof.name)}' was opened again while it was being locked; it stays unlocked"
+            )
         if outcome == "busy":
             raise storage.StorageError("busy", "another change to this profile is in progress")
     else:
         box.unmount(strict=True, unless=guard)
     log.event("vault.lock", profile=prof.name, forced=bool(pid))
+
+
+def _stop_engine(prof: profile.Profile, pid: int, *, wait: float) -> int | None:
+    """`force`: end the engine `pid` (from running_pid()) that has the profile, and wait `wait` seconds at most for it to
+    be gone. Returns the PID signalled, or None when no engine had the profile any more at a second look.
+
+    Signalled only when the engine's two marks name it, the `.parentlock` holder and the `+` link the engine writes
+    with its own PID, and /proc does not show a later process that got a crashed engine's PID (Profile.may_signal).
+    Anything else (another tool that took a lock of the engine's shape over a crash's link, with that PID or another,
+    or an engine starting, before it replaces that link) is left alone (#1142 review, rounds 2 and 3). The engine
+    removes its link before it lets its lock go, so a look in between sees a holder and no link: the profile is looked
+    at once more, and one no engine has any more is locked (round 3)."""
+    if not prof.may_signal(pid):
+        pid = prof.running_pid()
+        if pid and not prof.may_signal(pid):
+            raise profile.ProfileInUse(
+                f"profile '{printable(prof.name)}' is held by pid {pid}, which is not the engine its lock link names; it was "
+                "not signalled: close it, or try again in a moment"
+            )
+    if pid:
+        os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + wait
+        while prof.running_pid() and time.monotonic() < deadline:
+            time.sleep(0.3)
+        if prof.running_pid():
+            raise profile.ProfileInUse(f"profile '{printable(prof.name)}' did not close in {wait:.0f} s")
+    return pid
+
+
+class EngineOnBareFolder(storage.StorageError):
+    """A lock request on a protected profile with nothing mounted at its folder P while an engine runs on that bare
+    folder (#1073): its files are not decrypted, but that engine writes its profile in P in the clear, so the profile is
+    not said to be locked. "bare-folder-in-use", a code of its own: "in-use" says the profile is open, and the
+    profile reads as locked everywhere else (`status`). `--force` stops that engine instead (lock())."""
+
+    def __init__(self, name: str, pid: int):
+        super().__init__(
+            "bare-folder-in-use",
+            f"profile '{printable(name)}' is not unlocked, but an engine (pid {pid}) has its folder open without its "
+            "protection and writes there in the clear; it was not locked",
+        )
+        self.pid = pid
 
 
 class OtherFileSystem(storage.StorageError):
@@ -254,7 +421,7 @@ class OtherFileSystem(storage.StorageError):
         where = "mounted on top at its folder" if over else "mounted at its folder"
         super().__init__(
             "storage-failed",
-            f"profile '{name}': its encrypted folder {root} is refused, and another file system "
+            f"profile '{printable(name)}': its encrypted folder {printable(root)} is refused, and another file system "
             f"({', '.join(types)}) is {where}; nothing was unmounted. Unmount it yourself, then lock again",
         )
         self.types = types
@@ -269,8 +436,8 @@ def _volume_visible_or_refuse(box: Container, prof: profile.Profile) -> bool:
     raises mount_check_failed."""
     try:
         rows = box._mounts_at_mountpoint(strict_table=True)
-    except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop, on Python 3.11 and 3.12
-        raise storage.mount_check_failed(prof.name, exc) from None
+    except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop (storage.UnresolvedFolder, #1109)
+        raise storage.mount_check_failed(printable(prof.name), exc) from None
     if not rows:
         return False
     covered = {parent for _mount, parent, _kind, _source in rows}
@@ -306,6 +473,16 @@ def _other_file_system_guard(box: Container, prof: profile.Profile):
     return other_file_system
 
 
+def _volume_left(box: Container) -> bool:
+    """Whether a gocryptfs volume is still mounted at P, visible or covered, by the mount table's type field: the looks
+    of a lock and the watcher between two tries at the unmount (#1101). They asked whether anything was mounted there,
+    and another file system mounted at P after the volume went (unmounted by hand, P.vault moved aside) was then
+    unmounted in its place, or detached: with only such a file system left, the profile is locked and it stays mounted.
+    Strict, as every look of a lock (#1050): a table that cannot be read raises its OSError, a link loop at P
+    UnresolvedFolder (#1109). Anything mounted is asked first, then the type."""
+    return box.mounted(strict=True) and box.gocryptfs_mounted(strict=True)
+
+
 def _mount_type(kind: bytes) -> str:
     """A mount table's type field, said in printable ASCII only and at most 64 characters: a FUSE file system's
     subtype is the mounting program's to choose, and the line goes to a terminal."""
@@ -325,17 +502,17 @@ def _plain(box: Container, *, strict: bool = False) -> bool:
     """Whether the profile has no P.vault at all: a plain profile, which has nothing to lock. Whatever is mounted at
     its folder then is the user's own file system (SSHFS, say), and a lock request or the watcher leaves it mounted
     and the folder's mode as it is (#970). Only a P.vault that is not there makes a profile plain: one that is there
-    in any form (a link, one that leads nowhere too, a file, another user's) or cannot be looked up keeps the lock as
-    before: the top mount at P is unmounted, or, with P.vault refused, a gocryptfs volume visible there (lock(), #1111;
-    autolock(), #1129).
+    in any form (a link, one that leads nowhere too, a file, another user's) or cannot be looked up keeps the lock:
+    the mount visible at P is unmounted and then any gocryptfs volume left under it (#1001), or, with P.vault refused,
+    only a gocryptfs volume visible there (lock(), #1111; autolock(), #1129).
     Nor does a gocryptfs volume mounted at P, visible or covered: a P.vault
     renamed or deleted while the profile is open leaves its decrypted volume there, and the lock runs as before (#970
-    review; covered, only the top mount goes, as on main: #1001). Only the mount table's type field says so; nothing
+    review; covered, the cover and then the volume go, #1001). Only the mount table's type field says so; nothing
     in P.vault is looked at. P.vault is looked up again after the mount table shows no volume: one put back while a
     watcher unmounted the volume meanwhile is a protected profile, now locked, not a plain one (#996 review).
-    `strict`, for a lock: a mount table that cannot be read raises its OSError instead of reading as no volume, which
-    called a profile whose P.vault is gone, its volume still open, not protected (#1050 review); the watcher reads it
-    leniently (#1059)."""
+    `strict`, for a lock and the watcher: a mount table that cannot be read raises its OSError instead of reading as
+    no volume, which called a profile whose P.vault is gone, its volume still open, not protected (#1050 review); the
+    watcher then looks again after its poll (#1059)."""
     try:
         os.lstat(box.root)
     except FileNotFoundError:
@@ -434,8 +611,55 @@ def _unmount_unless_taken(
         except storage.StorageError as exc:
             if exc.code == "in-use":
                 return ("unreadable" if engine.deferring else "taken"), time.monotonic() - started
+            if isinstance(exc, storage.MountCheckFailed):
+                exc.spent = time.monotonic() - started  # for the watcher, which looks again (#1059)
             raise
     return "locked", time.monotonic() - started
+
+
+# A Shell launch of an unlocked profile (#1108): how long the hold waits for the profile's state lock (a change, or the
+# watcher's own unmount, holds it meanwhile), and how long it then keeps the watcher off the profile while the engine
+# starts, at most: the Shell holds a start in flight that long (NulavioProfiles' START_WAIT_MS) before it looks again.
+LAUNCH_HOLD_WAIT = 10.0
+LAUNCH_HOLD = 15.0
+
+
+def hold_for_engine(prof: profile.Profile, *, ready, wait: float = LAUNCH_HOLD_WAIT, hold: float = LAUNCH_HOLD,
+                    poll: float = 0.1) -> str:  # fmt: skip
+    """The profile's state lock, from a look that finds its volume open until an engine holds the profile (#1108).
+
+    The Shell starts an engine on an unlocked profile (the chooser, the profile menus, routing) with nothing of the
+    launcher's in between: an auto-lock watcher whose grace period ended in that moment (or one closing the profile
+    whose engine had just exited) saw no engine and unmounted, and the engine then started on the bare, read-only
+    folder, where it cannot open the profile. The watcher unmounts under this lock and looks for an engine first
+    (_unmount_unless_taken), as for an agent's engine start (ai/workspace.py, ProfileTarget): an engine started while
+    this holds it is seen there and followed, and a watcher that came first has locked the profile, which this then
+    reads as such.
+
+    `ready()` is called under the lock once the volume is seen open, before the engine is started; this returns once a
+    live engine's lock is read ("taken") or after `hold` seconds ("unused": its start failed, or it was not started).
+    Refused before `ready()`: "locked" with no volume at the folder, "storage-failed" for another file system there
+    (alone, over or under the volume) or a mount table or folder that cannot be read, as `nulavio run`'s and the
+    agent's looks refuse them (#984, #1050), and "busy" when the lock cannot be had within `wait`."""
+    box = container(prof)
+    with box._state_lock(wait=wait):
+        try:
+            gocryptfs, other = box.mount_kinds(strict=True)
+        except (OSError, RuntimeError):  # a link loop at P is storage.UnresolvedFolder, a RuntimeError
+            raise storage.StorageError("storage-failed", "the profile's folder could not be checked") from None
+        if other:
+            raise storage.StorageError("storage-failed", "another file system is mounted at the profile's folder")
+        if not gocryptfs:
+            raise storage.StorageError("locked", "the profile is locked")
+        ready()
+        deadline = time.monotonic() + hold
+        while True:
+            if prof.running_pid():
+                return "taken"
+            if time.monotonic() >= deadline:
+                log.event("vault.launch-hold-unused", profile=prof.name)
+                return "unused"
+            time.sleep(poll)
 
 
 def status(prof: profile.Profile) -> dict:
@@ -451,6 +675,8 @@ def status(prof: profile.Profile) -> dict:
     # Unlocked only when a gocryptfs volume is mounted at P, by the mount table's type field (#984): another file
     # system there alone (SSHFS, say) is not the profile's volume, and the profile reads as locked, with
     # `other_mount` saying what is there. A volume covered by another file system is still decrypted, so unlocked.
+    # A lone gocryptfs volume not served from this profile's own P.vault/cipher (another encrypted folder's) reads
+    # as locked with `other_mount` too, by the rule an unlock goes by (#801, #1438).
     mounted, other = box.mount_kinds()  # one read of the mount table: never two flags from two moments (#1011 review)
     if vault.unchecked_copy and not (vouched and mounted and not other):
         vault.check_shown()
@@ -511,8 +737,8 @@ def _carry(old: Vault, new: Vault, method: str, current: str, keyring: Keyring |
             elif env.method == "os-keyring" and keyring is not None:
                 made = add_os_keyring(new, keyring, label=env.label)
                 was = env.data.get("attributes")
-                undo.append(lambda attributes=made.data["attributes"]: keyring.clear(attributes))
-                after.append(lambda attributes=was: keyring.clear(attributes) if attributes else None)
+                undo.append(lambda attributes=made.data["attributes"]: _rekey_take_back(keyring, attributes))
+                after.append(lambda attributes=was: _rekey_take_back(keyring, attributes) if attributes else None)
             elif env.method == "phone":
                 made = phones.add_phone(new, phones.PairedPhone.from_fields(env.data), env.label)
         except (VaultError, KeyError, TypeError, ValueError) as exc:
@@ -527,13 +753,25 @@ def _carry(old: Vault, new: Vault, method: str, current: str, keyring: Keyring |
     return carried, dropped, undo, after
 
 
+def _rekey_take_back(keyring: Keyring, attributes: dict[str, str]) -> None:
+    """A new key's keyring item taken back: the old key's once the new one is in place, or the new key's when it is
+    undone. One the keyring keeps is logged as vault.rekey-keyring-left with its code and the item's nulavio-envelope
+    (a random id, no secret), which is what tells it from other "Nulavio profile key" items, as vault.keyring-left
+    does (#1339); never raised. The attributes are a dict (from keyring_attributes(), or from the key file under its
+    MAC); an envelope in them that is not text is logged as None, as take_back() does."""
+    try:
+        keyring.clear(attributes)
+    except (VaultError, OSError) as exc:
+        envelope = attributes.get("nulavio-envelope")
+        code = getattr(exc, "code", type(exc).__name__)
+        log.event("vault.rekey-keyring-left", code=code, envelope=envelope if isinstance(envelope, str) else None)
+
+
 def _each(steps: list) -> None:
-    """Run every step; one that fails does not stop the others (keyring entries to take back)."""
+    """Run every step (keyring entries to take back): one that fails does not stop the others, as each logs what it
+    leaves and raises nothing (_rekey_take_back())."""
     for step in steps:
-        try:
-            step()
-        except (VaultError, OSError) as exc:
-            log.event("vault.rekey-keyring-left", code=getattr(exc, "code", type(exc).__name__))
+        step()
 
 
 def rekey(prof: profile.Profile, *, current: str, keyring: Keyring | None = None) -> dict:
@@ -628,6 +866,43 @@ class _LockSeen:
             self.fd = -1
 
 
+class _MountTable:
+    """The watcher's looks at the mount table (#1059). It read the table leniently, and one that could not be read at
+    that moment (ENOMEM) read as nothing mounted: the watcher stopped as already locked, took a profile whose P.vault
+    is gone for a plain one, or skipped the unmount and logged the profile as locked, while its decrypted volume stayed
+    mounted with no watcher left. Each look reads it strictly now, and one that cannot be read (an OSError) answers
+    None, not known: neither nothing mounted nor a volume to unmount, and the watcher looks again after its poll.
+    `vault.autolock-mount-unreadable` is logged at the first such look only, with the error's name: a table that stays
+    unreadable writes one line, not one per poll. A link loop at P is no table that cannot be read: it raises
+    storage.UnresolvedFolder ("storage-failed"), not caught here, which ends the watcher (#1109)."""
+
+    def __init__(self, prof: profile.Profile, box: Container):
+        self.prof, self.box, self.logged = prof, box, False
+
+    def unreadable(self, number: int | None) -> None:
+        """A look that could not read the table, with the OSError's errno: logged the first time only."""
+        if not self.logged:
+            self.logged = True
+            log.event("vault.autolock-mount-unreadable", profile=self.prof.name,
+                      code=errno.errorcode.get(number or 0, "OSError"))  # fmt: skip
+
+    def mounted(self) -> bool | None:
+        """Whether this profile's volume is still at P (_volume_left): another file system alone there is no volume
+        to wait for or unmount, and the watcher stops as already locked, leaving it mounted (#1101)."""
+        try:
+            return _volume_left(self.box)
+        except OSError as exc:
+            self.unreadable(exc.errno)
+            return None
+
+    def plain(self) -> bool | None:
+        try:
+            return _plain(self.box, strict=True)
+        except OSError as exc:
+            self.unreadable(exc.errno)
+            return None
+
+
 def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: float = 0.5) -> str:
     """Lock the profile once its engine instance has come and gone (browser-group profiles, S6).
 
@@ -642,13 +917,24 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
     that cannot be read and was already there when the watcher started waits as
     no lock does, until `grace` (for ever with `inf`, as on main, where such a
     lock read as none; #1076 review, round 3).
+    The mount table is read strictly at each look, the unmount's own too (_MountTable, #1059): one that cannot be read
+    is not taken for nothing mounted, nor for a volume still there; the watcher looks again after `poll`, for as long
+    as that lasts, and goes on from what the table says once it reads. With P.vault refused, the looks at the stack
+    at P before an unmount attempt still stop it with storage-failed, as the lock's (#1129). Whether P.vault is refused
+    is read again before each unmount attempt and the detach, so a refusal that starts while the watcher follows the
+    engine gets that guard too (#1185).
     Returns what happened, for the log.
     """
-    box = container(prof, closing=True)
-    if _plain(box):
-        return "not-encrypted"  # nothing of this profile's to lock: another file system mounted at P stays (#970)
-    guard = None
-    if _refused(box):
+    _refuse_profile_link(prof)
+    box, refused_at_start = _container(prof, closing=True)
+    refused_at_start = refused_at_start or _refused(box)
+    table = _MountTable(prof, box)
+    if not refused_at_start:
+        while (plain := table.plain()) is None:
+            time.sleep(poll)
+        if plain:
+            return "not-encrypted"  # nothing of this profile's to lock: another file system mounted at P stays (#970)
+    if refused_at_start:
         # P.vault refused: the lock request's rule (#1111, option 2), the same look and the same guard (#1129). The
         # watcher goes on only while the mount visible at P is a gocryptfs volume (or nothing is mounted there); with
         # anything else visible there, at its start or before any unmount attempt or detach (the volume replaced while
@@ -658,7 +944,14 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
             _volume_visible_or_refuse(box, prof)
         except OtherFileSystem:
             return "other-file-system"
-        guard = _other_file_system_guard(box, prof)
+    other_file_system = _other_file_system_guard(box, prof)
+
+    def guard() -> bool:
+        # Whether P.vault is refused is carried from _container() (#1465) and read again before every unmount attempt
+        # and the detach (#1185): one refused at start keeps the guard even if the link goes away, and one refused
+        # while the watcher follows the engine gets the same guard.
+        return (refused_at_start or _refused(box)) and other_file_system()
+
     deadline = time.monotonic() + grace
     seen = _LockSeen(prof.path)
     engine = _Engine(prof, box, grace=min(AUTOLOCK_GRACE, grace))  # NaN: AUTOLOCK_GRACE
@@ -667,7 +960,7 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
         # Only a lock read as a live engine ends this wait: one that cannot be read (a passing error, the engine not
         # there yet) keeps it, its deadline and the watch on the folder (#1076 review).
         while not (engine() and not engine.deferring):
-            if not box.mounted():
+            if table.mounted() is False:  # None: not known, and the wait goes on as for a volume there (#1059)
                 return "already-locked"
             if seen():
                 break  # an engine came and went between two looks: it is gone, so lock now
@@ -682,19 +975,37 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
         while engine():
             if not engine.deferring:
                 reason, budget = "closed", None  # an engine: the profile is closed when it is gone
-            if not box.mounted():
+            if table.mounted() is False:
                 return "already-locked"
             time.sleep(poll)
-        if not box.mounted():
+        mounted = table.mounted()
+        if mounted is None:
+            time.sleep(poll)  # not known: look again, with the engine first (#1059)
+            continue
+        if not mounted:
             return "already-locked"
         # The engine is gone; its helpers may still be closing files. An engine that takes the profile while it is
         # being locked is followed like the first one, and the profile is locked once that one is gone too.
         if budget is None:
             budget = 60.0 if reason == "closed" else 15.0
         try:
-            outcome, spent = _unmount_unless_taken(box, prof, engine, wait=budget, guard=guard)
+            outcome, spent = _unmount_unless_taken(box, prof, engine, wait=budget, strict=True, guard=guard)
         except OtherFileSystem:
             return "other-file-system"  # nothing unmounted: the user's file system and what is under it stay
+        except storage.MountCheckFailed as exc:
+            # The unmount's own look could not read the table: read leniently, that skipped the unmount and logged the
+            # profile as locked (#1059). Looked at again after `poll`, with what is left of the time for files still
+            # held open. With P.vault refused, a table that cannot be read here still stops the watcher with
+            # storage-failed, as the stack's looks do (#1129); refused then, read again here and not only at the start
+            # (#1185). So does a link loop met at P by this look (UnresolvedFolder, on every Python: no os_error,
+            # #1109); met at the watcher's own looks, a loop raises UnresolvedFolder, storage-failed too, which
+            # _MountTable does not catch.
+            if not exc.os_error or refused_at_start or _refused(box):
+                raise
+            table.unreadable(exc.errno)
+            budget = max(0.0, budget - exc.spent)
+            time.sleep(poll)
+            continue
         if outcome == "locked":
             log.event("vault.autolock", profile=prof.name, reason=reason)
             return reason

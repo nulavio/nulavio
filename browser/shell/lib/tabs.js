@@ -26,6 +26,12 @@ export async function closeOwnTab(failed = say) {
   }
   closing = true;
   try {
+    // The background refuses to close a tab that is loading, which a navigation that has started looks like
+    // (lib/tab-closer.js, #1433): this page asks once its own document has loaded, so that load is never taken
+    // for one.
+    if (document.readyState !== "complete") {
+      await new Promise(resolve => window.addEventListener("load", resolve, { once: true }));
+    }
     // The background closes the tab this message comes from (background.js, "close-own-tab"). When it
     // works, this page goes away with its tab, usually before the answer arrives. Any other answer (no
     // listener answered) means the tab stays.

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -10,7 +12,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "launcher"))
+sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
+from node_tool import requires_node  # noqa: E402
 from nulavio_launcher import guard, paths, prefs, profile  # noqa: E402
 
 # Prefs that weaken protections the project promises never to weaken
@@ -67,6 +71,22 @@ class BaselineTest(unittest.TestCase):
         self.assertIs(names["dom.security.https_only_mode"], True)
         self.assertEqual(names["browser.contentblocking.category"], "strict")
         self.assertEqual(names["browser.startup.homepage"], "@STARTPAGE_URL@")
+
+    def test_unsafe_renegotiation_is_shown_as_broken_and_watched(self):
+        # #1319: a TLS 1.2 server without secure renegotiation (RFC 5746) is shown as not secure, not as secure.
+        # Only how it is shown: refusing the connection (require_safe_negotiation) stays the engine's default.
+        baseline = {p.name: p for p in self.baseline}
+        pref = baseline["security.ssl.treat_unsafe_negotiation_as_broken"]
+        self.assertIs(pref.value, True)
+        self.assertEqual((pref.mode, pref.meta.get("seed"), pref.category), ("seed", "protective", "https"))
+        self.assertGreater(len(pref.tradeoff), 20, "missing or too short @tradeoff")
+        self.assertNotIn("security.ssl.require_safe_negotiation", baseline)
+        guard_module = (ROOT / "browser" / "shell" / "modules" / "NulavioGuard.sys.mjs").read_text(encoding="utf-8")
+        start = guard_module.index("WATCHED_PREFS = Object.freeze([")
+        watched = guard_module[start : guard_module.index("]);", start)]
+        for name in ("security.ssl.treat_unsafe_negotiation_as_broken", "security.ssl.require_safe_negotiation"):
+            with self.subTest(watched=name):
+                self.assertIn(f'"{name}",', watched, "a change made outside the browser must be reported at the next start")
 
     def test_parser_rejects_garbage_and_duplicates(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -290,6 +310,136 @@ class GuardTest(unittest.TestCase):
     def test_user_choices_are_info_only(self):
         findings = self.audit(prefs_js='user_pref("dom.security.https_only_mode", false);\n')
         self.assertEqual([(f.pref, f.severity) for f in findings], [("dom.security.https_only_mode", "info")])
+
+    def test_unsafe_renegotiation_shown_as_secure_is_reported(self):
+        # #1319: the seeded default turned off is a user choice, reported as info like HTTPS-Only.
+        name = "security.ssl.treat_unsafe_negotiation_as_broken"
+        findings = self.audit(prefs_js=f'user_pref("{name}", false);\n')
+        self.assertEqual([(f.pref, f.severity) for f in findings], [(name, "info")])
+        self.assertEqual(self.audit(prefs_js=f'user_pref("{name}", true);\n'), [])
+
+
+@requires_node
+class GuardLauncherSeedTest(unittest.TestCase):
+    """#1319: a seed the baseline adds for a watched setting after profiles were in use. Such a profile's Guard record
+    has no value for it, and at the first start after the update the source launcher writes the seed's value into its
+    prefs.js, so the Guard took the launcher's write for a change made outside the browser. The Guard now leaves out a
+    change of a setting in SEEDS_ADDED_LATER from no value to exactly the seed's (by the setting and the two values,
+    whoever wrote it). The engine does not save that value, equal to the build's default, so at the next start it is
+    gone: the Guard leaves out a change of a watched setting from a value to none where the default branch holds
+    exactly that value, as the value in effect did not change. Anything else about the setting is still reported
+    (tests/lib/guard_own_writes_driver.mjs runs the Guard's own check over both starts)."""
+
+    TREAT = "security.ssl.treat_unsafe_negotiation_as_broken"
+    # Seeds of watched settings that came in the same change as the watch (725d7924, 24e25136), before
+    # the first release (v160.0-0.1). The fingerprinting set is also the Shell's own since #654.
+    FROM_THE_START = frozenset(
+        {
+            "dom.security.https_only_mode",
+            "browser.startup.homepage",
+            "browser.newtabpage.enabled",
+            "browser.contentblocking.category",
+            "privacy.fingerprintingProtection.overrides",
+        }
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        shell = ROOT / "browser" / "shell" / "modules"
+        modules = [str(shell / name) for name in ("NulavioGuard.sys.mjs", "NulavioFingerprinting.sys.mjs")]
+        done = subprocess.run(
+            ["node", str(ROOT / "tests" / "lib" / "guard_own_writes_driver.mjs"), *modules],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        cls.out = json.loads(done.stdout)["launcherSeed"]
+        cls.guard_module = (shell / "NulavioGuard.sys.mjs").read_text(encoding="utf-8")
+
+    def test_the_launchers_seed_is_not_reported(self):
+        case = self.out["seeded"]
+        self.assertEqual(case["atCheck"]["prefs"], {self.TREAT: True}, "the case the issue is about did not happen")
+        self.assertEqual(case["reported"], [])
+        self.assertEqual(case["after"]["pending"], [])
+        self.assertEqual(case["after"]["prefs"], {self.TREAT: True})  # the record holds it from now on
+
+    def test_the_value_the_engine_did_not_save_is_not_reported_at_the_next_start(self):
+        # The start after the launcher's write: prefs.js has no value (the engine saves none equal to the default),
+        # the record holds the seed's, and the default branch holds it too.
+        case = self.out["dropped"]
+        self.assertEqual(self.out["seeded"]["after"]["prefs"], {self.TREAT: True})
+        self.assertEqual(case["reported"], [])
+        self.assertEqual(case["after"]["pending"], [])
+        self.assertEqual(case["after"]["prefs"], {})  # the record follows: no value of the profile's own
+        # The same rule, by the value in effect, for the seeds that came with the watch on a profile the launcher made.
+        self.assertEqual(self.out["droppedFromTheStart"]["reported"], [])
+
+    def test_anything_else_about_the_setting_is_reported(self):
+        self.assertEqual(self.out["off"]["reported"], [[self.TREAT, None, False]])
+        self.assertEqual(self.out["fromOff"]["reported"], [[self.TREAT, False, True]])
+        # Taken out where the default branch has no value for it, or holds off: what is in effect is not the seed's.
+        self.assertEqual(self.out["removed"]["reported"], [[self.TREAT, True, None]])
+        self.assertEqual(self.out["removedDefaultOff"]["reported"], [[self.TREAT, True, None]])
+        # Turned off, or locked off, after the launcher's write; locked off where the record had no value.
+        self.assertEqual(self.out["offAfterSeed"]["reported"], [[self.TREAT, True, False]])
+        self.assertEqual(self.out["lockedOff"]["reported"], [[self.TREAT, True, False]])
+        self.assertEqual(self.out["lockedOffFromNone"]["reported"], [[self.TREAT, None, False]])
+        # A watched setting that is not listed is reported as before, also from none to its seed's value.
+        self.assertEqual(self.out["other"]["reported"], [["dom.security.https_only_mode", None, True]])
+
+    def test_the_value_in_effect_goes_by_kind_name_and_the_default(self):
+        self.assertEqual(
+            self.out["inEffect"],
+            {
+                "same": 0,
+                "defaultOff": 1,
+                "defaultOne": 1,
+                "noDefault": 1,
+                "noDefaults": 1,
+                "toFalse": 1,
+                "fromNone": 1,
+                "otherName": 1,
+                "inherited": 1,
+                "otherKind": 1,
+            },
+        )
+
+    def test_the_filter_goes_by_kind_name_and_both_values(self):
+        self.assertEqual(
+            self.out["filter"],
+            {
+                "same": 0,
+                "fromFalse": 1,
+                "toFalse": 1,
+                "toOne": 1,
+                "toText": 1,
+                "otherName": 1,
+                "inherited": 1,
+                "otherKind": 1,
+            },
+        )
+
+    def test_the_list_holds_the_baselines_seeds_of_watched_settings(self):
+        start = self.guard_module.index("WATCHED_PREFS = Object.freeze([")
+        watched = re.findall(r'^\s*"([^"]+)",', self.guard_module[start : self.guard_module.index("]);", start)], re.M)
+        self.assertIn(self.TREAT, watched)
+        seeds = {p.name: p.value for p in profile.baseline_prefs() if p.mode == "seed"}
+
+        def is_watched(name: str) -> bool:
+            return any(name.startswith(entry) if entry.endswith(".") else name == entry for entry in watched)
+
+        listed = self.out["seeds"]
+        self.assertEqual(listed, {self.TREAT: True})
+        for name, value in listed.items():
+            with self.subTest(listed=name):
+                self.assertTrue(is_watched(name))
+                self.assertIs(seeds.get(name), value, "the value the launcher writes is the baseline's seed")
+        # A seed added for a watched setting is listed, or every profile the launcher ran reports it once.
+        for name in seeds:
+            if is_watched(name):
+                with self.subTest(seed=name):
+                    self.assertIn(name, set(listed) | self.FROM_THE_START)
 
 
 class ConfigFilesTest(unittest.TestCase):

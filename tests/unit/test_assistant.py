@@ -682,6 +682,40 @@ class AssistantTest(unittest.TestCase):
         self.assertIsNone(assistant.load().get("key_for"))
         self.assertFalse(assistant.state()["hasKey"])
 
+    def test_a_first_key_and_forgetting_with_no_key_stored_are_no_keyring_error(self):
+        # #968: secret-tool clear exits 1 when it removed nothing; the first save clears before it stores, and
+        # forgetting a provider saved without a key clears a key that is not there. Neither is an error.
+        self.assertTrue(self.configure()["hasKey"])
+        self.store.write_text("[]")
+        assistant.forget()
+        self.assertFalse(assistant.state()["configured"])
+        self.configure(key=None)
+        assistant.forget()
+        self.assertEqual(json.loads(self.store.read_text()), [])
+
+    def test_a_key_the_keyring_refuses_to_remove_is_not_forgotten_without_a_word(self):
+        # #968: a removal secret-tool refused went unseen, and forget() said the key was gone. It now stops with
+        # keyring-clear-failed, before the agent is revoked or the settings are dropped.
+        state = self.configure()
+        refusing = self.home / "secret-tool-refusing"
+        refusing.write_text(
+            f"#!{sys.executable} -I\n"
+            "import os, sys\n"
+            "if sys.argv[1] == 'clear':\n"
+            "    sys.stderr.write('secret-tool: Cannot delete the item\\n')\n"
+            "    sys.exit(1)\n"
+            f"os.execv({str(self.home / 'secret-tool')!r}, [{str(self.home / 'secret-tool')!r}, *sys.argv[1:]])\n"
+        )
+        refusing.chmod(0o700)
+        from nulavio_launcher.vault.core import VaultError
+
+        with mock.patch.dict(os.environ, {"NULAVIO_SECRET_TOOL": str(refusing)}), self.assertRaises(VaultError) as caught:
+            assistant.forget()
+        self.assertEqual(caught.exception.code, "keyring-clear-failed")
+        self.assertTrue(assistant.state()["configured"] and assistant.state()["hasKey"])
+        self.assertFalse(registry.get(state["agent"]["id"]).get("revoked"))
+        self.assertEqual(len(json.loads(self.store.read_text())), 1)
+
     def test_a_task_never_sends_a_key_saved_meanwhile_to_the_provider_it_started_with(self):
         """Settings saved for another provider, with its key, while a task runs: the run stops before its next model
         turn, and the new key never goes to the provider the run started with."""
@@ -865,6 +899,69 @@ class AssistantTest(unittest.TestCase):
         result = tools.Bridge._ok({"url": "https://example.org/#" + "y" * 30_000, "dialog": None}, tools.WHERE, note=note)
         extra = len(', "untrusted": ["url", "dialog.message"]')
         self.assertEqual(len(assistant._tool_text(result).split("\n\n", 1)[1]), 20_000 + extra)
+
+    def test_a_page_read_the_assistant_cut_says_the_page_goes_on(self):
+        # #860: page_read reads 20,000 characters of the page by default and says truncated=false when they were all
+        # of it; its title and address come before them in what the model gets, so the assistant cut the page's end
+        # without a word. The text now ends with the assistant's line, inside the same 20,000 characters.
+        data = {"tab": "t1", "url": "https://example.org/", "title": "t", "dialog": None, "truncated": False}
+        data["text"] = "x" * 19_997 + "END"
+        head = f"Title: t\nURL: {data['url']}\n\n"
+        result = tools.Bridge._ok(data, ("url", "title", "text", "dialog.message"), head + data["text"])
+        self.assertFalse(result["structuredContent"]["truncated"])  # the page fitted page_read's own limit
+        note, body = assistant._tool_text(result).split("\n\n", 1)
+        self.assertEqual(note, f"{tools.UNTRUSTED} {tools.PAGE_FIELDS % 'url, title, text, dialog.message'}")
+        self.assertEqual(len(body), 20_000)
+        self.assertTrue(body.endswith(assistant.TOOL_CUT), body[-300:])
+        self.assertTrue(body.startswith(head + "x"), body[:100])
+        self.assertNotIn("END", body)
+        self.assertIn("20,000 characters", assistant.TOOL_CUT)
+        self.assertIn("max_chars", assistant.TOOL_CUT)
+
+    def test_a_result_that_fits_has_no_cut_line_and_one_character_more_has(self):
+        # #860: the line is there exactly when something was left out, with and without the Bridge's note.
+        for size, cut in ((20_000, False), (20_001, True)):
+            with self.subTest(size=size):
+                plain = assistant._tool_text({"content": [{"type": "text", "text": "z" * size}]})
+                self.assertEqual(len(plain), 20_000)
+                self.assertEqual(plain.endswith(assistant.TOOL_CUT), cut)
+                self.assertEqual(plain == "z" * size, not cut)
+                data = {"tab": "t1", "url": "https://example.org/", "title": "t", "text": "", "truncated": False}
+                head = "Title: t\nURL: https://example.org/\n\n"
+                data["text"] = "x" * (size - len(head))
+                result = tools.Bridge._ok(data, ("url", "title", "text"), head + data["text"])
+                body = assistant._tool_text(result).split("\n\n", 1)[1]
+                self.assertEqual(body.endswith(assistant.TOOL_CUT), cut)
+                self.assertEqual(body == head + data["text"], not cut)
+
+    def test_a_json_result_the_assistant_cut_says_it_is_incomplete(self):
+        # #860: page_snapshot (up to 500 elements) and evaluate give JSON; cut at 20,000 characters it ended
+        # mid-structure with nothing to say so. Whole up to the limit (with its `untrusted` list's allowance), and
+        # past it marked: what comes before the line does not parse.
+        elements = [{"element": f"e{i}", "role": "link", "name": "n" * 80, "href": "https://example.org/" + "h" * 400}
+                    for i in range(1, 201)]  # fmt: skip
+        snapshot = {"tab": "t1", "url": "https://example.org/", "title": "t", "elements": elements}
+        evaluated = {"tab": "t1", "value": ["v" * 100] * 300}
+        cases = [("page_snapshot", snapshot, ("url", "title", "elements"), None),
+                 ("evaluate", evaluated, ("value",), json.dumps(evaluated["value"], ensure_ascii=False))]  # fmt: skip
+        for tool, data, page, text in cases:
+            with self.subTest(tool=tool):
+                result = tools.Bridge._ok(dict(data), page, text)
+                body = assistant._tool_text(result).split("\n\n", 1)[1]
+                self.assertTrue(body.endswith(assistant.TOOL_CUT), body[-300:])
+                self.assertIn("JSON", assistant.TOOL_CUT)
+                with self.assertRaises(json.JSONDecodeError):
+                    json.loads(body[: -len(assistant.TOOL_CUT)])
+                extra = len(json.dumps(result["structuredContent"], ensure_ascii=False)) - len(
+                    json.dumps(data, ensure_ascii=False)) if text is None else 0  # fmt: skip
+                self.assertEqual(len(body), 20_000 + extra)
+        # A JSON result that fits is whole and parses: no line.
+        small = tools.Bridge._ok({"tab": "t1", "value": [1, 2]}, ("value",), "[1, 2]")
+        self.assertEqual(assistant._tool_text(small).split("\n\n", 1)[1], "[1, 2]")
+        # A result with no text gives its JSON, marked the same way when it is cut.
+        bare = assistant._tool_text({"content": [], "structuredContent": {"value": "w" * 30_000}})
+        self.assertEqual(len(bare), 20_000)
+        self.assertTrue(bare.endswith(assistant.TOOL_CUT))
 
 
 # The Shell's side of #653 under Node: the module, with a stand-in for the one engine call it makes when loaded.
@@ -1223,9 +1320,60 @@ class ShellContextTest(unittest.TestCase):
         self.assertEqual(out["movedSelected"], "page-changed")
 
 
+# NulavioAI.assistantForget under Node, with the tools answering each removal with the error code the test gives
+# ("" for a removal that went through), as callTool does for an {"error": code} answer.
+SHELL_FORGET = """
+const codes = JSON.parse(process.argv[2]);
+const requests = [];
+const fakes = {
+  async callTool(argv, request) {
+    requests.push({ argv, op: request.op });
+    const code = codes[requests.length - 1];
+    if (code) {
+      throw Object.assign(new Error(code), { code });
+    }
+    return { forgotten: true };
+  },
+};
+globalThis.ChromeUtils = { defineESModuleGetters(lazy) { Object.assign(lazy, fakes); } };
+globalThis.Services = {
+  env: { get: () => "" },
+  prefs: { getStringPref: (_name, value) => value, getIntPref: (_name, value) => value },
+  dirsvc: { get: () => ({ path: "/profile" }) },
+};
+globalThis.Ci = { nsIFile: {} };
+const { NulavioAI: ai } = await import(process.argv[1]);
+const results = [];
+for (const _ of codes) {
+  results.push(await ai.assistantForget().then(answer => answer, e => e.code));
+}
+console.log(JSON.stringify({ results, requests }));
+"""
+
+
+@requires_node
+class ShellForgetKeyringTest(unittest.TestCase):
+    """#1375: a removal the system keyring refused (#1324) reaches the Settings pane with a code of the assistant's
+    removal, which has words that say the assistant was not removed and what to do; the Vault's words for the
+    keyring's codes say other things. Any other code goes on as it came."""
+
+    def test_the_keyring_codes_of_a_removal_become_the_removals_own(self):
+        module = (ROOT / "browser" / "shell" / "modules" / "NulavioAI.sys.mjs").as_uri()
+        codes = ["keyring-clear-failed", "keyring-unavailable", "registry", "helper-failed", ""]
+        done = subprocess.run(["node", "--input-type=module", "-e", SHELL_FORGET, module, json.dumps(codes)],
+                              capture_output=True, text=True, timeout=60, check=True)  # fmt: skip
+        out = json.loads(done.stdout)
+        self.assertEqual(out["requests"], [{"argv": ["ai", "assistant"], "op": "forget"}] * len(codes))
+        self.assertEqual(
+            out["results"],
+            ["forget-keyring-clear-failed", "forget-keyring-unavailable", "registry", "helper-failed", {"forgotten": True}],
+        )
+
+
 # The panel itself (browser/shell/assistant/panel.js) on a fake DOM, with a fake browser whose item-list replies the
-# script can hold back: a reply the browser read before a Send reaches the panel after it (#739).
-PANEL_CHIPS = """
+# script can hold back: a reply the browser read before a Send reaches the panel after it (#739). PANEL_FAKES sets them
+# up; the scenarios that follow it import the panel.
+PANEL_FAKES = """
 // The assistant panel (browser/shell/assistant/panel.js) on a fake DOM just big enough for it, with a fake
 // browser whose item-list replies (assistantChips) the script can hold back until after a Send.
 process.on("unhandledRejection", e => {
@@ -1409,6 +1557,11 @@ const send = async (question, mode = "ask") => {
 };
 const finish = () => emit({ type: "done", runId: `run-${starts.length}`, answer: "Ok.", chars: 1, recipient: "Provedor" });
 const out = {};
+"""
+
+PANEL_CHIPS = (
+    PANEL_FAKES
+    + """
 
 // The panel opens with an item the browser kept: it shows it, and Send takes it (the fakes work).
 kept = [item("c1", "Primeira")];
@@ -1967,6 +2120,100 @@ await idle();
 await release();
 out.otherTabReads = reads;
 out.otherTabOffered = $("include-page").textContent;
+
+// #835, order 1: a page item is drawn, and "Resumir" is cancelled by a mode change while the page is read. The browser
+// stores the new page, which replaces the one drawn (one page per message), and the panel removes the new one: the
+// panel then draws what the browser keeps, and a Send names no item the browser no longer has.
+const sendable = (sent, kept) => sent.every(chipId => kept.includes(chipId));
+selected = tab;
+kept = [];
+$("allow-profile").fire("click");
+await idle();
+$("include-page").fire("click");
+await idle();
+out.cancelledPageBefore = shown();
+holdInclude = true;
+$("summarize").fire("click");
+await idle();
+$("ask").fire("change", { target: { name: "mode" } }); // while the page is read
+holdInclude = false;
+includeHeld.splice(0).forEach(answer => answer()); // the browser stores it, in place of the page drawn
+await idle();
+out.cancelledPageKept = kept.map(c => c.chipId);
+out.cancelledPageShown = shown();
+let keptAtSend = kept.map(c => c.chipId);
+await send("Pergunta 25b");
+out.cancelledPageSent = starts.at(-1).chips;
+out.cancelledPageSendable = sendable(out.cancelledPageSent, keptAtSend);
+await finish();
+// The same when two Includes end in reverse order: the newer one is drawn, then the older one's store replaces it in
+// the browser and the panel removes the older one.
+holdInclude = true;
+$("include-page").fire("click");
+await idle();
+$("include-page").fire("click");
+await idle();
+includeHeld.pop()(); // the newer one ends first
+await idle();
+out.reverseIncludeDrawn = shown();
+holdInclude = false;
+includeHeld.splice(0).forEach(answer => answer()); // then the older one
+await idle();
+out.reverseIncludeKept = kept.map(c => c.chipId);
+out.reverseIncludeShown = shown();
+keptAtSend = kept.map(c => c.chipId);
+await send("Pergunta 25c");
+out.reverseIncludeSent = starts.at(-1).chips;
+out.reverseIncludeSendable = sendable(out.reverseIncludeSent, keptAtSend);
+await finish();
+// #835, order 2: an item of tab 1 is drawn. Two deliveries that change no item start their checks: the older one reads
+// tab 2, the newer one tab 1 after the person came back, before either tab event reaches the panel. The newer reply
+// comes first and draws nothing new; the older one, read before it, is read again instead of dropping the item.
+kept = [item("c33", "Trigésima terceira")];
+$("allow-profile").fire("click");
+await idle();
+out.olderCheckBefore = shown();
+let removedBefore = removed.length;
+hold = true;
+selected = otherTab;
+offer = { focus: true, chipId: null };
+await emit({ type: "offer", items: false });
+selected = tab;
+offer = { focus: true, chipId: null };
+await emit({ type: "offer", items: false });
+held.pop()(); // the newer check: tab 1, the items as drawn
+await idle();
+held.shift()(); // the older one, which read tab 2
+await idle();
+await release();
+out.olderCheckShown = shown();
+out.olderCheckRemoved = removed.slice(removedBefore);
+out.olderCheckDrift = $("drift").hidden ? null : $("drift-text").textContent;
+await send("Pergunta 25d");
+out.olderCheckSent = starts.at(-1).chips;
+await finish();
+// The same with a tab event's check: it reads tab 2, then a delivery reads tab 1 after the person came back, and the
+// delivery's reply comes first. The tab event's reply, read before it, does not drop the item (the event of the
+// return to tab 1 has not reached the panel yet).
+kept = [item("c34", "Trigésima quarta")];
+$("allow-profile").fire("click");
+await idle();
+removedBefore = removed.length;
+holdPage = true;
+selected = otherTab;
+activated.forEach(listener => listener({ tabId: otherTab.tabId, windowId: 1 }));
+await idle();
+holdPage = false;
+selected = tab;
+offer = { focus: true, chipId: null };
+await emit({ type: "offer", items: false }); // its check reads tab 1 and is drawn
+pageHeld.splice(0).forEach(answer => answer()); // the tab event's reply, read on tab 2
+await idle();
+out.olderEventShown = shown();
+out.olderEventRemoved = removed.slice(removedBefore);
+await send("Pergunta 25e");
+out.olderEventSent = starts.at(-1).chips;
+await finish();
 
 // #816: another tab is selected while the panel shows an item, and Send is pressed before the panel's check of the
 // selected tab comes back. Send waits for that check, so the item leaves first and the question goes without it; a
@@ -2528,7 +2775,193 @@ older("page-changed");
 await idle();
 out.olderError = { announcements: announced.length - announcementsBefore, checks: pageReads - readsBeforeOldError };
 
+// #799 (OpenCodeReview on #773, round 3): after a pause the composer shows nothing from before it until a ready render
+// has read the conversation and the items again: no line above Send, no "Resumir", Send off. Each case resumes with
+// another recipient while the conversation's reply is held, and comes once plainly and once with a ready render begun
+// before the pause whose item-list reply arrives only after the resume.
+const ready = async () => {
+  blocked = null;
+  recipient = "Provedor";
+  selected = tab;
+  kept = [];
+  threadReply = { historyTurns: 1, historyChars: 23, recipient: "Provedor" };
+  $("allow-profile").fire("click");
+  await idle();
+};
+const holdRender = async () => {
+  hold = true;
+  $("allow-profile").fire("click");
+  await idle();
+  return held.length; // the render's item-list reply is on its way
+};
+const pause = async () => {
+  blocked = "assistant-paused";
+  $("allow-profile").fire("click");
+  await idle();
+};
+const resumeHeld = async to => {
+  blocked = null;
+  recipient = to;
+  holdThread = true;
+  $("allow-profile").fire("click");
+  await idle();
+};
+const releaseThread = async () => {
+  holdThread = false;
+  threadHeld.splice(0).forEach(answer => answer());
+  await idle();
+};
+const composer = () => ({ line: $("send-line").textContent, summarize: !$("summarize").hidden, send: !$("send").disabled });
+const lineAfter = () => $("send-line").textContent.split("|").slice(0, 2);
+// A Send the tools refuse because the assistant was paused: the panel shows the pause, then reads the conversation.
+out.pauseRefused = {};
+for (const [late, to] of [[false, "Quarto"], [true, "Quarto bis"]]) {
+  await ready();
+  const before = lineAfter();
+  const heldReplies = late ? await holdRender() : 0;
+  blocked = "assistant-paused";
+  refuse = "assistant-paused";
+  await send("Pergunta 50");
+  refuse = null;
+  const state = document.body.dataset.state;
+  await resumeHeld(to);
+  if (late) {
+    await release();
+  }
+  const resumed = composer();
+  await releaseThread();
+  out.pauseRefused[late ? "late" : "plain"] = { before, heldReplies, state, ...resumed, after: lineAfter() };
+}
+// A ready render whose item-list reply arrives while the assistant is paused, or only after the resume.
+out.spanPaused = {};
+for (const [late, to] of [[false, "Quinto"], [true, "Sexto"]]) {
+  await ready();
+  const heldReplies = await holdRender();
+  await pause();
+  if (!late) {
+    await release();
+  }
+  await resumeHeld(to);
+  if (late) {
+    await release();
+  }
+  const resumed = composer();
+  await releaseThread();
+  out.spanPaused[late ? "late" : "plain"] = { heldReplies, ...resumed, after: lineAfter() };
+}
+// "Resumir" offered for the selected tab, a pause, then a resume: it waits for the reads like the offer to include.
+out.summarizePaused = {};
+for (const late of [false, true]) {
+  await ready();
+  const before = !$("summarize").hidden;
+  const heldReplies = late ? await holdRender() : 0;
+  await pause();
+  await resumeHeld("Sétimo");
+  if (late) {
+    await release();
+  }
+  const resumed = { summarize: !$("summarize").hidden, include: !$("include-page").hidden };
+  await releaseThread();
+  out.summarizePaused[late ? "late" : "plain"] = { before, heldReplies, ...resumed, after: !$("summarize").hidden };
+}
+threadReply = null;
+recipient = "Provedor";
+
 console.log(JSON.stringify(out));
+"""
+)
+
+# #671: an answer the Markdown renderer cannot take. With the real renderer, a line of 50000 ">" (it nested one quote per
+# ">", one call each, until the stack ran out); with "stub", a renderer that throws on the answer, for the panel's own
+# guard. Either way the conversation is drawn, the panel opens again, a run ends, and "Começar conversa nova" works.
+PANEL_DEEP_ANSWER = (
+    PANEL_FAKES
+    + """
+const kind = process.argv[2];
+const answer = kind === "stub" ? "BOOM: the renderer throws on this answer" : ">".repeat(50000) + " x";
+const errors = () => announced.filter(([level]) => level === "error").map(([, text]) => text);
+const quoteDepth = el => {
+  let depth = 0;
+  for (let at = el?.children.find(c => c instanceof El && c.tagName === "BLOCKQUOTE"); at;
+    at = at.children.find(c => c instanceof El && c.tagName === "BLOCKQUOTE")) {
+    depth++;
+  }
+  return depth;
+};
+const turn = question => ({ state: "done", question, answer, chars: 1, recipient });
+const turnAnswerBox = li => li?.children.find(c => c instanceof El && c.className === "assistant__turn-answer");
+$("answer-section").hidden = true; // as in panel.html
+$("thread-section").hidden = true;
+threadReply = { historyTurns: 1, historyChars: 30, recipient, turns: [turn("Primeira")] };
+await import(process.argv[1]);
+await idle();
+const box = turnAnswerBox($("thread").children[0]);
+out.open = { section: !$("thread-section").hidden, turns: $("thread").children.length, text: box?.textContent,
+  depth: quoteDepth(box), sendDisabled: $("send").disabled, errors: errors() };
+$("allow-profile").fire("click"); // the panel drawn again, as when it is opened again
+await idle();
+out.reopen = { turns: $("thread").children.length, text: turnAnswerBox($("thread").children[0])?.textContent,
+  errors: errors() };
+
+// Send, and the answer is another such answer: it is shown, and Send is Send again.
+await send("Segunda");
+out.sendRunning = { starts: starts.length, button: $("send").textContent };
+threadReply = { historyTurns: 2, historyChars: 60, recipient, turns: [turn("Primeira"), turn("Segunda")] };
+await emit({ type: "done", runId: `run-${starts.length}`, answer, chars: 1, recipient });
+out.done = { button: $("send").textContent, text: $("answer").textContent, depth: quoteDepth($("answer")),
+  turns: $("thread").children.length, errors: errors() };
+
+// The same answer cut by an error, then by a stop: what came is shown, and the run ends.
+await send("Terceira");
+await emit({ type: "delta", runId: `run-${starts.length}`, text: answer });
+await emit({ type: "error", runId: `run-${starts.length}`, code: "provider-timeout" });
+out.error = { button: $("send").textContent, text: $("answer").textContent };
+await send("Quarta");
+await emit({ type: "delta", runId: `run-${starts.length}`, text: answer });
+$("ask").fire("submit"); // "Parar"
+await emit({ type: "done", runId: `run-${starts.length}`, cancelled: true, sent: true });
+out.stopped = { button: $("send").textContent, text: $("answer").textContent };
+
+// "Começar conversa nova".
+threadReply = null;
+$("new-thread").fire("click");
+await idle();
+out.cleared = { sectionHidden: $("thread-section").hidden, turns: $("thread").children.length,
+  announced: announced.some(([, text]) => text === "assistantThreadCleared") };
+await send("Quinta");
+out.afterClear = { starts: starts.length, button: $("send").textContent };
+await finish();
+
+if (kind !== "stub") {
+  // The renderer itself: quotes up to its depth as before, and the text of an answer it cannot draw.
+  const { renderMarkdown } = await import(new URL("../lib/markdown.js", process.argv[1]));
+  const shallow = new El("div");
+  renderMarkdown(shallow, "> a\\n> > b\\n\\nc");
+  out.shallow = { depth: quoteDepth(shallow), text: shallow.textContent };
+  const make = document.createElement;
+  document.createElement = tag => {
+    if (tag === "p") {
+      throw new RangeError("too much recursion");
+    }
+    return make(tag);
+  };
+  const failed = new El("div");
+  renderMarkdown(failed, "Texto **forte**");
+  document.createElement = make;
+  out.fallback = { text: failed.textContent, children: failed.children.length };
+}
+console.log(JSON.stringify(out));
+"""
+)
+
+# A renderer that throws on the answer above, as the real one did on a deep quote (#671): the panel's own guard.
+THROWING_MARKDOWN = """
+export function renderMarkdown(container, text) {
+  if (String(text).startsWith("BOOM")) {
+    throw new RangeError("too much recursion");
+  }
+  container.textContent = String(text ?? "");
+}
 """
 
 
@@ -2682,6 +3115,37 @@ class PanelChipsTest(unittest.TestCase):
         self.assertTrue(out["resumedNoPageHidden"])
         self.assertEqual(out["resumedAfter"], ["assistantSendLine", "Terceiro"])
 
+    def test_after_a_send_refused_for_a_pause_the_line_waits_for_the_reads(self):
+        out = self._run()  # #799: neither the reads after the refusal nor a render from before draw into the composer
+        for case, to in (("plain", "Quarto"), ("late", "Quarto bis")):
+            got = out["pauseRefused"][case]
+            self.assertEqual(got["before"], ["assistantSendLine", "Provedor"], case)
+            self.assertEqual(got["heldReplies"], 1 if case == "late" else 0, case)
+            self.assertEqual(got["state"], "blocked", case)
+            self.assertEqual(got["line"], "", case)  # not the recipient or the size from before the pause
+            self.assertFalse(got["send"], case)
+            self.assertEqual(got["after"], ["assistantSendLine", to], case)
+
+    def test_a_render_whose_list_reply_spans_a_pause_draws_no_line(self):
+        out = self._run()  # #799: the reply arrives during the pause, or after the resume
+        for case, to in (("plain", "Quinto"), ("late", "Sexto")):
+            got = out["spanPaused"][case]
+            self.assertEqual(got["heldReplies"], 1, case)
+            self.assertEqual(got["line"], "", case)  # the render from before the pause does not draw for the resumed one
+            self.assertFalse(got["summarize"], case)
+            self.assertFalse(got["send"], case)  # nor turn Send on before the resumed render's reads
+            self.assertEqual(got["after"], ["assistantSendLine", to], case)
+
+    def test_after_a_pause_summarise_waits_for_the_reads(self):
+        out = self._run()  # #799
+        for case in ("plain", "late"):
+            got = out["summarizePaused"][case]
+            self.assertTrue(got["before"], case)
+            self.assertEqual(got["heldReplies"], 1 if case == "late" else 0, case)
+            self.assertFalse(got["summarize"], case)
+            self.assertFalse(got["include"], case)
+            self.assertTrue(got["after"], case)  # offered again once the selected tab is read
+
     def test_a_render_does_not_cancel_a_tab_event_check_on_its_way(self):
         out = self._run()  # #773 (OpenCodeReview, round 3): the tab event's reply drops the item it does not hold
         self.assertEqual(out["tabEventBefore"], ["c21"])
@@ -2767,6 +3231,35 @@ class PanelChipsTest(unittest.TestCase):
         # Another tab read by one of them: the other is read again and the panel offers the tab selected now.
         self.assertEqual(out["otherTabReads"], 3)
         self.assertIn("assistantIncludePage|Outra", out["otherTabOffered"])
+
+    def test_a_cancelled_include_leaves_the_panel_drawing_what_the_browser_keeps(self):
+        out = self._run()  # #835, order 1: storing it replaced the page drawn, in the browser
+        self.assertEqual(len(out["cancelledPageBefore"]), 1)
+        self.assertEqual(out["cancelledPageKept"], [])
+        self.assertEqual(out["cancelledPageShown"], out["cancelledPageKept"])
+        self.assertTrue(out["cancelledPageSendable"], out["cancelledPageSent"])  # not refused with page-changed
+        self.assertEqual(out["cancelledPageSent"], [])
+
+    def test_two_includes_that_end_in_reverse_order_leave_the_panel_drawing_what_the_browser_keeps(self):
+        out = self._run()  # #835, order 1
+        self.assertEqual(len(out["reverseIncludeDrawn"]), 1)
+        self.assertEqual(out["reverseIncludeShown"], out["reverseIncludeKept"])
+        self.assertTrue(out["reverseIncludeSendable"], out["reverseIncludeSent"])
+        self.assertEqual(out["reverseIncludeSent"], out["reverseIncludeShown"])
+
+    def test_an_older_check_does_not_drop_an_item_a_newer_check_kept(self):
+        out = self._run()  # #835, order 2
+        self.assertEqual(out["olderCheckBefore"], ["c33"])
+        self.assertEqual(out["olderCheckShown"], ["c33"])
+        self.assertEqual(out["olderCheckRemoved"], [])
+        self.assertIsNone(out["olderCheckDrift"])  # no "era de outra aba" notice
+        self.assertEqual(out["olderCheckSent"], ["c33"])  # the person is on tab 1: the item goes
+
+    def test_an_older_tab_event_check_does_not_drop_an_item_a_newer_check_kept(self):
+        out = self._run()  # #835, order 2, with a tab event's check as the older one
+        self.assertEqual(out["olderEventShown"], ["c34"])
+        self.assertEqual(out["olderEventRemoved"], [])
+        self.assertEqual(out["olderEventSent"], ["c34"])
 
     def test_a_send_waits_for_the_check_of_a_tab_selected_meanwhile(self):
         out = self._run()  # #816: another tab selected, Send pressed before the panel's check of it comes back
@@ -2938,6 +3431,69 @@ class PanelChipsTest(unittest.TestCase):
         out = self._run()  # #760, OpenCodeReview on #883
         self.assertTrue(out["focusTabNoScroll"])
         self.assertTrue(out["focusGoneScrolls"])
+
+
+@requires_node
+class PanelDeepAnswerTest(unittest.TestCase):
+    """#671: an answer the Markdown renderer could not take (a line of thousands of ">") broke the panel of that window:
+    the conversation was not drawn, the panel did not open again, and Send stayed "Parar". The renderer bounds quote
+    nesting and shows such an answer as text, and the panel survives a renderer that throws all the same."""
+
+    _out: dict | None = None
+
+    @classmethod
+    def _run(cls, kind: str) -> dict:
+        if cls._out is None:
+            cls._out = {}
+        if kind not in cls._out:
+            with tempfile.TemporaryDirectory() as tmp:
+                panel = shell_package(Path(tmp))
+                if kind == "stub":
+                    (Path(tmp) / "lib" / "markdown.js").write_text(THROWING_MARKDOWN)
+                done = subprocess.run(["node", "--input-type=module", "-e", PANEL_DEEP_ANSWER, panel.as_uri(), kind],
+                                      capture_output=True, text=True, timeout=60, check=False)  # fmt: skip
+            if done.returncode:
+                raise AssertionError(f"the panel script failed ({done.returncode}): {done.stderr[-2000:]}")
+            cls._out[kind] = json.loads(done.stdout)
+        return cls._out[kind]
+
+    def _the_panel_keeps_working(self, out: dict, text: str) -> None:
+        self.assertEqual(out["open"]["section"], True)  # the conversation is shown, with "Começar conversa nova"
+        self.assertEqual(out["open"]["turns"], 1)
+        self.assertEqual(out["open"]["text"], text)
+        self.assertFalse(out["open"]["sendDisabled"])
+        self.assertEqual(out["open"]["errors"], [])
+        self.assertEqual(out["reopen"], {"turns": 1, "text": text, "errors": []})
+        self.assertEqual(out["sendRunning"], {"starts": 1, "button": "assistantStop"})
+        self.assertEqual(out["done"]["button"], "assistantSend")
+        self.assertEqual(out["done"]["text"], text)
+        self.assertEqual(out["done"]["turns"], 1)  # the earlier turn above, the latest one below
+        self.assertEqual(out["done"]["errors"], [])
+        self.assertEqual(out["error"]["button"], "assistantSend")
+        self.assertEqual(out["error"]["text"], text)
+        self.assertEqual(out["stopped"]["button"], "assistantSend")
+        self.assertEqual(out["stopped"]["text"], text)
+        self.assertEqual(out["cleared"], {"sectionHidden": True, "turns": 0, "announced": True})
+        self.assertEqual(out["afterClear"], {"starts": 4, "button": "assistantStop"})
+
+    def test_a_deep_quote_is_drawn_capped_and_the_panel_keeps_working(self):
+        out = self._run("real")
+        # Eight quotes, then the rest of the line as it is: the ">" left over and the text.
+        self._the_panel_keeps_working(out, ">" * (50000 - 8) + " x")
+        self.assertEqual(out["open"]["depth"], 8)
+        self.assertEqual(out["done"]["depth"], 8)
+
+    def test_quotes_within_the_depth_are_drawn_as_before(self):
+        out = self._run("real")
+        self.assertEqual(out["shallow"], {"depth": 2, "text": "abc"})
+
+    def test_an_answer_the_renderer_cannot_draw_is_shown_as_text(self):
+        out = self._run("real")
+        self.assertEqual(out["fallback"], {"text": "Texto **forte**", "children": 0})
+
+    def test_the_panel_survives_a_renderer_that_throws(self):
+        out = self._run("stub")
+        self._the_panel_keeps_working(out, "BOOM: the renderer throws on this answer")
 
 
 if __name__ == "__main__":

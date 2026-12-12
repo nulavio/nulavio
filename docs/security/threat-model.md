@@ -68,7 +68,7 @@ Each scenario lists: assets · adversary · preconditions · trust boundary · i
 | Preconditions | User installed it, or an installed extension pushes a malicious update |
 | Boundary | TB3 |
 | Impact | With `<all_urls>`: read and modify every page, exfiltrate typed credentials, cookies via the `cookies` API |
-| Preventive | **Now:** only Mozilla-signed extensions load; one default extension (uBO), pinned by SHA-256; Mozilla's add-on blocklist (Remote Settings) left enabled; extensions are off in private windows unless the user allows them. **Planned:** permission review screen in onboarding; "high-risk permission" labels; allow-list mode for managed profiles **(B)** |
+| Preventive | **Now:** only Mozilla-signed extensions load; one default extension (uBO), pinned by SHA-256; Mozilla's add-on blocklist (Remote Settings) left enabled; extensions are off in private windows unless the user allows them, except uBO in the Nulavio build: its policy (`private_browsing: true`) lets it run in private windows, and the Add-ons page offers no switch to take that back while the policy stands (the person can only turn uBO off everywhere, which the first run says in its welcome or last step while uBO is active, and the normal new tab after it until that line has been seen, #1369; `test_filter_private_window` checks it runs there, #1275: [extension model](../architecture/extension-model.md#track-b-mechanics)). **Planned:** permission review screen in onboarding; "high-risk permission" labels; allow-list mode for managed profiles **(B)** |
 | Detective | **Now:** `nulavio doctor` lists extensions and flags any not pinned by Nulavio. **Planned:** alert when a new extension appears outside the browser UI; diff permissions on updates |
 | Limitations | Users can grant any extension broad access; we cannot audit closed-source update behaviour |
 | Tests | `test_lock_is_well_formed`, `test_validation_rejects_untrusted_sources`, `test_tampered_cache_is_not_installed` |
@@ -387,10 +387,10 @@ The item was removed before it shipped (#460, 2026-11-17): Nulavio no longer ask
 | Preconditions | The person added a web service in Settings (none is added by default) and clicks a menu item that names it |
 | Boundary | TB23 |
 | Impact | The service receives the selected text (at most 5,000 characters) or the page's address with its query, on that click. A page can arrange what is selected, but not make the click |
-| Preventive | Nothing before the click; items only for services the person added, each naming its service; the address's fragment is removed; literal addresses of this computer and of private, shared, link-local and reserved ranges (IPv4, and IPv6 including the forms that carry an IPv4 address) and names without a dot or with a listed local suffix are refused; private windows show the items only when allowed; a typed service must be https with a host not built from the page |
+| Preventive | Nothing before the click; items only for services the person added, each naming its service; the address sent is the one the menu was opened on, and only while the tab still shows it (#1176); the address's fragment is removed; literal addresses of this computer and of private, shared, link-local and reserved ranges (IPv4, and IPv6 including the forms that carry an IPv4 address) and names without a dot or with a listed local suffix are refused; private windows show the items only when allowed; a typed service must be https with a host not built from the page |
 | Detective | The item says the service and, when refused, why; Settings says what each service receives |
 | Limitations | A local name not on the suffix list (a LAN host named like a public one) is not recognised: names are not resolved to decide. A token a site put in its own query goes with the address |
-| Tests | `test_web_services` (addresses, refusals, the request recorded and cancelled, private windows) |
+| Tests | `test_web_services` (addresses, refusals, the request recorded and cancelled, private windows); `test_service_menu` (the experiment sends the page clicked, and nothing for a tab that moved since) |
 | Residual | Medium for the token in a query; listed as R80 |
 
 

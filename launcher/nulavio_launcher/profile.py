@@ -29,14 +29,17 @@ import secrets
 import shutil
 import stat
 import struct
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from . import log, paths, prefs
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+NAME_RULES = "1-32 chars, lowercase letters, digits and '-', not starting with '-'"  # what NAME_RE takes, in words
 SETTINGS_SCHEMA = 1
 BASELINE_VERSION = "2026.10-preview.1"
 USER_JS_HEADER = (
@@ -76,8 +79,7 @@ def _reused_pid(pid: int, lock: Path, profile_dir: Path) -> bool:
         return False
     try:
         exe = _executable_path(pid)
-        # Read as paths are: a profile directory whose name is not UTF-8 keeps its bytes (#942).
-        argv = os.fsdecode(Path(f"/proc/{pid}/cmdline").read_bytes()).split("\0")
+        argv = _command_line(pid)
     except OSError:
         return False
     if Path(exe).name in ENGINE_NAMES:
@@ -93,18 +95,53 @@ def _executable_path(pid: int) -> str:
     """The path of process `pid`'s executable, from /proc/<pid>/exe's target. " (deleted)" ends it when the executable
     was replaced (a package update) while the process ran, and is taken off, unless the file of that literal name is
     the process's executable (compared as files): an executable whose own name ends so. A file of that name beside a
-    replaced executable is not (#1074 review)."""
+    replaced executable is not (#1074 review).
+
+    Reading the link looks nowhere else, but comparing the files looks at the executable's own file system, which may
+    be a network mount whose server no longer answers (#1448): that comparison is a bounded look (`_bounded_look`),
+    and one that is not done in time raises TimeoutError, an OSError, so the process is kept for the engine."""
     exe = f"/proc/{pid}/exe"
     target = os.readlink(exe)
     if target.endswith(_DELETED):
-        try:
-            literal, running = os.stat(target), os.stat(exe)
-            if (literal.st_dev, literal.st_ino) == (running.st_dev, running.st_ino):
-                return target
-        except OSError:
-            pass
-        return target.removesuffix(_DELETED)
+        same = _bounded_look(lambda: _same_file(target, exe))
+        if same is None:
+            raise TimeoutError(f"the executable of {pid} did not answer")
+        return target if same else target.removesuffix(_DELETED)
     return target
+
+
+def _command_line(pid: int) -> list[str]:
+    """Process `pid`'s command line, one string per argument, read as paths are: a profile directory whose name is not
+    UTF-8 keeps its bytes (#942).
+
+    To give /proc/<pid>/cmdline, the kernel reads the process's memory under its mmap lock, and so may wait as long as
+    a process stuck on a network mount whose server no longer answers (its program installed there, say) keeps that
+    lock held, or wanted for writing (#1463; read in the kernel's code, not reproduced). That read is a bounded look
+    (`_bounded_look`), and one that is not done in time raises TimeoutError, an OSError, so the process is kept for
+    the engine. An error of the read (the process gone, another user's) is raised
+    here, in the caller's thread, as before."""
+
+    def read() -> bytes | OSError:
+        try:
+            return Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError as error:
+            return error  # not raised in the look's thread, where it would only be printed
+
+    raw = _bounded_look(read)
+    if raw is None:
+        raise TimeoutError(f"the command line of {pid} could not be read in time")
+    if isinstance(raw, OSError):
+        raise raw
+    return os.fsdecode(raw).split("\0")
+
+
+def _same_file(literal: str, exe: str) -> bool:
+    """Whether the file at `literal` is the one `exe` leads to (/proc/<pid>/exe); not when either cannot be read."""
+    try:
+        there, running = os.stat(literal), os.stat(exe)
+    except OSError:
+        return False
+    return (there.st_dev, there.st_ino) == (running.st_dev, running.st_ino)
 
 
 def _engine_child(argv: list[str], exe: str, pid: int) -> bool:
@@ -115,15 +152,19 @@ def _engine_child(argv: list[str], exe: str, pid: int) -> bool:
     with `exe`, the process's executable, and " -contentproc ": an engine run by another path (relative, removed, in a
     folder whose name holds " -contentproc ") is not one (#1074 review). The title alone is not enough: an engine run
     with no argument by a file of that very name, removed since, shows the same one string. A fork server's child was
-    forked and never ran exec (`_forked_without_exec`); an engine that holds a lock ran it (#1074 review, round 3)."""
+    forked and never ran exec (`_forked_without_exec`); an engine that holds a lock ran it (#1074 review, round 3).
+
+    Whether the title is a file is looked up in the executable's folder, which may be on a network mount whose server
+    no longer answers (#1448): that is a bounded look (`_bounded_look`), and one that is not done in time is not a
+    child, so the process is kept for the engine."""
     if len(argv) > 1 and argv[1] == "-contentproc":
         return True
     title = argv[0]
     return (
         f"{title} ".startswith(f"{exe} -contentproc ")
         and not any(argv[1:])
-        and not os.path.lexists(title)
         and _forked_without_exec(pid)
+        and _bounded_look(lambda: not os.path.lexists(title)) is True
     )
 
 
@@ -171,10 +212,57 @@ def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int, start
     names an engine in this PID namespace, or none, it settles it instead of the lock's PID and time (#1083), before
     that lock is read: an engine starting there holds it before it makes the lock (#1142 review). Anything
     less certain (no profile named, a relative path, one that cannot be
-    read, a lock that names another process or is older than it, a time that cannot be read) is not."""
+    read, a lock that names another process or is older than it, a time that cannot be read) is not.
+
+    That folder is looked at in a thread of its own, for at most `LOOK_SECONDS` (`_bounded_look`, #1086): on a network
+    mount whose server no longer answers (NFS `hard`, SSHFS), opening or reading it does not return, and the command
+    (`vault status`, with the protection's lock held) would wait as long. A look that does not end in time is not this
+    process either, the safe side."""
     named = _profile_argument(argv)
     if not named or not os.path.isabs(named):
         return False
+    return _bounded_look(lambda: _another_profiles_folder(named, profile_dir, pid, started)) is True
+
+
+_Answer = TypeVar("_Answer")
+
+
+def _bounded_look(look: Callable[[], _Answer]) -> _Answer | None:
+    """What `look` answers, run in a thread of its own for at most `LOOK_SECONDS`; None when it does not end in time.
+
+    The looks at files that reading an engine's lock makes beyond /proc (another profile's folder, #1086; the
+    executable's file and a fork server's child's title, #1448) may be on a network mount whose server no longer
+    answers (NFS `hard`, SSHFS), where they do not return, and the command (`vault status`, with the protection's lock
+    held) would wait as long; so may the read of the process's command line, which may wait on the process's mmap lock
+    (#1463). Each caller reads None as the safe side: the process is kept for the engine. A look that
+    did not end is left to end by itself, and while it has not, the next one is not started and is None at once, so a
+    process never has more than one such thread. None too when no thread can be started (a limit on threads)."""
+    global _pending_look
+    with _look_guard:
+        if _pending_look is not None and _pending_look.is_alive():
+            return None  # an earlier look still waits on a file system that does not answer
+        answer: list[_Answer] = []
+        # A daemon: it never holds the command's exit.
+        thread = threading.Thread(target=lambda: answer.append(look()), name="bounded-look", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            return None  # not looked at
+        _pending_look = thread
+    thread.join(LOOK_SECONDS)
+    return answer[0] if answer else None
+
+
+# How long `_bounded_look` waits (#1086): a local file system answers in well under a millisecond, a network mount
+# that answers in a few.
+LOOK_SECONDS = 2.0
+_look_guard = threading.Lock()
+_pending_look: threading.Thread | None = None
+
+
+def _another_profiles_folder(named: str, profile_dir: Path, pid: int, started: float) -> bool:
+    """The look at the folder `named` for `_another_profiles_engine`, in its own thread: what that says. An error
+    anywhere is not this process."""
     try:
         folder = os.open(named, os.O_PATH | os.O_DIRECTORY)
     except OSError:
@@ -395,7 +483,14 @@ class Profile:
         fcntl lock cannot be read, or a lock held there is not the one this folder's engine takes (#1142 review).
 
         `strict`: a lock that is there and cannot be read (an I/O error, no permission) raises that OSError instead of
-        being taken for no lock; no lock, or a "lock" that is no link (an engine on Linux makes a link), is still none.
+        being taken for no lock; no lock, or a "lock" that is no link (an engine on Linux makes a link), is still none,
+        unless `.parentlock` is held (#1168). An engine takes that lock before it makes its link (nsProfileLock::Lock:
+        LockWithFcntl, then LockWithSymlink), so one started outside the launcher holds it with no link for a moment,
+        and the strict readers (an interrupted protection's undo, the watcher and "lock on exit", the AI Bridge's
+        clean-up) would read it as no engine and delete or unmount what it opens. Held by an engine's lock with a PID
+        this process can see, that PID is the engine's; any other lock held there (an engine in a PID namespace this
+        process cannot see, a lock of another shape) raises OSError(EBUSY), as a lock that cannot be read. Without
+        `strict` nothing changes: a missing link is no engine.
         """
         lock = self.path / "lock"
         # The link and the engine's lock are read in the same folder, through one handle: a folder moved to P in
@@ -409,11 +504,19 @@ class Profile:
             folder = None
         try:
             pid = self._link_pid(folder, strict=strict)
-            held = parentlock_holder(folder) if pid is not None and folder is not None else None
+            held = parentlock_holder(folder) if (pid is not None or strict) and folder is not None else None
         finally:
             if folder is not None:
                 os.close(folder)
         if pid is None:
+            # Strict, no link (#1168): an engine starting holds `.parentlock` before it makes its link. Its PID when
+            # the lock is of the engine's shape and the kernel names the holder; any other held lock cannot be read as
+            # an engine's or as none, so it is a lock that cannot be read, as `strict` raises one.
+            if held is not None and held[0]:
+                if held[1]:
+                    return held[1]
+                unnamed = "the engine's .parentlock is held by a process that cannot be named"
+                raise OSError(errno.EBUSY, unnamed, str(self.path / ".parentlock"))
             return None
         # The engine's own lock answers first (#1083): nobody holds P/.parentlock, so no engine has this profile,
         # whatever process got the PID and whatever its command line says; someone does, so an engine has it, whatever
@@ -484,7 +587,7 @@ class Profile:
 def validate_name(name: str) -> str:
     # fullmatch: `$` also matches before one final line feed, and "work\n" split one-line messages (#1053).
     if not NAME_RE.fullmatch(name):
-        raise ProfileError("profile names: 1-32 chars, lowercase letters, digits and '-', not starting with '-'")
+        raise ProfileError(f"profile names: {NAME_RULES}")
     return name
 
 
@@ -499,14 +602,88 @@ def get(name: str) -> Profile:
     return Profile(name=name, path=paths.profiles_root() / name)
 
 
-def list_profiles() -> list[Profile]:
+# What Path.is_dir() takes for "no folder there" on Python 3.11 to 3.13 as well: nothing there, a link that leads
+# nowhere or in a loop. It raised any other error, and 3.14 returns False for every error (#1077).
+_NOT_THERE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
+
+
+def _profile_entries() -> list[tuple[Path, OSError | None]]:
+    """Each entry of the profiles root under a name this launcher opens, in order: with None when it is a folder (or
+    a link to one, which is refused where it is used), with the error when it cannot be looked at. The name is checked
+    before the entry is looked at, and each look is its own: a link into a folder this user cannot enter (EACCES) or a
+    protected profile's volume whose daemon is gone (ENOTCONN) is that one entry, never the end of the listing (#1077).
+    """
     root = paths.profiles_root()
     if not root.is_dir():
         return []
-    return [get(p.name) for p in sorted(root.iterdir()) if p.is_dir() and NAME_RE.fullmatch(p.name)]
+    found: list[tuple[Path, OSError | None]] = []
+    for entry in sorted(root.iterdir()):
+        if not NAME_RE.fullmatch(entry.name):
+            continue
+        try:
+            mode = os.stat(entry).st_mode  # followed, as is_dir() did
+        except OSError as exc:
+            if exc.errno not in _NOT_THERE:
+                found.append((entry, exc))
+            continue
+        if stat.S_ISDIR(mode):
+            found.append((entry, None))
+    return found
+
+
+def list_profiles() -> list[Profile]:
+    return [get(entry.name) for entry, error in _profile_entries() if error is None]
+
+
+def unreadable_profiles() -> list[tuple[Path, OSError]]:
+    """The entries under a profile's name that cannot be looked at, with the error: `profile list`, doctor and
+    `vault status` say each one, as one line, beside the profiles they list (#1077)."""
+    return [(entry, error) for entry, error in _profile_entries() if error is not None]
+
+
+def unreadable_profile_message(path: Path, error: OSError) -> str:
+    """One line for an entry under a profile's name that cannot be looked at, with the path as bash reads it. "Skipped"
+    fits each command that says it: `profile list` does not list it, doctor checks nothing in it, and `vault status`
+    gives it this line as its row instead of a status (#1077 review)."""
+    quoted = shell_quoted(path)
+    reason = error.strerror or errno.errorcode.get(error.errno or 0, "error")
+    try:
+        link = stat.S_ISLNK(os.lstat(path).st_mode)
+    except OSError:
+        link = False
+    if link:
+        # Never followed further: doctor refuses a link at a profile's place (paths.check_private) once it can be listed.
+        return (
+            f"the profile entry {quoted} is a link, and what it leads to cannot be looked at ({reason}), so it is "
+            "skipped: remove the link itself if you no longer need it"
+        )
+    if error.errno == errno.ENOTCONN:
+        # A protection's volume left mounted with nothing serving it: unmounted first, as refused_folder_message says
+        # of one under a refused name.
+        return (
+            f"the profile folder {quoted} cannot be read ({reason}; a protected profile's volume left mounted?), so it "
+            f"is skipped: close Nulavio, unmount it with `fusermount -u {quoted}` (or `fusermount3 -u`), then run "
+            "this command again"
+        )
+    return (
+        f"the profile entry {quoted} cannot be looked at ({reason}), so it is skipped: check its permissions, "
+        "and what is mounted there"
+    )
 
 
 _STAGING = ".plaintext-migrating"  # vault/storage.py: where a protection keeps the profile's files while it copies them
+
+
+def _folder_beside(path: Path) -> bool:
+    """Whether the staging folder or the P.vault beside a refused name is there: a folder, never a link (nor followed
+    through one). One that cannot be looked at (a volume whose daemon is gone, ENOTCONN; EIO) is there too, in every
+    Python: Path.is_dir() raised that on 3.11 to 3.13, which ended the three listings in a traceback, and 3.14 took it
+    for nothing there, which left a lone P.vault unseen or said a rename beside an interrupted protection (#1077
+    review)."""
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError as exc:
+        return exc.errno not in _NOT_THERE
 
 
 def _refused_state(path: Path) -> str | None:
@@ -515,7 +692,7 @@ def _refused_state(path: Path) -> str | None:
     volume left at P with no daemon: ENOTCONN), a "folder", a protected profile's "vault" folder restored alone, with
     no folder to mount it at (round 3), or None (#1056 review, round 2)."""
     staging = path.with_name(path.name + _STAGING)
-    interrupted = staging.is_dir() and not staging.is_symlink()
+    interrupted = _folder_beside(staging)
     try:
         # os.lstat itself: Path.is_symlink() raises on Python 3.11 to 3.13 for an errno other than ENOENT, ENOTDIR,
         # EBADF or ELOOP, and on 3.14 it, is_dir() and lexists() return False, which made a dead volume at P look
@@ -533,8 +710,7 @@ def _refused_state(path: Path) -> str | None:
         return "interrupted"
     if mode is not None and stat.S_ISDIR(mode):
         return "folder"
-    vault = path.with_name(path.name + ".vault")
-    return "vault" if mode is None and vault.is_dir() and not vault.is_symlink() else None
+    return "vault" if mode is None and _folder_beside(path.with_name(path.name + ".vault")) else None
 
 
 def refused_folders() -> list[Path]:
@@ -554,9 +730,16 @@ def refused_folders() -> list[Path]:
     return sorted(found)
 
 
+# The bidi formatting controls: the marks (U+061C, U+200E, U+200F), the embeddings and overrides (U+202A-U+202E) and
+# the isolates (U+2066-U+2069), the set the Shell's lib/names.js removes from a name put into a sentence (#796).
+_BIDI_CONTROLS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+
+
 def shell_quoted(path: Path) -> str:
     """The path as bash reads it back, in one line: `$'...'` turns `\\n` into the line feed again. A plain repr pasted
-    into a shell is a different path, with a backslash and an `n` (#1056 review, round 2)."""
+    into a shell is a different path, with a backslash and an `n` (#1056 review, round 2). One line also for
+    str.splitlines(), which ends a line at U+0085, U+2028 and U+2029 too (#1078). And drawn in the order bash reads it:
+    a bidi formatting control in it is written as its bytes too (#1164)."""
     out = []
     for char in str(path):
         code = ord(char)
@@ -568,9 +751,20 @@ def shell_quoted(path: Path) -> str:
             out.append(f"\\x{code:02x}")
         elif 0xDC80 <= code <= 0xDCFF:  # a byte that is not UTF-8, kept by the file system encoding
             out.append(f"\\x{code - 0xDC00:02x}")
+        elif char in "\x85\u2028\u2029" or char in _BIDI_CONTROLS:
+            # Lines for str.splitlines(), as \n and the C0 separators above are: written as their UTF-8 bytes, which
+            # bash puts back whatever its locale, so that the message stays one line for every reader (#1078). The
+            # same for a bidi control, which a terminal or a viewer that renders bidi text would obey: the rest of the
+            # path, its last name too, drawn in another order than the one bash reads (#1164).
+            out.append("".join(f"\\x{byte:02x}" for byte in char.encode("utf-8")))
         else:
             out.append(char)
     return "$'" + "".join(out) + "'"
+
+
+# The name a refused folder is renamed to: one this launcher opens, said with its rules and an example, since a name
+# it refuses (`Work`) would then be shown nowhere, neither listed nor said as a refused folder (#1078).
+_NEW_NAME = f"a name NEW ({NAME_RULES}; such as work-2) for which no NEW, NEW.vault or NEW.plaintext-migrating exists yet"
 
 
 def refused_folder_message(path: Path) -> str:
@@ -587,8 +781,8 @@ def refused_folder_message(path: Path) -> str:
         # Settled first, by path: until then the profile's files may be only in the staging folder beside it.
         return (
             f"the profile folder {quoted} has a name that ends in a line feed, which this launcher no longer opens, "
-            f"and a protection of it was interrupted: with Nulavio closed, run `nulavio vault status --path {quoted}` "
-            "first, which settles it, then `nulavio profile list` again"
+            f"and a protection may have been interrupted. With Nulavio closed, run `nulavio vault status --path {quoted}` "
+            "first. If it recovers the profile, run `nulavio profile list` again. If it refuses, keep the files in place"
         )
     if state == "unreachable":
         # Something at P cannot be looked at (a protection's volume left mounted with no daemon, ENOTCONN): unmounted
@@ -603,14 +797,14 @@ def refused_folder_message(path: Path) -> str:
         return (
             f"the protected profile {quoted} has a name that ends in a line feed, which this launcher no longer opens, "
             f"and only its encrypted folder {shell_quoted(path.with_name(path.name + '.vault'))} is there: rename that "
-            "folder to NEW.vault, for a name NEW for which no NEW, NEW.vault or NEW.plaintext-migrating exists yet, "
-            "and make an empty folder NEW beside it (`mkdir -m 700 NEW`), where its files are opened"
+            f"folder to NEW.vault, for {_NEW_NAME}, and make an empty folder NEW beside it (`mkdir -m 700 NEW`), "
+            "where its files are opened"
         )
     return (
         f"the profile folder {quoted} has a name that ends in a line feed, which this launcher no longer opens; "
         f"its data is still there. With Nulavio closed (and the profile locked with `nulavio vault lock --path {quoted}` "
-        "if it is protected), rename that folder to a name NEW for which no NEW, NEW.vault or NEW.plaintext-migrating "
-        "exists yet, and the '.vault' folder beside it, if there is one, to NEW.vault"
+        f"if it is protected), rename that folder to {_NEW_NAME}, and the '.vault' folder beside it, if there is one, "
+        "to NEW.vault"
     )
 
 
@@ -841,10 +1035,17 @@ def next_launch_prefs(profile: Profile, settings: dict[str, Any] | None) -> dict
     except UnicodeEncodeError:
         # A value in prefs.js that is not text, such as an escaped lone surrogate: the launch stops on its digest.
         raise ProfileError(f"{target} has a value that cannot be written as UTF-8") from None
+    # Without what a killed bridge left, which that launch takes out before its audit (#827).
     if appended:
-        values = prefs.parse_user_prefs(_appended_text(_read_prefs_js(target), appended))
+        existing = without_killed_bridge_marks(_read_prefs_js(target).encode("utf-8")).decode("utf-8")
+        values = prefs.parse_user_prefs(_appended_text(existing, appended))
     else:
-        values = prefs.read_user_prefs(target)
+        try:
+            data = paths.read_private_file(target)
+        except FileNotFoundError:
+            data = b""
+        # As prefs.read_user_prefs reads it.
+        values = prefs.parse_user_prefs(without_killed_bridge_marks(data).decode("utf-8", errors="replace"))
     values.update(prefs.parse_user_prefs(prefs.render(_enforced_prefs(profile), USER_JS_HEADER)))
     return values
 
@@ -859,7 +1060,11 @@ def prepare_for_launch(profile: Profile, context: dict[str, str]) -> list[str]:
     were newly written into prefs.js.
     """
     with _profile_write_lock(profile):
-        return _prepare_locked(profile, context)
+        profile.require_not_running()
+        # From that look until the profile is prepared, the engine's own lock keeps out an engine started meanwhile by
+        # anything but this launcher, which would load prefs.js before it is replaced or save over it (#842).
+        with engine_lock(profile.path, profile.name) as engine_locked:
+            return _prepare_locked(profile, context, engine_locked)
 
 
 @contextlib.contextmanager
@@ -874,8 +1079,8 @@ def _profile_write_lock(profile: Profile):
         ) from None
 
 
-def _prepare_locked(profile: Profile, context: dict[str, str]) -> list[str]:
-    profile.require_not_running()
+def _prepare_locked(profile: Profile, context: dict[str, str], engine_locked: bool) -> list[str]:
+    _remove_killed_bridge_marks(profile)
     settings = profile.load_settings()
     previous = settings.pop("pending_seed_write", None)
     if previous:
@@ -923,7 +1128,7 @@ def _prepare_locked(profile: Profile, context: dict[str, str]) -> list[str]:
         except OSError:
             staged.unlink()
             raise
-        _append_locked(profile, profile.path / "prefs.js", to_write, staged)
+        _append_locked(profile, profile.path / "prefs.js", to_write, staged, engine_locked=engine_locked)
     settings.update(completed)
     settings["pending_prefs"] = {}
 
@@ -976,10 +1181,61 @@ def prefs_js_lock(profile_dir: Path, *, wait: float | None = None):
         os.close(fd)  # releases the lock
 
 
-def _append_locked(profile: Profile, target: Path, items: list[tuple[str, prefs.PrefValue]], staged: Path) -> None:
-    # Checked again under the lock, which may have been waited for behind the AI Bridge: a profile an engine
-    # opened meanwhile is that engine's (review 2 of #826).
-    profile.require_not_running()
+@contextlib.contextmanager
+def engine_lock(profile_dir: Path, name: str):
+    """The engine's own lock on a profile, held by the launcher while it reads and then replaces the profile's prefs.js
+    (#842): a write lock over the whole of its `.parentlock`, the lock an engine must take before it opens the profile
+    (nsProfileLock::LockWithFcntl, F_SETLK, before its `+` lock link and before it reads prefs.js). An engine started
+    meanwhile, from anywhere (the packaged browser run directly, the engine's own profile menu), cannot take it: it
+    tries again every 100 ms for up to 5 s (LockProfile, toolkit/xre/nsAppRunner.cpp) and opens the profile once the
+    launcher lets go, loading the replaced file, so it neither loads the file the launcher is about to replace nor
+    saves over it. Only a lock held past those 5 s makes it report the profile as in use; the launcher holds it for a
+    few file operations.
+
+    Taken after the caller's own look (`running_pid`) and under prefs_js_lock, as an open-file-description lock: it
+    conflicts with the engine's POSIX lock, and it is not let go when this process closes another handle on that file
+    (`parentlock_holder` does, and a POSIX lock would go with it). Never waited for: an engine that holds it has the
+    profile, and ProfileInUse is raised, so nothing is changed. No `.parentlock` (no engine has opened the profile
+    yet: the launcher adds no file of the engine's, which `running_pid` would then read as a free lock), one that is
+    not a regular file of this user's, one that has another name too (a hard link from another profile, whose engine
+    it would keep out), or a file system that does not lock gives False and no lock: the caller then looks again
+    right before it replaces the file, as before, which narrows the gap and does not close it. Yields True while the
+    lock is held; it goes when the block ends."""
+    held: int | None
+    try:
+        held = os.open(
+            Path(profile_dir) / ".parentlock", os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+        )
+    except OSError:
+        held = None  # none, a link, a FIFO with no reader, one this user cannot write: no lock
+    if held is not None:
+        try:
+            status = os.fstat(held)
+            if not stat.S_ISREG(status.st_mode) or status.st_uid != os.geteuid() or status.st_nlink != 1:
+                raise OSError(errno.EINVAL, "not the profile's own lock file")
+            # struct flock as parentlock_holder packs it; an open-file-description lock names no process (l_pid 0).
+            lock = struct.pack("hhqqi", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0).ljust(64, b"\0")
+            fcntl.fcntl(held, getattr(fcntl, "F_OFD_SETLK", -1), lock)
+        except OSError as exc:
+            os.close(held)
+            held = None
+            if exc.errno in (errno.EAGAIN, errno.EACCES):  # F_OFD_SETLK: another holds a lock on it
+                raise ProfileInUse(f"profile '{name}' is open; close Nulavio first") from None
+    try:
+        yield held is not None
+    finally:
+        if held is not None:
+            os.close(held)  # lets the lock go
+
+
+def _append_locked(
+    profile: Profile, target: Path, items: list[tuple[str, prefs.PrefValue]], staged: Path, *, engine_locked: bool
+) -> None:
+    # Without the engine's lock (engine_lock gave False), checked again under prefs_js_lock, which may have been
+    # waited for behind the AI Bridge: a profile an engine opened meanwhile is that engine's (review 2 of #826). With
+    # it, no engine can have opened the profile since the caller's look (#842).
+    if not engine_locked:
+        profile.require_not_running()
     text = _appended_text(_read_prefs_js(target), items)
     paths.write_private_file(target, text, via=staged)
 
@@ -1004,6 +1260,66 @@ def _appended_text(existing: str, items: list[tuple[str, prefs.PrefValue]]) -> s
     if existing and not existing.endswith("\n"):
         existing += "\n"
     return existing + "\n".join(block) + "\n"
+
+
+# The prefs an AI Bridge session writes as temporary lines in one of the user's profiles while its agent drives it
+# (ai/workspace.py ProfileTarget, which takes them from here). The engine saves them in prefs.js too (#639):
+# remote.prefs.recommended there is a critical Guard finding, and the Shell reads the nulavio.ai.* ones.
+AI_TEMPORARY_PREFS = frozenset(
+    {"remote.prefs.recommended", "nulavio.ai.workspace", "nulavio.ai.target", "nulavio.ai.target.label"}
+)
+# The mark of a bridge's session in one of the user's profiles: "agent:pid", the bridge's process (ProfileTarget.marker).
+_AI_PROFILE_MARK = re.compile(r"[\w-]+:([1-9][0-9]{0,9})", re.ASCII)
+# One user_pref() of one literal value, as the engine writes prefs.js, and nothing else on the line: a line that also
+# sets another pref stays whole (review 2 of #826).
+_SAVED_LINE = re.compile(r'^\s*user_pref\(\s*"([\w.]+)"\s*,\s*(?:true|false|-?\d+|"(?:[^"\\]|\\.)*")\s*\)\s*;\s*$')
+
+
+def sets_ai_temporary(line: bytes) -> bool:
+    """Whether a line of prefs.js is the engine's saved value of one of AI_TEMPORARY_PREFS, and nothing else."""
+    match = _SAVED_LINE.match(line.decode("utf-8", errors="replace").rstrip("\r\n"))
+    return bool(match) and match.group(1) in AI_TEMPORARY_PREFS
+
+
+def without_killed_bridge_marks(data: bytes) -> bytes:
+    """prefs.js without the lines of AI_TEMPORARY_PREFS when its mark is a bridge session's ("agent:pid") whose
+    process is gone: that bridge was killed while it drove this profile, and left them (R36, #827). Else `data` as it
+    is: an AI Workspace's bare mark, remote.prefs.recommended with no mark, and a mark whose process lives (that bridge
+    still cleans up after its engine, or another process took the number) are not surely a killed bridge's, and the
+    Guard goes on refusing them. Only the lines sets_ai_temporary() matches go; every other line stays as it is."""
+    mark = prefs.parse_user_prefs(data.decode("utf-8", errors="replace")).get("nulavio.ai.workspace")
+    match = _AI_PROFILE_MARK.fullmatch(mark) if isinstance(mark, str) else None
+    if match is None or _process_exists(int(match.group(1))):
+        return data
+    return b"".join(line for line in data.splitlines(keepends=True) if not sets_ai_temporary(line))
+
+
+def _process_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        return True  # another user's (EPERM), or a number that cannot be asked about: not taken for gone
+    return True
+
+
+def _remove_killed_bridge_marks(profile: Profile) -> None:
+    """What a bridge killed while it drove this profile left in its prefs.js (without_killed_bridge_marks), taken out
+    before the launch's audit, so the next `nulavio run` starts the profile without --allow-weakened (#827). Under
+    prefs_js_lock, which the AI Bridge's own clean-up takes too, and the engine's own lock (engine_lock, #842), with
+    the profile not running: no engine writes prefs.js meanwhile. A prefs.js that is a link or another user's file, or
+    one that cannot be read or replaced, is left as it is (I9), and the Guard refuses the start as before."""
+    target = profile.path / "prefs.js"
+    try:
+        data = paths.read_private_file(target)
+        kept = without_killed_bridge_marks(data)
+        if kept == data:
+            return
+        paths.write_private_file(target, kept)
+    except (OSError, paths.UnsafePathError):
+        return
+    log.event("profile.ai_marks_removed", profile=profile.name)
 
 
 PREVIEW_THEME_MARKER = "Nulavio Preview chrome theme (Track A, userChrome.css)"

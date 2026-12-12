@@ -101,6 +101,21 @@ class CompanionBuildTest(unittest.TestCase):
         self.assertIn('applicationId = "net.nulavio.companion"', gradle)
         self.assertIn("includeInApk = false", gradle)  # no Google-encrypted dependency block
 
+    def test_a_request_the_computer_cancelled_has_a_text_of_its_own(self):
+        # #832: the desktop tells the phone {"t": "error", "code": "cancelled"} when it ends a request the phone holds;
+        # the Companion says so in both languages instead of the generic error.
+        session = (ROOT / "launcher" / "nulavio_launcher" / "vault" / "phone_session.py").read_text()
+        self.assertIn('{"t": "error", "code": "cancelled"}', session)
+        activity = (APP / "src" / "main" / "java" / "net" / "nulavio" / "companion" / "MainActivity.java").read_text()
+        error_text = activity[activity.index("private String errorText(String code)") :]
+        error_text = error_text[: error_text.index("default:")]
+        self.assertRegex(error_text, r'case "cancelled": return getString\(R\.string\.error_cancelled\);')
+        for values in ("values", "values-pt-rBR"):
+            strings = ET.parse(APP / "src" / "main" / "res" / values / "strings.xml").getroot()
+            texts = [e.text for e in strings.iter("string") if e.get("name") == "error_cancelled"]
+            self.assertEqual(len(texts), 1, values)
+            self.assertTrue(texts[0] and texts[0].strip(), values)
+
 
 if __name__ == "__main__":
     unittest.main()

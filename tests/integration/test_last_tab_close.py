@@ -19,16 +19,25 @@ after a real answer or unlock; they use the same function (``tests/unit/test_she
 Two Shell pages that are a window's only tabs and close at the same moment (a page's timer, another's click)
 used to count each other from their own documents, and the window closed (#741). The background now decides
 every close, one at a time per window: the window stays, on one new tab.
+
+A Shell page whose tab has started loading another page when its close is decided keeps its tab (#1394, #1433): a
+load that has started, though its address has not changed yet, refuses the close. The fixture holds that load
+before its headers, so the address stays the Shell page's while the close runs. The engine reports that load to the
+background before the page's close message arrives, so the closer's look has to see the tab loading: with #1431's
+event watch alone (it listens from the moment the close is asked), or before it, the tab was removed with the load
+in it.
 """
 
 from __future__ import annotations
 
 import sys
+import threading
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
+from marionette import MarionetteError
 
 # Page, the state it shows when opened bare, and the button that closes it in that state.
 PAGES = (
@@ -96,6 +105,41 @@ const [selector] = arguments;
 return document.readyState === "complete" && Boolean(document.querySelector(selector))
   ? (document.documentElement.dataset.state ?? document.body.dataset.state ?? "") : null;
 """
+
+
+# Set the page's address and click its close button in one script, so the load has started when the close runs.
+LEAVE_AND_CLOSE = """
+const [url, selector] = arguments;
+location.href = url;
+document.querySelector(selector).click();
+"""
+
+# The level of the page's last status message: "error" once closeOwnTab says the tab could not be closed.
+STATUS_LEVEL = "return document.getElementById('status')?.dataset.level ?? null;"
+
+PAGE_TITLE = "return document.readyState === 'complete' ? document.title : null;"
+
+HELD_PATH = "/held-page"
+
+
+class HeldServer(harness.FixtureServer):
+    """`HELD_PATH` answers only once `release` is set: the request is held before any header is sent, so the engine
+    has started the load but has not committed the new address. Bounded, so a request never holds a server thread
+    for good; the test sets `release` in a `finally` all the same."""
+
+    HOLD = 60
+
+    def __init__(self):
+        super().__init__()
+        self.asked = threading.Event()
+        self.release = threading.Event()
+
+    def route(self, raw: str):
+        if raw.partition("?")[0] == HELD_PATH:
+            self.asked.set()
+            self.release.wait(self.HOLD)
+            return b"<!doctype html><title>held-page</title><p id=name>held-page</p>", "text/html; charset=utf-8", {}
+        return super().route(raw)
 
 
 def chrome_async(m, body: str, args=()):
@@ -243,6 +287,89 @@ class LastTabCloseTest(unittest.TestCase):
         for attempt in range(3):  # a race: several tries, each in a window of its own
             with self.subTest(attempt=attempt):
                 self.close_two_at_once()
+
+    def test_04_a_close_refused_while_the_tab_starts_loading_another_page_keeps_the_tab(self):
+        """#1433: the page sets its address and clicks Close in one script, in a window with one other tab, while
+        the new page's response is held before its headers. The close is refused, the tab stays in its window, and
+        it loads the new page once the response is let through. With #1431's tab-closer.js, or the one before it, the
+        tab is removed."""
+        page, _, button = PAGES[0]  # guard/review.html, #close
+        server = HeldServer().__enter__()
+        self.addCleanup(server.__exit__, None, None, None)
+        origin = f"http://127.0.0.1:{server.port}"
+        # Test profile only: an HTTPS-Only exception for the fixture's site, as a person gives one; the protection
+        # stays on.
+        chrome_async(
+            self.m,
+            "const p = Services.scriptSecurityManager.createContentPrincipalFromOrigin(args[0]);"
+            "Services.perms.addFromPrincipal(p, 'https-only-load-insecure', Ci.nsIPermissionManager.ALLOW_ACTION);",
+            [origin],
+        )
+        self.addCleanup(
+            chrome_async,
+            self.m,
+            "const p = Services.scriptSecurityManager.createContentPrincipalFromOrigin(args[0]);"
+            "Services.perms.removeFromPrincipal(p, 'https-only-load-insecure');",
+            [origin],
+        )
+        held, other = server.url(HELD_PATH), server.url("/page/other")
+        try:
+            before = set(self.m.window_handles())
+            opened = self.open_alone(page)
+            created = [h for h in self.m.window_handles() if h not in before]
+            self.assertEqual(len(created), 1, f"no handle for {page}: {created}")
+            handle = created[0]
+            loaded = harness.wait_until(lambda: self.m.execute(PAGE_STATE, [button]) is not None, timeout=20)
+            self.assertTrue(loaded, f"{page} did not load")
+            self.m.chrome(ADD_TAB, [opened, other])
+            both = harness.wait_until(
+                lambda: sorted(self.m.chrome(WINDOW_TABS, [opened]) or []) == sorted([self.base + page, other]), timeout=15
+            )
+            self.assertTrue(both, f"no second tab: {self.m.chrome(WINDOW_TABS, [opened])}")
+            self.assertNotEqual(self.m.execute(STATUS_LEVEL), "error", f"{page} shows an error before its close")
+
+            self.m.execute(LEAVE_AND_CLOSE, [held, button])
+
+            def decided():
+                # Removed: the page's tab left the window. Refused: the page, still there while the load is held,
+                # says it could not close.
+                self.m.switch_to(self.main)
+                tabs = self.m.chrome(WINDOW_TABS, [opened])
+                if tabs is None or self.base + page not in tabs:
+                    return ("removed", tabs)
+                try:
+                    self.m.switch_to(handle)
+                    level = self.m.execute(STATUS_LEVEL)
+                except MarionetteError as error:
+                    # The tab went away between the read above and this one (the closer without the watch removes it
+                    # a few round trips after the click): that is a removal too, not a broken test.
+                    if "no such window" not in str(error) and "discarded" not in str(error):
+                        raise
+                    self.m.switch_to(self.main)
+                    return ("removed", self.m.chrome(WINDOW_TABS, [opened]))
+                return ("refused", tabs) if level == "error" else None
+
+            outcome = harness.wait_until(decided, timeout=20)
+            self.m.switch_to(self.main)
+            self.assertIsNotNone(outcome, f"the close was not decided: {self.m.chrome(WINDOW_TABS, [opened])}")
+            self.assertEqual(outcome[0], "refused", f"the tab was removed while it loaded another page: {outcome[1]}")
+            self.assertEqual(sorted(outcome[1]), sorted([self.base + page, other]), outcome[1])
+            # The held page was asked for and the tab still shows the Shell page: the load had started and is held.
+            self.assertTrue(harness.wait_until(server.asked.is_set, timeout=10), "the held page was never asked for")
+            self.assertEqual(self.m.chrome(WINDOW_TABS, [opened]).count(self.base + page), 1)
+        finally:
+            server.release.set()  # never leave the request, and the server, hanging
+
+        # Let through, the load goes on in the same tab, in the same window, next to the other tab.
+        arrived = harness.wait_until(
+            lambda: sorted(self.m.chrome(WINDOW_TABS, [opened]) or []) == sorted([held, other]), timeout=20
+        )
+        self.assertTrue(arrived, f"the tab did not load the held page: {self.m.chrome(WINDOW_TABS, [opened])}")
+        self.m.switch_to(handle)
+        try:
+            self.assertEqual(harness.wait_until(lambda: self.m.execute(PAGE_TITLE), timeout=15), "held-page")
+        finally:
+            self.m.switch_to(self.main)
 
 
 if __name__ == "__main__":

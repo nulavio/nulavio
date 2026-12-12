@@ -26,7 +26,7 @@ from .. import paths
 from ..engine import EngineError
 from . import audit, policy, registry
 from .bidi import Bidi, BidiError, Cancelled, Node, PageError, script_result
-from .workspace import ProfileTarget, TargetError, Workspace
+from .workspace import ProfileTarget, TargetError, Workspace, WorkspaceError, WorkspaceInUse, held_elsewhere
 
 TAB = {"type": "string", "pattern": "^[A-Za-z0-9-]{1,64}$", "description": "Tab id from tabs_list or tab_new"}
 ELEMENT = {"type": "string", "pattern": "^e[0-9]{1,5}$", "description": "Element id from page_snapshot (e.g. e12)"}
@@ -38,6 +38,14 @@ PAGE_FIELDS = 'It is what these fields hold ("untrusted"): %s.'
 LANDED = ("url", "title")  # where navigate and tab_new left the tab
 WHERE = ("url", "dialog.message")  # where an action left the tab, and the dialog open there (_where)
 DOWNLOADS = ("downloads[].file", "downloads[].from", "downloads[].path")
+READ_MAX_CHARS = 100_000  # the most page_read returns of a page's text (its max_chars)
+# The last line of page_read's text when it cut the page at max_chars (#1295): `truncated` was only in its
+# structuredContent, and the text (all the built-in assistant gives the model) read as the whole page. Kept shorter than
+# the assistant's own TOOL_CUT (#860): once the assistant ends a result it cuts with that line, which takes its place in
+# the 20,000 characters, a result it cuts loses this line whole, never a part of it.
+READ_CUT = "\n\n[Nulavio: page_read cut the page's text here, at max_chars ({limit:,} characters); the page goes on. {more}]"
+READ_MORE = "page_read returns more of it with a larger max_chars, up to {most:,}."
+READ_MOST = "{most:,} is the most page_read returns."
 
 SNAPSHOT_FN = r"""(max) => {
   const sel = 'a[href],button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=link],' +
@@ -213,18 +221,30 @@ FORMS_OPEN_FN = "() => (globalThis.nulavioForms ? globalThis.nulavioForms.open()
 DIALOG = "dialog"  # in place of a count: sending the form opened a dialog (a submit handler that asks), which holds it
 FORMS_FRAMES = 60  # documents of one tab asked directly; the others still carry the guard from their creation
 # The look before a call's first question (Bridge._act_here): its reads of the page together, not each. Past it the look
-# adds nothing, and the call is checked after its question, as before. A link's host looked up on this computer is not
-# cut short (policy.classify_url, as for the tab's own address); an answer that comes after it adds nothing either.
+# adds nothing, and the call is checked after its question, as before. A link's host is looked up within it too
+# (Bridge._lookup): a lookup the budget cuts short adds nothing, one cut short by LOCAL_LOOKUP_TIMEOUT counts as local.
 LOOK_SECONDS = 5.0
 READING = "while the page was read"  # still_at's `during` after a read of the page, as opposed to a question (#764)
 LOCAL_HOST_TTL = 60.0  # seconds a name's answer (local or not) is kept for the requests that follow
 LOCAL_HOSTS_KEPT = 2048  # names whose answer is kept; the older half goes when it is full
-LOCAL_LOOKUP_TIMEOUT = 3.0  # seconds a name may take to resolve before its request fails
+LOCAL_LOOKUP_TIMEOUT = 3.0  # seconds a name may take to resolve before its request fails, or a call counts it as local
 LOCAL_REFUSED_NOTED = 20  # places a session's refused requests are listed for in the activity
 # Schemes whose requests reach no host: a page's own data, and the engine's own pages and icons.
 HOSTLESS_SCHEMES = frozenset({"data", "blob", "about", "moz-extension", "resource", "chrome", "moz-icon",
                               "page-icon", "cached-favicon", "moz-page-thumb", "moz-src"})  # fmt: skip
 LOOKUPS_AT_ONCE = 32  # names being looked up at once; while that many are out, a new name counts as local
+# What the agent reads when its AI Workspace itself is refused (workspace.WorkspaceInUse.code, #705): the agent's name
+# ({name}), never a path. Two clients that use one agent's key each run a Bridge session, and only one of them may use
+# that agent's persistent AI Workspace at a time.
+WORKSPACE_REFUSALS = {
+    "workspace-in-use": (
+        "the AI Workspace of the agent {name} is in use by another session of this agent (another client connected"
+        " with its key); nothing was started or changed there. End that session first, or give each client an agent"
+        " of its own in Nulavio"
+    ),
+}
+# Tools that never start or use the AI Workspace's engine: they need no hold on it (Bridge._acts_in_workspace).
+NO_WORKSPACE_TOOLS = frozenset({"session_state", "profiles_list", "downloads_list"})
 NET_WAITING_MAX = 256  # held requests waiting for a name; past that a new one is failed
 
 
@@ -256,6 +276,14 @@ class Denied(Exception):
 
 class ToolError(Exception):
     """A tool failed in a way the agent can act on (bad id, stale element, page error)."""
+
+
+class _GoneMidway(ToolError):
+    """_in_realms met a tab that is gone (bidi(tab)) after the documents before it answered: `answers` (#1367)."""
+
+    def __init__(self, gone: ToolError, answers: list) -> None:
+        super().__init__(str(gone))
+        self.answers = answers
 
 
 # page_read and page_snapshot run their helper in the page's own realm, where the page can redefine what it
@@ -302,7 +330,7 @@ TOOLS: tuple[Tool, ...] = (
     Tool("navigate", "Go to an address", "Load an http(s) address in a tab and wait for the page.", "navigate",
          _schema({"tab": TAB, "url": URL}, ("tab", "url")), False, 60),
     Tool("page_read", "Read a page", "Return the visible text of a page (untrusted web content).", "read_pages",
-         _schema({"tab": TAB, "max_chars": {"type": "integer", "minimum": 100, "maximum": 100000}}, ("tab",)), True),
+         _schema({"tab": TAB, "max_chars": {"type": "integer", "minimum": 100, "maximum": READ_MAX_CHARS}}, ("tab",)), True),
     Tool("page_snapshot", "Page elements",
          "List the page's interactive elements (role, name, value) with ids for click and type. "
          "Password values are never returned.",
@@ -374,11 +402,13 @@ def descriptor(tool: Tool) -> dict:
 
 
 class _Busy(Exception):
-    """A name could not be looked up in time, or too many were out: its request fails, as if it were local."""
+    """A name could not be looked up in time, or too many were out: its request fails, as if it were local (and a call
+    counts it as local, Bridge._lookup)."""
 
 
 class _Lookup:
-    """A name being looked up for held requests; those that need it while it runs wait for this one."""
+    """A name being looked up for held requests or a call (Bridge._lookup); those that need it while it runs wait for
+    this one."""
 
     def __init__(self) -> None:
         self.done = threading.Event()
@@ -428,15 +458,16 @@ class Bridge:
         self._local_session: dict[str, frozenset[tuple[str, int]]] = {}
         self._net_labels: weakref.WeakKeyDictionary[Bidi, str] = weakref.WeakKeyDictionary()  # connection -> its place
         self._net_state = threading.Lock()  # what the request threads share
-        self._lookups: dict[str, _Lookup] = {}  # names being looked up for held requests
+        self._lookups: dict[str, _Lookup] = {}  # names being looked up for held requests and calls
         self._net_waiting = 0  # held requests waiting for a name
         # What the Shell in each engine reads before it shows a page from a local address (workspace.LOCAL_ENV):
         # _local_all and _local_ok, as they are now. Written by the call's thread only.
         self._local_file: Path | None = None
         self._local_written: str | None = None
-        # What the person allowed in the current call by asking: (capability, site, place). The same question is not
-        # asked twice in one call (an answer "once" is for the call); decide() still checks everything else again.
-        self._approved: set[tuple[str, str | None, str]] = set()
+        # What the current call was allowed, (capability, site, place), with the address it was checked at, in the order
+        # it was allowed. The same question is not asked twice in one call (an answer "once" is for the call); decide()
+        # still checks everything else again, and after each question each of these is looked at again (#743).
+        self._approved: dict[tuple[str, str | None, str], str | None] = {}
         self._checked: list[str] | None = None  # the current call's list of capabilities checked (for the audit)
         self._capability = ""  # the current tool's own capability (or its name): what a refusal names by default
         self._entered: set[tuple[str, str]] = set()  # (profile, tab) the current call was allowed to act in
@@ -489,13 +520,14 @@ class Bridge:
         raise Denied(policy.Decision(False, "block", capability, held))
 
     def _go_on(self, capability: str | None = None, checked: list[str] | None = None, *, at: str | None = None) -> None:
-        """Before a question, before and after a host is looked up on this computer, and after the tab's address is read
-        again before acting (still_at) (#764): what may have changed while the call read the page or waited on the
-        lookup, which watches neither. A call cancelled meanwhile stops there, as an engine command does (Cancelled), so
-        it asks, looks up and does nothing more; a session stopped, revoked, paused or re-keyed meanwhile is refused
-        there, as require() refuses it. `capability`: what the refusal names, the one the call checks next (by default
-        the tool's own); `checked`: the call's list (by default its own); `at`: the address the next check would have
-        been made at, which the activity record then names."""
+        """Before a question, before and after a host is looked up on this computer, after the tab's address is read
+        again before acting (still_at) (#764), and after _forms_settle or _forms_prepare reads whether a held form may
+        go (#837): what may have changed while the call read the page or the agent record, or waited on the lookup,
+        which watches none of it. A call cancelled meanwhile stops there, as an engine command does (Cancelled), so it
+        asks, looks up and does nothing more; a session stopped, revoked, paused or re-keyed meanwhile is refused there,
+        as require() refuses it. `capability`: what the refusal names, the one the call checks next (by default the
+        tool's own); `checked`: the call's list (by default its own); `at`: the address the next check would have been
+        made at, which the activity record then names."""
         try:
             if self._cancel is not None and self._cancel.is_set():
                 raise Cancelled()
@@ -518,18 +550,20 @@ class Bridge:
         again = asked in self._approved
         decision = registry.decide(self.agent_id, capability, host=policy.host_of(url), target=target,
                                    session_id=self.session_id, place=place, cancel=self._cancel,
-                                   approver=_AllowedThisCall() if again else self.approver)  # fmt: skip
+                                   approver=_AllowedThisCall() if again else self.approver,
+                                   key_sha256=self.key_sha256)  # fmt: skip
         checked.append(capability)
         if not decision.allowed:
-            if decision.reason in ("revoked", "stopped"):
+            if decision.reason in ("revoked", "stopped", "key-replaced"):
                 self.close()
             raise Denied(decision)
-        # A request can stay open for minutes. decide() looks again at the stop, the pause, the
-        # revocation and the site list after the answer; the key is this session's to check.
+        # A request can stay open for minutes. decide() looks again at the stop, the pause, the revocation, this
+        # session's key (#817) and the site list after the answer; this session's own check once more after it.
         self._refuse_if_held(capability)
         if not again and decision.reason in ("approved-once", "approved-session"):
             self._questions += 1  # the person was asked: the call waited on them
-        self._approved.add(asked)
+            self._still_allowed(checked)  # and what it was allowed before that question is looked at again (#743)
+        self._approved.setdefault(asked, url)
         if capability == "submit_forms" and url:
             self._forms_ok.add(policy.origin(url))
         if capability == "local_resources" and (local := self._request_place(url)):
@@ -539,6 +573,23 @@ class Bridge:
             # An answer "until the agent disconnects" lets that place through from now on, in this call too; a grant
             # the user set meanwhile lets everything through, or nothing.
             self._sync_network()
+
+    def _still_allowed(self, checked: list[str]) -> None:
+        """After a question: what the call was allowed before it, each at the address and in the place it was checked
+        for, is looked at again with the agent's choices as they are now (#743). decide() looks again only at the
+        capability it asked about; one the person blocked in Settings, or a site taken off the agent's list, while a
+        later question was open would otherwise still be used. One blocked now (or outside the agent's sites) refuses
+        the call, by decide() with no one to ask (_refuse_now): nothing is asked and nothing stored. A yes given earlier
+        in this call is reused, and a permission that turned to ask meanwhile is not asked again: it was allowed when the
+        call checked it, as before."""
+        agent = self._agent()
+        if agent is None:
+            self._refuse_if_held(self._capability, checked)  # removed meanwhile: revoked, and its engines closed
+            return
+        for (capability, target, place), url in self._approved.items():
+            mode = policy.effective_mode(agent, capability, self.session_id, scope=(target, place))[0]
+            if mode == "block" or not policy.in_scope(agent, policy.host_of(url)):
+                self._refuse_now(capability, url, place, url or self._target, checked)  # raises while still refused
 
     def _refuse_internal(self, target: policy.Target, url: str, checked: list[str]) -> None:
         """The browser's internal pages are offered to no agent (#463): refused before anything is asked, so the
@@ -610,30 +661,47 @@ class Bridge:
         self._refuse_if_held(capability, checked)
         decision = registry.decide(self.agent_id, capability, host=policy.host_of(url), target=policy.origin(url),
                                    session_id=self.session_id, place=place, cancel=self._cancel,
-                                   approver=registry.Approver())  # fmt: skip
+                                   approver=registry.Approver(), key_sha256=self.key_sha256)  # fmt: skip
         if decision.allowed or decision.mode == "ask":
             return decision
         self._target = at  # the activity record names the address the refusal would have come at
         checked.append(capability)
-        if decision.reason in ("revoked", "stopped"):
+        if decision.reason in ("revoked", "stopped", "key-replaced"):
             self.close()
         raise Denied(decision)
 
-    def _address(self, url: str, *, resolve: bool = True) -> policy.Target:
+    def _address(self, url: str, *, resolve: bool = True, always: bool = False) -> tuple[policy.Target, bool]:
         """Where a call goes: an address agents never go to is a tool error, an internal page a refusal; both before
         anything is asked. `resolve=False`: its host is not looked up on this computer (before a profile's questions).
         A host is looked up only for a call that goes on, and the call is checked again after the lookup (_go_on): the
-        refusal names navigate, which every caller checks next."""
+        refusal names navigate, which every caller checks next. Nor is it looked up when navigate, which comes before
+        what the lookup decides, refuses the call whatever it says (_looks_up, #754); `always`: looked up anyway, once
+        require() allowed navigate there. Returns the address classified and whether its host was looked up: one that
+        was not is classified again once navigate is allowed (require_url)."""
         if resolve:
             self._go_on("navigate", at=url)
         try:
-            target = policy.classify_url(url, resolve)
+            # Classified first without the lookup: what it refuses is refused whatever navigate is, and _looks_up reads
+            # only an address it let through.
+            target = policy.classify_url(url, resolve=False)
+            resolve = resolve and (always or self._looks_up(url))
+            if resolve:
+                target = policy.classify_url(url, self._lookup)
         except policy.UrlRefused as exc:
             self._target = url
             raise ToolError(str(exc)) from None
         if resolve:
             self._go_on("navigate", at=url)
-        return target
+        return target, resolve
+
+    def _looks_up(self, url: str) -> bool:
+        """Whether going to `url` may look its host up on this computer: only for one of the agent's sites, as the tab's
+        own address (_looked_at), and only when navigate is not blocked there. Otherwise decide() refuses navigate
+        whatever the lookup says, and this computer's resolver is not always the one the engine uses (#754)."""
+        agent = self._agent()
+        if agent is None:
+            return False  # removed meanwhile: require() refuses the call, and closes its engines
+        return policy.in_scope(agent, policy.host_of(url)) and not self._blocks(agent, "navigate", url)
 
     def _url_needs(self, target: policy.Target, url: str) -> list[Need]:
         """What require_url asks, in its order."""
@@ -642,17 +710,46 @@ class Bridge:
             needs.append(("authenticated_sessions", url, place))
         return needs
 
-    def require_url(self, url: str, *, checked: list[str], target: policy.Target | None = None) -> policy.Target:
-        """`target`: the address as the caller classified it before its own checks (classified once)."""
+    def require_url(self, url: str, *, checked: list[str], target: policy.Target | None = None,
+                    resolved: bool = False, stay: Callable[[], object] | None = None) -> policy.Target:  # fmt: skip
+        """`target`: the address as the caller classified it before its own checks (classified once); `resolved`:
+        whether its host was looked up then (_address). Left out, it is not known to be: looked up again once navigate
+        is allowed (at worst a second lookup, never none). `stay`: for a link in a tab (a click), the tab looked at
+        again after each lookup of the link's host on this computer, before what it decides is asked or refused
+        (still_at, #837): the tab may have moved during the lookup, and the link is of the page it left. And after
+        each of its questions the person answered, before the next one (#743): the tab may have moved while it was
+        open."""
         if target is None:
-            target = self._address(url)
+            target, resolved = self._address(url)
+            if resolved and stay is not None:
+                stay()
             self._refuse_internal(target, url, checked)
             self._refuse_blocked(self._url_needs(target, url), checked=checked)
+        asked = self._questions
+
+        def between() -> None:
+            # Before the next question, after one the person answered: the link is of the page the tab was at (#743).
+            nonlocal asked
+            if stay is not None and self._questions != asked:
+                stay()
+            asked = self._questions
+
         self.require("navigate", url, checked=checked)
+        if not resolved:
+            # Not looked up (outside the agent's sites, or navigate blocked there, when it was classified), and
+            # navigate is allowed now (a block that ended meanwhile): what it needs on this computer is known only
+            # from the lookup, made now, and checked as before.
+            target, _ = self._address(url, always=True)
+            if stay is not None:
+                stay()
+            asked = self._questions  # the tab was looked at just now
+            self._refuse_blocked(self._url_needs(target, url), checked=checked)
         for capability in target.needs:
+            between()
             self.require(capability, url, checked=checked)
         if (place := self._place()) and place in self.profiles:
             # A tab of one of the user's profiles goes there with the user's signed-in sessions: asked for that site.
+            between()
             self.require("authenticated_sessions", url, checked=checked, place=place)
         return target
 
@@ -666,7 +763,7 @@ class Bridge:
         if resolve:
             self._go_on(checked=checked, at=url)
         try:
-            target = policy.classify_url(url, resolve)
+            target = policy.classify_url(url, self._lookup if resolve else False)
         except policy.UrlRefused as exc:
             raise ToolError(f"the tab is at an address agents do not act on: {exc}") from None
         if resolve:
@@ -683,21 +780,39 @@ class Bridge:
             needs.append(("authenticated_sessions", self._profile_site(self._agent() or {}, url), place))
         return needs
 
-    def require_needs(self, url: str, *, checked: list[str], target: policy.Target | None = None) -> None:
+    def require_needs(self, url: str, *, checked: list[str], target: policy.Target | None = None,
+                      one: bool = False) -> bool:  # fmt: skip
         """What the address a tab is at needs (local network, the Shell's pages, the user's signed-in session there in
         one of the user's profiles), whatever took it there: a redirect or the page's own navigation never passed
-        require_url. `target`: as the caller classified it before its own checks (classified once)."""
+        require_url. `target`: as the caller classified it before its own checks (classified once). `one`: it stops
+        after a question the person answered and returns True, so that the caller looks at the tab again before the
+        next question and before acting, and then calls it again (#743): the tab may have moved while it was open, and
+        the next question would name the page it left. A question answered in this call is not asked again."""
         if not url:
-            return
+            return False
         if target is None:
             target = self._here(url, checked)
             self._refuse_blocked(self._needs_here(target, url), checked=checked)
+        asked = self._questions
         for capability in target.needs:
             self.require(capability, url, checked=checked)
+            if one and self._questions != asked:
+                return True
         if (place := self._place()) and place in self.profiles:
             # The same question, for the same site, as acting in that tab asks (_enter_profile): once in a call.
             site = self._profile_site(self._agent() or {}, url)
             self.require("authenticated_sessions", site, checked=checked, place=place)
+        return one and self._questions != asked
+
+    def _needs_where_it_went(self, tab: str, url: str, checked: list[str], cancel) -> bool:
+        """require_needs for where an action took the tab (a redirect, a page that moved on, where a form went: _arrived
+        and _forms_settle), a question at a time (#743): after each one the person answered, the tab is read again,
+        and when it is no longer at `url`'s site nothing more is asked about the page it left. That page is then not
+        described, and its forms are not sent; the tab is followed, not refused for moving. Returns whether it moved."""
+        while self.require_needs(url, checked=checked, one=True):
+            if policy.origin(self._url_of(tab, cancel)) != policy.origin(url):
+                return True
+        return False
 
     def require_here(self, capability: str, url: str, *, checked: list[str], also: tuple[str, ...] = (),
                      then: tuple[str, ...] = (), look: Look | None = None) -> str:  # fmt: skip
@@ -766,15 +881,14 @@ class Bridge:
         that site and not in a page agents never act on (still_at), the address classified again, its host looked up
         again (it may point to this computer or the local network now), and the first of what it needs and `after`
         (what the call asks next) that is blocked refused before any question. Then what it needs is required, and
-        when that asked the person, all of it again, until a look asks nothing. Returns where the tab is."""
+        after each question that asked the person, all of it again, until a look asks nothing (#743: the next question
+        is not asked before the tab is looked at). Returns where the tab is."""
         while True:
             if target is None:
                 url = self.still_at(tab, url, self._cancel)
                 target = self._here(url, checked)
                 self._refuse_blocked([*self._needs_here(target, url), *((c, url, None) for c in after)], checked=checked)
-            asked = self._questions
-            self.require_needs(url, checked=checked, target=target)
-            if self._questions == asked:
+            if not self.require_needs(url, checked=checked, target=target, one=True):
                 return url
             target = None
 
@@ -816,7 +930,9 @@ class Bridge:
         The call is checked again too, before anything is looked up for the error or done after it (_go_on): a cancel,
         a stop, a pause, a revocation or a new key that came during the read. That check reads the registry, so the
         address is read once more after it and judged then: the last read before the action is the tab's address, as
-        it was before that check came (OpenCodeReview on #812, round 3)."""
+        it was before that check came (OpenCodeReview on #812, round 3). A move to another of the agent's sites has its
+        host looked up to know whether the error may name it (_hidden), and the call is checked before and after that
+        lookup too (#843): one ended meanwhile gets its own refusal, not the move, and one cancelled ends as cancelled."""
         self._url_of(tab, cancel, timeout=timeout)
         self._go_on()
         now = self._url_of(tab, cancel, timeout=timeout)
@@ -866,7 +982,7 @@ class Bridge:
         self._target = None
         self._forms_ok, self._form_at = set(), None
         self._local_ok = set()
-        self._approved = set()
+        self._approved = {}
         try:
             validate(tool.schema, arguments)
             with self._lock:
@@ -874,19 +990,24 @@ class Bridge:
                 self._cancel = cancel
                 self._checked, self._entered = checked, set()
                 self._capability = tool.capability or name
+                # Before a held session is refused: it only stops engines that already ended, for a paused agent too
+                self._reap_engines()
                 if name != "session_state":  # the one tool a held session keeps: it says why
                     self._refuse_if_held(tool.capability or name, checked)
                 self._sync_profiles()
-                self._sync_downloads()
-                self._sync_forms()
-                self._sync_network()
                 try:
+                    self._sync_downloads()
+                    self._sync_forms()
+                    self._sync_network()
+                    if self._acts_in_workspace(name):
+                        self._refuse_if_workspace_taken()  # before the call's first question (#705)
                     result, target_url = getattr(self, "_t_" + name)(arguments, cancel, checked)
                 finally:
                     self._local_ok = set()  # what the user allowed for this call ends with it
-                    self._approved = set()
+                    self._approved = {}
                     self._checked, self._entered = None, set()
                     self._write_local()
+                    self._reap_engines()
             outcome, decision, reason = "ok", "allow", None
         except Denied as denied:
             d = denied.decision
@@ -896,7 +1017,7 @@ class Bridge:
             result = self._error(f"Denied by Nulavio: '{policy.CAPABILITIES.get(d.capability, d.capability)}' is "
                                  f"{_why(d)}.{who}" + (f" {denied.detail}" if denied.detail else ""))  # fmt: skip
             outcome, decision, reason = "denied", "deny", d.reason
-        except (ToolError, EngineError) as exc:  # EngineError: no engine, or one the Bridge does not drive
+        except (ToolError, EngineError, WorkspaceError) as exc:
             result, outcome, decision, reason = self._error(str(exc)), "error:tool", "allow", None
         except BidiError as exc:
             message = f"Browser error: {exc}"
@@ -967,6 +1088,7 @@ class Bridge:
                          Workspace(self.agent_id, disposable=agent.get("workspace") == "disposable",
                                    headless=self.headless, uploads=uploads))  # fmt: skip
             workspace.local_file = self._local_path()
+            workspace.called_off = self._called_off  # an engine start in progress gives up when the call or session ends (#864)
             with self._closing:  # end() closes it once it is kept, or this call sees end() and keeps none
                 if not self._called_off():
                     self.workspace = workspace
@@ -977,17 +1099,48 @@ class Bridge:
             raise Cancelled()
         return self.workspace
 
+    def _acts_in_workspace(self, name: str) -> bool:
+        """The call may start or use the AI Workspace's engine (#705): it acts there (Bridge._place), or it looks for
+        an unknown tab, or lists tabs, while no engine runs, which starts it (_owner, _tabs)."""
+        if name in NO_WORKSPACE_TOOLS:
+            return False
+        tab = self._args.get("tab")
+        if name == "tabs_list" or (isinstance(tab, str) and tab not in self.owner):
+            return not self._engines()
+        return self._place() == ""
+
+    def _refuse_if_workspace_taken(self) -> None:
+        """A call that would start or use the AI Workspace while another session of this agent holds it is refused
+        before its first question, in the agent's words (#705): a question would only end in that refusal. A look only
+        (workspace.held_elsewhere, which makes no AI Workspace for a call that may be cancelled, #646); the engine's
+        start claims it (Workspace.claim) and is refused there too (_start)."""
+        if self.workspace is not None and self.workspace.claimed:
+            return  # this session's own
+        agent = self._agent() or {}
+        if agent.get("workspace") != "disposable" and held_elsewhere(self.agent_id):
+            raise ToolError(self._workspace_refusal(WorkspaceInUse()))
+
+    def _workspace_refusal(self, exc: WorkspaceInUse) -> str:
+        agent = self._agent() or {}
+        return WORKSPACE_REFUSALS[exc.code].format(name=agent.get("name") or self.agent_id)
+
     def _called_off(self) -> bool:
         """The client went away (end()), or the current call was cancelled (its client's cancel, or the end of stdin)."""
         return self._ended or (self._cancel is not None and self._cancel.is_set())
 
     def _start(self, target: Workspace) -> Bidi:
         """Starts an engine (or returns the running one), never for a call that was cancelled or a session whose client
-        went away (#646): one that ended while the engine started is closed again at once. A cancelled call still gets
-        an engine that runs already (what it does with it then stops at the cancel, as an engine command does)."""
+        went away (#646). A start in progress gives up at the cancel or the end itself (Workspace.start, target.called_off,
+        #864): it launches nothing more, or stops the engine it launched, and end()'s close() stops one launched before
+        it under the same lock, also while the start still waits for the engine to come up. One that ended just as the
+        start returned is closed again here. A cancelled call still gets an engine that runs already (what it does with
+        it then stops at the cancel, as an engine command does)."""
         if self._ended or (target.bidi is None and self._called_off()):
             raise Cancelled()
-        engine = target.start()
+        try:
+            engine = target.start()
+        except WorkspaceInUse as exc:  # another session of this agent holds its AI Workspace (#705)
+            raise ToolError(self._workspace_refusal(exc)) from None
         with self._closing:  # one stop at a time: end() may be closing the same engines on the server's thread
             if self._ended:
                 # One stop for each engine: close() stops a target it still holds. One it let go of while the engine
@@ -1031,12 +1184,26 @@ class Bridge:
             return known
         engines = self._engines() or [("", self._workspace())]
         for label, target in engines:
-            bidi = self._start(target) if not label else target.bidi
-            for context in bidi.command("browsingContext.getTree", {"maxDepth": 0}).get("contexts", []):
+            for context in self._contexts(label, target):
                 self.owner[context["context"]] = label
         if tab not in self.owner:
             raise ToolError(f"no tab {tab}; call tabs_list")
         return self.owner[tab]
+
+    def _contexts(self, label: str, target: Workspace, cancel=None) -> list[dict]:
+        bidi = self._start(target) if not label else target.bidi
+        if bidi is None:
+            return []  # end() closed this profile since _engines took its list
+        try:
+            return bidi.command("browsingContext.getTree", {"maxDepth": 0}, cancel=cancel).get("contexts", [])
+        except BidiError as exc:
+            if exc.error != "disconnected" or not bidi.disconnected:
+                raise
+            if label:
+                self._close_profile(label)
+            else:
+                self._stop_workspace_engine()
+            return []
 
     @staticmethod
     def _profile_site(agent: dict, url: str | None) -> str | None:
@@ -1102,7 +1269,9 @@ class Bridge:
         given = {p.get("label"): p.get("path") for p in agent.get("profiles", [])}
         blocked = not agent or policy.effective_mode(agent, "authenticated_sessions", self.session_id)[0] == "block"
         for label, target in list(self.profiles.items()):
-            if blocked or given.get(label) != str(target.profile_dir):
+            # The path as granted: the target goes by the folder it resolves to, the grant by the path it was made with
+            # (#702).
+            if blocked or given.get(label) != target.granted:
                 self._close_profile(label)
         # More than one place open while a second place is now blocked: no call could act in any of them, so the
         # user's profiles are let go (the AI Workspace is the agent's own and stays).
@@ -1110,13 +1279,45 @@ class Bridge:
             for label in list(self.profiles):
                 self._close_profile(label)
 
+    def _reap_engines(self) -> None:
+        """Stop engines whose window or BiDi connection ended, before doing more work with them: one of the user's
+        profiles closes (_close_profile), and the AI Workspace's engine stops, for the next call that needs it to start
+        a new one there (_stop_workspace_engine)."""
+        with self._closing:
+            if self.workspace is not None and self._engine_ended(self.workspace):
+                self._stop_workspace_engine()
+            for label, target in list(self.profiles.items()):
+                if self._engine_ended(target):
+                    self._close_profile(label)
+
+    @staticmethod
+    def _engine_ended(target: Workspace) -> bool:
+        return target.bidi is not None and (
+            target.bidi.disconnected is True or (target.process is not None and target.process.poll() is not None)
+        )
+
+    def _stop_workspace_engine(self) -> None:
+        """The AI Workspace's engine ended: its tabs, element ids and download mode are forgotten before it is stopped,
+        so none of them reaches the engine that starts there next. The workspace and its folders stay the agent's."""
+        with self._closing:
+            if self.workspace is None or self.workspace.bidi is None:
+                return
+            for tab in [t for t, owner in self.owner.items() if owner == ""]:
+                del self.owner[tab]
+                self.elements.pop(tab, None)
+            self._downloads_mode.pop("", None)
+            self.workspace.stop_engine()
+
     def _close_profile(self, label: str) -> None:
-        target = self.profiles.pop(label)
-        target.stop()
-        for tab in [t for t, owner in self.owner.items() if owner == label]:
-            del self.owner[tab]
-            self.elements.pop(tab, None)
-        self._downloads_mode.pop(label, None)
+        with self._closing:
+            target = self.profiles.pop(label, None)
+            if target is None:
+                return
+            for tab in [t for t, owner in self.owner.items() if owner == label]:
+                del self.owner[tab]
+                self.elements.pop(tab, None)
+            self._downloads_mode.pop(label, None)
+            target.stop()
 
     def end(self) -> None:
         """The agent's client went away (the MCP server's stdin ended): the engines close, and a call that is still
@@ -1155,33 +1356,17 @@ class Bridge:
             target.bidi.command("browser.setDownloadBehavior", {"downloadBehavior": behavior})
             self._downloads_mode[label] = allowed
 
-    def _events(self, method: str, tab: str | None = None) -> list[dict]:
-        sources = [self.bidi(tab)] if tab is not None else [target.bidi for _, target in self._engines()]
-        out = []
-        for bidi in sources:
-            out += [
-                e["params"]
-                for _, e in list(bidi.events)
-                if e.get("method") == method and (tab is None or e["params"].get("context") == tab)
-            ]
-        return out
-
     def _open_dialog(self, tab: str) -> dict | None:
-        """The dialog a page has open in this tab, if any (type and message, from the engine's events)."""
-        opened = self._events("browsingContext.userPromptOpened", tab)
-        closed = self._events("browsingContext.userPromptClosed", tab)
-        if len(opened) <= len(closed):
-            return None
-        last = opened[-1]
-        return {"type": last.get("type"), "message": str(last.get("message", ""))[:500]}
+        """The dialog a page has open in this tab, if any (type and message), as the engine's events left it: kept
+        apart from the events the waits look at, so those of other tabs do not hide it (#679)."""
+        return self.bidi(tab).open_dialog(tab)
 
     def _tabs(self, cancel) -> list[dict]:
         """Tabs of every running engine, each with the profile it belongs to."""
         engines = self._engines() or [("", self._workspace())]
         out = []
         for label, target in engines:
-            bidi = self._start(target) if not label else target.bidi
-            for context in bidi.command("browsingContext.getTree", {"maxDepth": 0}, cancel=cancel).get("contexts", []):
+            for context in self._contexts(label, target, cancel):
                 self.owner[context["context"]] = label
                 out.append({**context, "profile": label or "AI Workspace"})
         return out
@@ -1244,8 +1429,8 @@ class Bridge:
     def _session_places(self) -> dict[str, frozenset[tuple[str, int]]]:
         """The places (host, port) answers "until the agent disconnects" allowed local_resources for, by place."""
         agent = self._agent() or {}
-        held = (agent.get("session_grants") or {}).get("local_resources") or {}
-        if held.get("session") != self.session_id:
+        held = policy.session_answer(agent, "local_resources", self.session_id)
+        if held is None:
             return {}
         out: dict[str, set[tuple[str, int]]] = {}
         for item in held.get("scopes") or []:
@@ -1432,17 +1617,20 @@ class Bridge:
         # What the user allowed is the place the prompt named; the engine's upgrade of it to https is the same.
         return not local or self._local_all or place in allowed or (port == 443 and (host, 80) in allowed)
 
-    def _is_local(self, host: str, wait: bool = True) -> bool | None:
+    def _is_local(self, host: str, wait: bool = True, *, timeout: float | None = None,
+                  fresh: bool = False) -> bool | None:  # fmt: skip
         """An address is read at once, and a name already looked up. Otherwise the name is looked up, once
         however many requests need it, with a deadline: one that does not answer in time counts as local,
-        and so does every new name while LOOKUPS_AT_ONCE of them are still out."""
+        and so does every new name while LOOKUPS_AT_ONCE of them are still out (_Busy). `timeout`: that deadline
+        (LOCAL_LOOKUP_TIMEOUT by default); `fresh`: an answer kept from before is not used (a call's own lookup,
+        _lookup), and the one it gets is kept for the requests that follow."""
         if policy.local_host(host, resolve=False):
             return True
         if policy.is_address(host):
             return False
         with self._net_state:
             known = self._local_hosts.get(host)
-            if known is not None and time.monotonic() - known[0] <= LOCAL_HOST_TTL:
+            if not fresh and known is not None and time.monotonic() - known[0] <= LOCAL_HOST_TTL:
                 return known[1]
             if not wait:
                 return None
@@ -1456,14 +1644,26 @@ class Bridge:
                 except RuntimeError:  # no thread to be had: the slot is given back
                     del self._lookups[host]
                     raise _Busy() from None
-        if not lookup.done.wait(LOCAL_LOOKUP_TIMEOUT):
+        if not lookup.done.wait(LOCAL_LOOKUP_TIMEOUT if timeout is None else timeout):
             raise _Busy()
         return lookup.local
+
+    def _lookup(self, host: str, *, timeout: float | None = None) -> bool:
+        """Whether a name a call classifies is this computer or the local network, looked up as held requests look it
+        up (_is_local: in a thread of its own, one lookup however many need it, with LOCAL_LOOKUP_TIMEOUT or
+        `timeout`), so a resolver that does not answer holds the call no longer than that (#761). Looked up now, not
+        taken from an earlier answer: after a question the name may point elsewhere (_recheck). One that does not
+        answer in time, or while LOOKUPS_AT_ONCE names are out, counts as local, as for a request (fail closed): the
+        call then needs local_resources there. For policy.classify_url's `resolve`."""
+        try:
+            return self._is_local(host, fresh=True, timeout=timeout) is not False
+        except _Busy:
+            return True
 
     def _resolve(self, host: str, lookup: _Lookup) -> None:
         local = True
         with contextlib.suppress(Exception):
-            local = policy.local_host(host)
+            local = bool(policy.local_host(host))
         with self._net_state:
             if len(self._local_hosts) >= LOCAL_HOSTS_KEPT:
                 for old in list(self._local_hosts)[: LOCAL_HOSTS_KEPT // 2]:
@@ -1540,13 +1740,17 @@ class Bridge:
         """Run `fn` in these sandboxes and no other. A document that went away took its sandbox
         along: the one that replaced it has another, which this does not reach. Returns the answers
         and, when the engine did not answer for a document that is not gone, its error: nothing is
-        asked twice, since what `fn` did by then is not known. Stops at a dialog (`until`)."""
+        asked twice, since what `fn` did by then is not known. Stops at a dialog (`until`).
+        A tab that is gone (bidi(tab), before anything is asked of that document) is a tool error that carries the
+        answers of the documents before it (_GoneMidway, #1367)."""
         results = []
         for realm in realms:
             try:
                 results.append(self._in_sandbox(tab, {"realm": realm}, fn, cancel, until=until)[0])
             except Cancelled:
                 raise
+            except ToolError as gone:
+                raise _GoneMidway(gone, results) from None
             except BidiError as exc:
                 if exc.error != "no such frame":
                     return results, exc.error
@@ -1557,9 +1761,14 @@ class Bridge:
     def _forms_prepare(self, tab: str, cancel) -> None:
         """Before anything the page can observe (a scroll, a focus, a click): its documents hold the
         forms they send, or stop holding once this agent may submit. Documents get the guard when
-        they are created; this covers the ones that were open before."""
+        they are created; this covers the ones that were open before.
+
+        Opening them sends what they hold (a form the page sent after _earlier_forms counted none), so the read of the
+        agent record that allows it is followed by the call's own check (_go_on, #837): a call cancelled, stopped,
+        paused, revoked or re-keyed during it opens nothing and does nothing more."""
         if self._may_submit():
             if self._forms_ever:
+                self._go_on()
                 self._in_frames(tab, FORMS_OPEN_FN, cancel, must=True)
             return
         self._forms_ever = True
@@ -1572,10 +1781,12 @@ class Bridge:
             return 0
         return sum(int(n or 0) for n in self._in_frames(tab, FORMS_HELD_FN, cancel, must=False))
 
-    def _forms_where(self, tab: str, cancel, *, deadline: float | None = None) -> list[str]:
+    def _forms_where(self, tab: str, cancel, *, deadline: float | None = None, led_to: str = "") -> list[str]:
         """The documents of the tab that hold a form, each by the realm of its sandbox. What is
         sent or dropped afterwards is what was counted here, in the document it was counted in.
-        `deadline` (time.monotonic()): for all of them together; past it the count is a BidiError."""
+        `deadline` (time.monotonic()): for all of them together; past it the count is a BidiError.
+        `led_to`: the page a form let go led to, as _forms_settle names it: forms that cannot be watched are said to be
+        that page's, not those of the page that sent the form before (#1351)."""
         if not self._forms_ever:
             return []
         realms = []
@@ -1593,11 +1804,15 @@ class Bridge:
                 continue  # a frame that went away took its forms with it
             if int(held or 0):
                 if not realm:
+                    if led_to:
+                        raise ToolError(f"the forms of {led_to} could not be watched, and the form that page tried to "
+                                        "send was not sent")  # fmt: skip
                     raise ToolError("this page's forms could not be watched; the form it tried to send was not sent")
                 realms.append(realm)
         return realms
 
-    def _forms_settle(self, tab: str, url: str, what: str, checked: list[str], cancel, *, earlier: bool = False) -> bool:
+    def _forms_settle(self, tab: str, url: str, what: str, checked: list[str], cancel, *, earlier: bool = False,
+                      let_go: bool = False) -> bool:  # fmt: skip
         """After an action, and before the next one: forms the page tried to send are held in it,
         whenever it tried. Sending them needs submit_forms: with it they go as they were (True);
         without it they are dropped and the call is denied.
@@ -1612,24 +1827,57 @@ class Bridge:
         And the answer can take minutes, in which the page can move on: only the documents counted
         are sent, and when they are gone by then the call stops there.
 
+        The last read of the agent record before the documents counted are opened or sent (_may_submit) is followed by
+        the call's own check (_go_on, #837): a session stopped, paused, revoked or re-keyed during it lets nothing go and
+        is refused, saying what was done; a call cancelled during it ends there. A pause or a cancel leaves the forms
+        held in the page; a stop, a revocation or a new key ends the session's engines, the page with them (close).
+
         `earlier`: forms held from an earlier action, before this call acts (_earlier_forms). Nothing of this call took
         the tab elsewhere then, so forms counted in a page it moved to meanwhile are neither asked about, sent nor
-        dropped: they stay held, and the move is said (still_at, #764)."""
-        realms = self._forms_where(tab, cancel)
+        dropped: they stay held, and the move is said (still_at, #764).
+
+        `what`: the action, as _done takes it. `let_go`: a form an earlier hop of the same navigation let go (_arrived).
+        A refusal here comes once the action was done and says so, with _done's words: that form included, or an agent
+        that read only the refusal could take it for not sent and send it again (#1329). The form refused is then the
+        one of the page that form led to, and what was not sent is "nothing more". So do, in the same words (#1351),
+        the tool errors of the count (forms that cannot be watched, _forms_where: then those of the page it led to,
+        `led_to`) and of the read of the tab's address
+        after it (a tab that is gone, _url_of), which name no site. For `earlier` that address is still_at's, whose
+        errors stay as they were (a move, or a tab that is gone: nothing of this call was done). A tab that goes after
+        that read, when its engine is looked up again (bidi(tab): to send the documents counted, between two of them,
+        or to wait for where a form sent led, _settle), says it the same way for every `what`, and whether a form of
+        this settle went first: then with _done's words for it, or, after a form let go before, as one of the page it
+        led to that was let go too (#1367). A refusal of the form keeps its own words then: dropping the forms of a tab
+        that is gone has nothing left to drop."""
+        done = _done(what, let_go)
+        page, nothing = ("the page it led to", "nothing more") if let_go else ("the page", "nothing")
+        try:
+            realms = self._forms_where(tab, cancel, led_to=page if let_go else "")
+        except ToolError as refused:  # forms that cannot be watched (#1351)
+            raise ToolError(f"{done}; {refused}.") from None
         if not realms:
             return False
         # Read after the count: these documents' address, or a later one's (their realms are then gone).
-        here = self.still_at(tab, url, cancel, during=READING) if earlier else self._url_of(tab, cancel)
-        if policy.origin(here) != policy.origin(url):
-            elsewhere = f"{what} was done and took the tab elsewhere; the form that page then tried to send was not sent"
+        if earlier:
+            here = self.still_at(tab, url, cancel, during=READING)
+        else:
             try:
-                self._in_scope_now(here)
-                self.require_needs(here, checked=checked)
+                here = self._url_of(tab, cancel)
+            except ToolError as gone:  # a tab that is gone (#1351)
+                raise ToolError(f"{done}; {gone}.") from None
+        if policy.origin(here) != policy.origin(url):
+            elsewhere = f"{done} and took the tab elsewhere; the form that page then tried to send was not sent"
+            try:
+                self._in_scope_now(here, done)
+                if self._needs_where_it_went(tab, here, checked, cancel):
+                    # It moved on while a question about where the action took it was open (#743): its forms were of
+                    # the page it left, and those of where it is now stay held for the next action.
+                    return False
             except Denied as denied:
                 denied.detail = elsewhere + "."
                 raise
             except ToolError as refused:
-                raise ToolError(f"{elsewhere} ({refused})") from None
+                raise ToolError(f"{elsewhere} ({refused}).") from None
         allowed = self._may_submit()
         waited = False
         # Not already allowed for this site in this call (a submit button, submit=true, an earlier form).
@@ -1640,23 +1888,54 @@ class Bridge:
             except Denied as denied:
                 # A session ended meanwhile (a stop, a revocation, a new key) has no engine any more,
                 # and asking for one would start it again: nothing is asked of the page then.
-                if not self._held():
-                    self._in_realms(tab, realms, FORMS_DROP_FN, cancel)  # one that cannot be dropped stays held
-                denied.detail = f"{what} was done; the form the page then tried to send was not sent."
+                # The drop takes back what the page holds for the refused form and sends nothing out: it goes without
+                # the call's cancel, so a refusal that came from a cancel (the question closed as the call was
+                # cancelled) still drops the forms, in every document counted. With the cancel, Bidi.command would no
+                # longer send it (#831); each document's drop still has its own time limit.
+                # A tab its owner no longer holds is not looked up again: that lookup (bidi(tab), _owner) could start a
+                # new AI Workspace engine that does not hold it either (#1414).
+                if not self._held() and tab in self.owner:
+                    # One that cannot be dropped stays held. A tab that is gone (bidi(tab)) took its forms with it,
+                    # and its "no tab" does not take the place of the refusal (#1367).
+                    with contextlib.suppress(ToolError):
+                        self._in_realms(tab, realms, FORMS_DROP_FN, None)
+                denied.detail = f"{done}; the form {page} then tried to send was not sent."
                 raise
             allowed = self._may_submit()  # "for this session": these documents stop holding, too
+        try:
+            # That read of the agent record is the last before the documents counted are opened or sent (#837): a stop,
+            # a pause, a revocation or a new key that came during it lets nothing go (a pause leaves the forms held; the
+            # others end the session's engines). A call cancelled meanwhile sends nothing more to the page either.
+            self._go_on("submit_forms", checked, at=here)
+        except Denied as denied:
+            denied.detail = f"{done}; the form {page} then tried to send was not sent."
+            raise
         if "submit_forms" not in checked:
             checked.append("submit_forms")  # a form went out under the permission: the activity says so
-        mark = self.bidi(tab).mark()
-        # Sending runs the page's own submit handlers now, and one of them may ask ("Send?").
-        answers, failed = self._in_realms(tab, realms, FORMS_OPEN_FN if allowed else FORMS_SEND_FN, cancel,
-                                          until=("browsingContext.userPromptOpened", tab, mark))  # fmt: skip
+
+        def gone_after(gone: ToolError, went: bool) -> ToolError:
+            # The tab went after the count and the read of its address: its engine no longer holds it (bidi(tab),
+            # _owner). What was done is said, and whether a form of this settle went before it did (#1367).
+            if not went:
+                return ToolError(f"{done}; {gone}.")
+            if let_go:  # a second form went: the one of the page the first led to
+                return ToolError(f"{done}; the form {page} then tried to send was let go too; {gone}.")
+            return ToolError(f"{_done(what, True)}; {gone}.")
+
+        try:
+            mark = self.bidi(tab).mark()
+            # Sending runs the page's own submit handlers now, and one of them may ask ("Send?").
+            answers, failed = self._in_realms(tab, realms, FORMS_OPEN_FN if allowed else FORMS_SEND_FN, cancel,
+                                              until=("browsingContext.userPromptOpened", tab, mark))  # fmt: skip
+        except ToolError as gone:  # gone before the first document counted, or between two of them
+            before = gone.answers if isinstance(gone, _GoneMidway) else []
+            raise gone_after(gone, any(int(n or 0) for n in before if n != DIALOG)) from None
         asks = DIALOG in answers
         sent = sum(int(n or 0) for n in answers if n != DIALOG)
         if sent or asks:
             self._form_at = here
         if failed:
-            raise ToolError(f"{what} was done; the browser did not answer for the document of the form the page had tried "
+            raise ToolError(f"{done}; the browser did not answer for the document of the form {page} had tried "
                             f"to send ({failed}), which may or may not have been sent. Call page_snapshot again.")  # fmt: skip
         if asks:
             return True  # the dialog is the page's; its answer decides whether the form goes
@@ -1664,18 +1943,22 @@ class Bridge:
             if waited:
                 # Nothing else is done to a page that is no longer the one the answer was for: with
                 # the permission now on for the session, acting on would let its own forms go unsaid.
-                raise ToolError(f"{what} was done; while the question about its form was open the page moved on or took "
-                                "the form back, and nothing was sent. Call page_snapshot again.")  # fmt: skip
+                raise ToolError(f"{done}; while the question about its form was open {page} moved on or took "
+                                f"the form back, and {nothing} was sent. Call page_snapshot again.")  # fmt: skip
             return False  # the page took its form away meanwhile
-        self._settle(tab, mark, expected=True, cancel=cancel)
+        try:
+            self._settle(tab, mark, expected=True, cancel=cancel)
+        except ToolError as gone:  # a form went: the tab went after it
+            raise gone_after(gone, True) from None
         return True
 
-    def _in_scope_now(self, url: str) -> None:
+    def _in_scope_now(self, url: str, done: str) -> None:
         """Where a redirect or the page itself took the tab is still one of the agent's sites, or
-        the call says so and describes nothing of it (the tab stays; reading it is refused too)."""
+        the call says so and describes nothing of it (the tab stays; reading it is refused too).
+        `done`: what was done, as _done says it (#1338): for tab_new the tab opened too, and a form let go before."""
         if not policy.in_scope(self._agent() or {}, policy.host_of(url)):
             self._target = url
-            detail = "The navigation was done; where it ended is outside this agent's sites and is not described."
+            detail = f"{done}; where it ended is outside this agent's sites and is not described."
             raise Denied(policy.Decision(False, "block", "navigate", "out-of-scope"), detail)
 
     # -- tools -----------------------------------------------------------------------
@@ -1718,11 +2001,21 @@ class Bridge:
         return self._ok({"tabs": tabs}, ("tabs[].url", "tabs[].title")), None
 
     def _needs_not_allowed(self, agent: dict, url: str, place: str = "") -> list[str]:
-        """The capabilities the address needs that this agent does not have without asking, there (`place`)."""
+        """The capabilities the address needs that this agent does not have without asking, there (`place`). Its host
+        is looked up only to word a result (tabs_list, _hidden), and the call is checked before and after that lookup
+        (_go_on, #843): one stopped, paused, revoked or re-keyed meanwhile ends with its own refusal, one cancelled ends
+        as cancelled, and nothing is looked up for it or said of the site."""
+
+        def lookup(host: str) -> bool:
+            self._go_on()
+            local = self._lookup(host)
+            self._go_on()
+            return local
+
         if not url:
             return []
         try:
-            needs = policy.classify_url(url).needs
+            needs = policy.classify_url(url, lookup).needs
         except policy.UrlRefused:
             return ["local_resources"]  # blob:, data: and the like: no tool acts there either
         return [c for c in needs if not self._quiet(agent, c, policy.origin(url), place)]
@@ -1743,9 +2036,9 @@ class Bridge:
         if label not in (None, "", "AI Workspace") and all(p.get("label") != label for p in agent.get("profiles", [])):
             # Before anything is asked: a question names the place it is for, and this one is not the agent's.
             self._not_given(checked)
-        target = None
+        target, resolved = None, True
         if url:
-            target = self._address(url)
+            target, resolved = self._address(url)
             self._refuse_internal(target, url, checked)
             agent = self._agent() or {}  # as it is after the lookup, which can take seconds (a profile given back)
         # Everything this call asks, in its order, looked at before the first question (_refuse_blocked, #730).
@@ -1765,7 +2058,7 @@ class Bridge:
 
         self._refuse_blocked(needs, checked=checked, then=then)
         if url:
-            self.require_url(url, checked=checked, target=target)
+            self.require_url(url, checked=checked, target=target, resolved=resolved)
         else:
             self.require("navigate", checked=checked)
         agent = self._agent() or {}
@@ -1783,7 +2076,9 @@ class Bridge:
         data = {"tab": tab, "profile": owner or "AI Workspace"}
         if url:
             bidi.command("browsingContext.navigate", {"context": tab, "url": url, "wait": "complete"}, timeout=60, cancel=cancel)
-            data.update(self._landed(tab, self._arrived(tab, checked, cancel), cancel))
+            what = "The tab was opened and the navigation"
+            checked_at, sent = self._arrived(tab, checked, cancel, what)
+            data.update(self._landed(tab, checked_at, cancel, _done(what, sent)))
         else:
             data.update(url=self._url_of(tab, cancel), title=self._title(tab, cancel))
         return self._ok(data, LANDED), url
@@ -1806,11 +2101,13 @@ class Bridge:
         if {name for name, _ in self._engines()} - {label}:
             self.require("multiple_profiles", checked=checked, place=label)  # about the places: it names no site
         # (_opening_needs says the same, for tab_new to look at before it asks anything.)
+        self._reap_engines()  # the engine may have closed while the user answered
         target = self.profiles.get(label)
         if target is None:
             target = ProfileTarget(self.agent_id, label, Path(entry["path"]), downloads_dir=self._workspace().downloads_dir,
                                    headless=self.headless)  # fmt: skip
             target.local_file = self._local_path()
+            target.called_off = self._called_off  # (#864)
             self.profiles[label] = target
         try:
             bidi = self._start(target)
@@ -1821,9 +2118,23 @@ class Bridge:
                 "profile-in-use": f"the profile {label} is open in a window; the user must close it before an agent can use it",
                 "profile-missing": f"the profile {label} no longer exists",
                 "profile-busy": f"the profile {label} is being locked or changed right now; try again in a minute",
+                "profile-migrating": (
+                    f"the profile {label} is being protected or has an unfinished protection; nothing was started"
+                ),
+                # #1041: as `nulavio run` says them, with the profile's name and no path.
+                "profile-other-mount": (
+                    f"another file system is mounted at the folder of the profile {label}; nothing was started"
+                ),
+                "profile-unchecked": f"the folder of the profile {label} could not be checked; nothing was started",
+                # #848: its user.js is a link, a FIFO, a socket, a file that is not the user's or one the user cannot read
+                # (mode 000, say); left as it is.
+                "profile-unsafe-file": (
+                    f"the profile {label} has a user.js that is a link, a special file, not the user's or not readable;"
+                    " nothing was started"
+                ),
             }
             raise ToolError(messages.get(exc.code, f"the profile {label} could not be opened")) from None
-        except (EngineError, Cancelled):  # Cancelled: a call cancelled before its engine started (_start, #646)
+        except (WorkspaceError, EngineError, BidiError):  # includes Cancelled before its engine started (#646)
             self.profiles.pop(label, None)  # not open: profiles_list says so, and the next call looks again
             raise
         self._sync_downloads()
@@ -1863,32 +2174,59 @@ class Bridge:
         # In one of the user's profiles the destination's host is looked up only once the profile's questions are
         # answered, and classified again then (it may point elsewhere by that time), as before #730.
         entry = bool(self._entry_needs(tab, here))
-        target = self._address(url, resolve=not entry)
+        target, resolved = self._address(url, resolve=not entry)
         self._refuse_internal(target, url, checked)
         self._enter_for(tab, here, self._url_needs(target, url), checked)
-        self.require_url(url, checked=checked, target=None if entry else target)
+        self.require_url(url, checked=checked, target=None if entry else target, resolved=resolved)
         self.elements.pop(tab, None)
         self.bidi(tab).command("browsingContext.navigate", {"context": tab, "url": url, "wait": "complete"},
                             timeout=60, cancel=cancel)  # fmt: skip
-        checked_at = self._arrived(tab, checked, cancel)
-        return self._ok({"tab": tab, **self._landed(tab, checked_at, cancel)}, LANDED), url
+        what = "The navigation"
+        checked_at, sent = self._arrived(tab, checked, cancel, what)
+        landed = self._landed(tab, checked_at, cancel, _done(what, sent))
+        return self._ok({"tab": tab, **landed}, LANDED), url
 
-    def _arrived(self, tab: str, checked: list[str], cancel) -> str:
+    def _arrived(self, tab: str, checked: list[str], cancel, what: str) -> tuple[str, bool]:
         """After a navigation: where a redirect took the tab is checked as if it had been asked for,
         and a form the new page sent by itself as it loaded is settled like any other. Where that
         form lands is checked the same way, a few times over (a chain of posted forms: four are
         sent, and where the fourth lands is checked like the others). Returns the address checked
-        last, which is what the call may describe (_landed)."""
+        last, which is what the call may describe (_landed), or "" when the tab moved on while a question about
+        where it was is open (then no address was checked in full), and whether a form was let go, which a
+        refusal at that description says (_done).
+
+        Every refusal here names the tab (tab_new's result was the only place its id was given). A refusal with no
+        detail of its own (a call stopped, paused, revoked or re-keyed during these checks, #1315; what the address a
+        redirect or a sent form led to needs, blocked or refused, or an internal page, #1329) also says what was done,
+        in _done's words, as _hidden_after's does, and names no site: the navigation (for tab_new, the tab opened too),
+        and a form let go on the way; an agent that read only the refusal would otherwise navigate again. Those of
+        _forms_settle say it in theirs, from the same `what` and the form let go before. So do, in the same words
+        (#1338), _in_scope_now's for an address outside the agent's sites, and the tool error for an address agents do
+        not act on, whose reason names no site either; and (#1351) the tool errors for a tab that is gone (_url_of, here
+        or in _forms_settle; bidi(tab) later in _forms_settle, #1367) and for forms that cannot be watched
+        (_forms_where, in _forms_settle). Each says it once, and ends its sentence before the tab.
+        `what`: the action, as _done takes it ("The navigation", or "The tab was opened and the navigation")."""
+        sent = False
         try:
             for more in (True, True, True, True, False):
-                final = self._url_of(tab, cancel)
-                self._in_scope_now(final)
-                self.require_needs(final, checked=checked)
+                done = _done(what, sent)
+                try:
+                    final = self._url_of(tab, cancel)  # a tab that is gone (#1351)
+                    self._in_scope_now(final, done)  # a Denied: not caught here
+                    # An address agents do not act on (_here). The tab moved on while a question about it was open
+                    # (#743): nothing more is asked about the page it left, and it is described as one not checked.
+                    if self._needs_where_it_went(tab, final, checked, cancel):
+                        return "", sent
+                except ToolError as refused:
+                    raise ToolError(f"{done}; {refused}.") from None
                 if not more or self._open_dialog(tab) is not None:
-                    return final
-                if not self._forms_settle(tab, final, "The navigation", checked, cancel):
-                    return final
+                    return final, sent
+                if not self._forms_settle(tab, final, what, checked, cancel, let_go=sent):
+                    return final, sent
+                sent = True
         except Denied as denied:
+            if not denied.detail:
+                denied.detail = f"{_done(what, sent)}; where it left the tab is not described."
             denied.detail = f"{denied.detail} The tab is {tab}.".strip()
             raise
         except ToolError as refused:
@@ -1908,6 +2246,9 @@ class Bridge:
                 "truncated": len(text) > limit, "dialog": self._open_dialog(tab)}  # fmt: skip
         self._say_forms_held(tab, data, cancel)
         body = f"Title: {data['title']}\nURL: {data['url']}\n\n{data['text']}"
+        if data["truncated"]:
+            more = (READ_MORE if limit < READ_MAX_CHARS else READ_MOST).format(most=READ_MAX_CHARS)
+            body += READ_CUT.format(limit=limit, more=more)
         return self._ok(data, ("url", "title", "text", "dialog.message"), body), url
 
     def _say_forms_held(self, tab: str, data: dict, cancel) -> None:
@@ -1960,24 +2301,40 @@ class Bridge:
             return {"needs_permission": missing}
         return None
 
-    def _landed(self, tab: str, checked_at: str, cancel) -> dict:
+    def _hidden_after(self, tab: str, url: str, done: str) -> dict | None:
+        """`_hidden`, for a result given once the action was done (_landed, _where). A call ended meanwhile is refused
+        there (_needs_not_allowed checks it around the lookup, #843), and the refusal says what was done and in which
+        tab, as the other refusals after an action do (_arrived, _forms_settle): an agent that reads only the refusal
+        would otherwise take the action for not done, and do it again. `done`: what was done, as a sentence without its
+        full stop."""
+        try:
+            return self._hidden(url)
+        except Denied as denied:
+            denied.detail = f"{done}; where it left the tab is not described. The tab is {tab}."
+            raise
+
+    def _landed(self, tab: str, checked_at: str, cancel, done: str) -> dict:
         """What navigate and tab_new say about where the tab ended: the address _arrived checked and the page's
         title. The checks can wait for the user's answer while the page is already running, so a tab that has moved on
-        to another origin since is described only where `_hidden` would let it, and its title only with its address."""
+        to another origin since is described only where `_hidden` would let it, and its title only with its address.
+        So is every address when `checked_at` is "" (_arrived: the tab moved while it was asked about, #743), back
+        where it was included. `done`: what a refusal then says was done (_hidden_after)."""
         url = self._url_of(tab, cancel)
         title = self._title(tab, cancel)
         after = self._url_of(tab, cancel)  # the title is of a page at one of these two addresses
         for now in (url, after):
-            if policy.origin(now) != policy.origin(checked_at) and (hidden := self._hidden(now)):
+            moved = not checked_at or policy.origin(now) != policy.origin(checked_at)
+            if moved and (hidden := self._hidden_after(tab, now, done)):
                 return {"url": None, "title": None, **hidden}
         return {"url": url, "title": title}
 
-    def _where(self, tab: str, began: str, cancel) -> dict:
+    def _where(self, tab: str, began: str, cancel, done: str) -> dict:
         """What a result says about where an action left the tab: its address and the dialog open
         in it. On the site the call began on, which it was allowed for, that is all of it; where
-        the page took the tab meanwhile is not described when `_hidden`, nor is its dialog's text."""
+        the page took the tab meanwhile is not described when `_hidden`, nor is its dialog's text.
+        `done`: what a refusal then says was done (_hidden_after, _done)."""
         url, dialog = self._url_of(tab, cancel), self._open_dialog(tab)
-        hidden = None if policy.origin(url) == policy.origin(began) else self._hidden(url)
+        hidden = None if policy.origin(url) == policy.origin(began) else self._hidden_after(tab, url, done)
         if not hidden:
             return {"url": url, "dialog": dialog}
         return {"url": None, **hidden, "dialog": dialog and {"type": dialog["type"], "message": None}}
@@ -2005,10 +2362,10 @@ class Bridge:
         What only the action shows (a form the page sends from its own handler) is settled after it (_forms_settle).
         A look that fails (the element gone, a frame that went away, the tab or its documents not answering within
         LOOK_SECONDS for all its reads, a link's lookup answering after it, the tab gone to another site or to a page
-        agents never act on while it was read, #764) adds nothing: the call reports it after its question, where it did
-        before; nothing more is read of a page the tab moved to. A call cancelled or held meanwhile looks nothing up
-        and asks nothing (_go_on). Nothing is read of a page whose own address still waits on a question
-        (require_here)."""
+        agents never act on while it was read, #764, or while a link's host was looked up, #837) adds nothing: the call
+        reports it after its question, where it did before; nothing more is read of a page the tab moved to. A call
+        cancelled or held meanwhile looks nothing up and asks nothing (_go_on). Nothing is read of a page whose own
+        address still waits on a question (require_here)."""
         tab = self._args["tab"]
         held: list[str] = []  # the documents of a held form this call refuses submit_forms for
 
@@ -2046,8 +2403,12 @@ class Bridge:
             if held and denied.decision.capability == "submit_forms" and "submit_forms" not in then:
                 # A session ended meanwhile (a stop, a revocation, a new key) has no engine any more (_forms_settle).
                 # A call cancelled meanwhile sends nothing more to the page: the form stays for the next call.
-                if not self._held() and not cancel.is_set():
-                    self._in_realms(tab, held, FORMS_DROP_FN, cancel)  # the documents counted, and no other
+                # A tab that is gone (bidi(tab)) took its forms with it, and its "no tab" does not take the place of
+                # the refusal (#1385, as in _forms_settle, #1367); one its owner no longer holds is not looked up again,
+                # which could start a new AI Workspace engine for nothing (#1414).
+                if not self._held() and not cancel.is_set() and tab in self.owner:
+                    with contextlib.suppress(ToolError):
+                        self._in_realms(tab, held, FORMS_DROP_FN, cancel)  # the documents counted, and no other
                 denied.detail = "An earlier action was done; the form the page then tried to send was not sent."
             raise
 
@@ -2087,12 +2448,23 @@ class Bridge:
             resolve = False
         else:
             resolve = policy.in_scope(agent, policy.host_of(href))
+
+        def lookup(host: str) -> bool:
+            # Within the look's budget too: a lookup cut short by it adds nothing (_left after it), one cut short by
+            # its own deadline counts as local (_lookup).
+            left = _left(deadline)
+            return self._lookup(host, timeout=min(LOCAL_LOOKUP_TIMEOUT, left))
+
         try:
-            target = policy.classify_url(href, resolve)
+            target = policy.classify_url(href, lookup if resolve else False)
         except policy.UrlRefused as exc:
             return needs, self._fails(str(exc), at=href)
         if resolve:
             self._go_on(checked=checked, at=here)  # cancelled or held during the lookup: nothing is asked after it
+            # Of the page the call is judged at, or dropped as an element gone (#837): the tab may have moved during the
+            # lookup, and the move is said after the question.
+            if self._moved(here, self._url_of(tab, cancel, timeout=_left(deadline))):
+                return None
         _left(deadline)  # a lookup that answered after the budget adds nothing: checked after the question, as before
         if policy.INTERNAL_CAPABILITY in target.needs:
             return needs, lambda: self._refuse_internal(target, href, checked)
@@ -2122,7 +2494,8 @@ class Bridge:
             # there (the forms guard, the element), and the move is said (#764).
             self.still_at(tab, url, cancel, during=READING)
             return None
-        data = {"tab": tab, **self._where(tab, url, cancel), "navigated": True, "form_sent": True}
+        done = "The form the page had tried to send after an earlier action was let go, and nothing else was done"
+        data = {"tab": tab, **self._where(tab, url, cancel, done), "navigated": True, "form_sent": True}
         if data["dialog"]:
             data["navigated"] = False
             note = (
@@ -2158,7 +2531,14 @@ class Bridge:
             if self._questions != asked:  # the link is not asked about for a page the tab left meanwhile
                 url = self._recheck(tab, url, checked)
             asked = self._questions
-            self.require_url(info["href"], checked=checked)
+
+            def stay(asked: int = asked) -> None:
+                # The link is asked about only for the page the call was judged at: the tab is looked at again after
+                # its host is looked up (#837), which may come after the person answered for navigate.
+                during = READING if self._questions == asked else "while waiting for approval"
+                self.still_at(tab, url, cancel, during=during)
+
+            self.require_url(info["href"], checked=checked, stay=stay)
         if self._questions != asked:  # nor clicked there
             url = self._recheck(tab, url, checked)
         self.still_at(tab, url, cancel)
@@ -2175,8 +2555,9 @@ class Bridge:
         navigated = self._settle(tab, mark, expected=bool(info.get("submits") or info.get("href")), cancel=cancel)
         # What the element is does not say what its click does: a form the page sent from its own
         # handler is held, and needs the same permission as a submit button (asked for now).
-        navigated = self._forms_settle(tab, url, "The click", checked, cancel) or navigated
-        data = {"tab": tab, **self._where(tab, url, cancel), "navigated": navigated}
+        sent = self._forms_settle(tab, url, "The click", checked, cancel)
+        navigated = sent or navigated
+        data = {"tab": tab, **self._where(tab, url, cancel, _done("The click", sent)), "navigated": navigated}
         data["navigated"] = navigated and not data["dialog"]  # a form waiting for the page's own dialog has not gone
         return self._ok(data, WHERE), url
 
@@ -2232,8 +2613,9 @@ class Bridge:
         navigated = self._settle(tab, mark, expected=bool(args.get("submit")), cancel=cancel)
         # Typing runs the page's handlers too (a field that sends its form when it is complete), and
         # so did the focus and the clearing: a form any of them sent is held.
-        navigated = self._forms_settle(tab, url, "The typing", checked, cancel) or navigated
-        where = self._where(tab, url, cancel)
+        sent = self._forms_settle(tab, url, "The typing", checked, cancel)
+        navigated = sent or navigated
+        where = self._where(tab, url, cancel, _done("The typing", sent))
         return self._ok({"tab": tab, "typed": len(args["text"]), "submitted": bool(args.get("submit")),
                          "navigated": navigated and not where["dialog"], **where}, WHERE), url  # fmt: skip
 
@@ -2254,27 +2636,24 @@ class Bridge:
         self._settle(tab, mark, expected=False, cancel=cancel)
         if self._open_dialog(tab) is None and self._forms_settle(tab, url, "The answer", checked, cancel):
             data["form_sent"] = True
-        if again := self._where(tab, url, cancel)["dialog"]:  # the page asked again (a submit handler of the form let go)
+        done = _done("The answer", data.get("form_sent", False))
+        if again := self._where(tab, url, cancel, done)["dialog"]:  # the page asked again (a submit handler of the form let go)
             data["dialog"] = again
         return self._ok(data, ("dialog.message",)), url
 
     def _t_downloads_list(self, args, cancel, checked):
         self.require("files", checked=checked)
         agent = self._agent() or {}
-        begun, ended = [], {}
+        downloads = []
         for label, target in self._engines():
             # A profile's downloads only when this agent acts there without asking, or was allowed to in this call.
             if label and not (self._quiet(agent, "authenticated_sessions", None, label) or
                               any(c == "authenticated_sessions" and p == label for c, _t, p in self._approved)):  # fmt: skip
                 continue
-            for _, event in list(target.bidi.events):
-                if event.get("method") == "browsingContext.downloadWillBegin":
-                    begun.append(event["params"])
-                elif event.get("method") == "browsingContext.downloadEnd":
-                    ended[event["params"].get("navigation")] = event["params"]
+            downloads += target.bidi.downloads()  # kept apart from the engine's other events (#679)
         items = []
-        for item in begun[-50:]:
-            end = ended.get(item.get("navigation"), {})
+        for item, end in downloads[-50:]:
+            end = end or {}
             path = end.get("filepath") if end.get("status") == "complete" else None
             items.append({"file": item.get("suggestedFilename"), "from": policy.origin(item.get("url")),
                           "status": end.get("status", "in progress"), "path": path})  # fmt: skip
@@ -2297,21 +2676,21 @@ class Bridge:
             raise ToolError("uploads were not allowed when this workspace started; reconnect the agent after allowing files")
 
         def there() -> Path | None:
-            """The file the name points to now, in the uploads folder."""
-            path = (folder / args["file"]).resolve()
-            return path if path.parent == folder and path.is_file() else None
+            """The file the name points to now, in the uploads folder. A name that cannot be resolved or checked (a
+            loop of links on Python before 3.13, a folder it may not read) is not known to be one: none (#766)."""
+            try:
+                path = (folder / args["file"]).resolve()
+                return path if path.parent == folder and path.is_file() else None
+            except (OSError, RuntimeError):
+                return None
 
         # A form held from an earlier action, before the question; refused after it, as before, when the file is not
         # there (a call refused for that leaves the form to the next one). The name is resolved again after the
-        # question: what is uploaded is what it points to then.
+        # question: what is uploaded is what it points to then. A name that cannot be resolved before the question is
+        # not there yet, so the call asks files as on main (#748), and after it is no file in the folder (#766).
         def ready() -> bool:
-            """Whether the file is there before the question. A name that cannot be resolved now (a loop of links on
-            Python before 3.13, a folder it may not read) is not known to be: it is resolved again after the
-            question, as before."""
-            try:
-                return there() is not None
-            except (OSError, RuntimeError):
-                return False
+            """Whether the file is there before the question."""
+            return there() is not None
 
         url = self._act_here("files", url, checked, cancel, ready=ready)
         self.still_at(tab, url, cancel)
@@ -2323,8 +2702,9 @@ class Bridge:
         mark = self.bidi(tab).mark()
         self.bidi(tab).command("input.setFiles", {"context": tab, "element": element, "files": [str(path)]}, cancel=cancel)
         navigated = self._settle(tab, mark, expected=False, cancel=cancel)
-        navigated = self._forms_settle(tab, url, "The upload", checked, cancel) or navigated
-        dialog = self._where(tab, url, cancel)["dialog"]
+        sent = self._forms_settle(tab, url, "The upload", checked, cancel)
+        navigated = sent or navigated
+        dialog = self._where(tab, url, cancel, _done("The upload", sent))["dialog"]
         data = {"tab": tab, "file": path.name, "navigated": navigated and not dialog, "dialog": dialog}  # the file is the user's
         return self._ok(data, ("dialog.message",)), url
 
@@ -2345,7 +2725,7 @@ class _AllowedThisCall(registry.Approver):
     """The answer the person already gave in this call to the same question (Bridge._approved)."""
 
     def ask(self, agent: dict, capability: str, target: str | None, place: str = "",
-            cancel: threading.Event | None = None) -> str | None:  # fmt: skip
+            cancel: threading.Event | None = None, key_sha256: str | None = None) -> str | None:  # fmt: skip
         return "once"
 
 
@@ -2355,6 +2735,12 @@ def _left(deadline: float) -> float:
     if left <= 0:
         raise BidiError("timeout", "the page took too long to answer")
     return left
+
+
+def _done(what: str, sent: bool) -> str:
+    """What a refusal after an action says was done (Bridge._hidden_after, _arrived, _forms_settle): the action, and the
+    form it made the page send when _forms_settle let one go (sent, or waiting on the page's own dialog)."""
+    return f"{what} was done" + (", and the form the page then tried to send was let go" if sent else "")
 
 
 def _uploads(bridge: Bridge) -> Path:

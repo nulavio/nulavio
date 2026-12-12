@@ -13,6 +13,7 @@ import ipaddress
 import re
 import socket
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass
 
 # Capability id -> what the user sees. Each one is checked by a tool (tools.py) before it acts: a capability no
@@ -120,6 +121,16 @@ def grant_active(grant: dict, session_id: str, at: _dt.datetime | None = None) -
     return not bound or bound == session_id
 
 
+def session_answer(agent: dict, capability: str, session_id: str) -> dict | None:
+    """This session's "allow until the agent disconnects" answer for `capability`, or None. They are kept per
+    capability, then per session (`session_grants[capability][session]`, #705), so one session's answer never
+    replaces another's. A record kept as before #705 (`{"session": …, "scopes": …}` in place of the sessions) holds
+    no session's answer: it counts for nothing, and nothing it holds is read as one."""
+    held = (agent.get("session_grants") or {}).get(capability)
+    answer = held.get(session_id) if isinstance(held, dict) and session_id else None
+    return answer if isinstance(answer, dict) else None
+
+
 def effective_mode(agent: dict, capability: str, session_id: str, at: _dt.datetime | None = None, *,
                    scope: tuple[str | None, str] | None = None) -> tuple[str, str]:  # fmt: skip
     """(mode, source) for one capability: an "allow for this session" answer, then an active explicit
@@ -136,8 +147,8 @@ def effective_mode(agent: dict, capability: str, session_id: str, at: _dt.dateti
         # No agent gets the internal pages since raw automation was removed (#463): not a grant, a session answer
         # or the `raw_automation_accepted` an earlier version recorded.
         return "block", "internal-pages-off"
-    held = agent.get("session_grants", {}).get(capability)
-    given = held.get("scopes") or [] if held and session_id and held.get("session") == session_id else []
+    answer = session_answer(agent, capability, session_id)
+    given = (answer.get("scopes") or []) if answer is not None else []
     if scope is not None and [scope[0], scope[1]] in given:
         return "allow", "session-grant"
     grant = agent.get("grants", {}).get(capability)
@@ -329,8 +340,11 @@ def local_host(host: str, resolve: bool = True) -> bool:
     return resolve and _resolves_locally(host)
 
 
-def classify_url(url: str, resolve: bool = True) -> Target:
-    """Which capabilities a navigation needs. Refuses what no capability can allow."""
+def classify_url(url: str, resolve: bool | Callable[[str], bool] = True) -> Target:
+    """Which capabilities a navigation needs. Refuses what no capability can allow.
+
+    `resolve`: whether a name that is not local by its text is looked up on this computer, or the lookup to use instead
+    of this process's own (the AI Bridge's, which has a deadline): called with the host, true when it is local."""
     if len(url) > 8192 or any(ch < " " or ch == "\x7f" for ch in url) or url != url.strip():
         # The engine drops some of these and trims others: what is checked must be what is opened.
         raise UrlRefused("the address is too long, or has control characters or spaces around it")
@@ -373,7 +387,7 @@ def classify_url(url: str, resolve: bool = True) -> Target:
             host = ipv4
         local = host == "localhost" or host.endswith(LOCAL_SUFFIXES) or _local_address(host)
         if not local and resolve:
-            local = _resolves_locally(host)
+            local = resolve(host) if callable(resolve) else _resolves_locally(host)
         return Target(url, host, ("local_resources",) if local else ())
     if scheme in INTERNAL_SCHEMES:
         inner = wrapped(url)

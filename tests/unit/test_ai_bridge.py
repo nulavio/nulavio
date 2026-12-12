@@ -8,17 +8,22 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import datetime as _dt
 import fcntl
 import hashlib
 import io
+import itertools
 import json
 import os
+import queue
 import re
 import select
 import shlex
 import shutil
+import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -27,13 +32,16 @@ import termios
 import threading
 import time
 import tomllib
+import tty
 import unittest
+import warnings
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
 from unittest import mock
 
-from nulavio_launcher.ai import audit, mcp, policy, registry, tools
+from nulavio_launcher.ai import assistant, audit, mcp, policy, registry, tools
 from nulavio_launcher.ai import bidi as bidi_mod
 from nulavio_launcher.ai import cli as ai_cli
 from nulavio_launcher.ai.websocket import GUID, WebSocket, WebSocketError
@@ -51,6 +59,9 @@ def wait_for(predicate, timeout: float = 5.0) -> bool:
     return bool(predicate())
 
 
+HOOKS = ((sys, "excepthook"), (sys, "unraisablehook"), (threading, "excepthook"), (warnings, "showwarning"))
+
+
 class Home(unittest.TestCase):
     """Every test gets its own NULAVIO_HOME: nothing touches the real state."""
 
@@ -60,6 +71,8 @@ class Home(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {"NULAVIO_HOME": str(self.home)})
         patcher.start()
         self.addCleanup(patcher.stop)
+        for owner, name in HOOKS:  # `nulavio ai serve` sets them for the rest of its process (#1045): put back here
+            self.enterContext(mock.patch.object(owner, name, getattr(owner, name)))
 
 
 class FakeBridge:
@@ -85,14 +98,20 @@ class FakeBridge:
 
 class ClientInput(io.BytesIO):
     """A client's lines on the server's stdin. Like a client that shuts down cleanly, it closes stdin only once every
-    call it made has its response: the end of stdin cancels the calls still in progress (#646)."""
+    tool call it made has its response on `out`: the end of stdin cancels the calls still in progress (#646), and drops
+    a result still waiting for the writer. The id of a call is free before its result is written (#887), so an empty
+    `_cancels` does not say that the result went out."""
 
-    server: mcp.Server | None = None
+    out: io.BytesIO | None = None
+    calls: frozenset = frozenset()  # the ids of the tool calls it sent
+
+    def answered(self) -> set:
+        return {json.loads(line).get("id") for line in self.out.getvalue().splitlines()}
 
     def readline(self, *args):
         line = super().readline(*args)
-        if not line and self.server is not None:
-            wait_for(lambda: not self.server._jobs and not self.server._cancels)
+        if not line and self.out is not None:
+            wait_for(lambda: self.calls <= self.answered())
         return line
 
 
@@ -100,7 +119,9 @@ def run_server(lines: list, bridge=None) -> list[dict]:
     raw = b"".join((json.dumps(m).encode() if not isinstance(m, bytes) else m) + b"\n" for m in lines)
     out = io.BytesIO()
     stdin = ClientInput(raw)
-    server = stdin.server = mcp.Server(bridge or FakeBridge(), stdin, out)
+    stdin.out = out
+    stdin.calls = frozenset(m["id"] for m in lines if isinstance(m, dict) and m.get("method") == "tools/call")
+    server = mcp.Server(bridge or FakeBridge(), stdin, out)
     server.serve()
     return [json.loads(line) for line in out.getvalue().splitlines()]
 
@@ -372,7 +393,7 @@ class Approve(registry.Approver):
         self.places = []
         self.meanwhile = meanwhile  # what the user does while the prompt is open
 
-    def ask(self, agent, capability, target, place="", cancel=None):
+    def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
         self.asked.append((capability, target))
         self.places.append(place)
         if self.meanwhile:
@@ -445,6 +466,61 @@ class PolicyTest(Home):
         self.assertTrue(self.decide(agent["id"], "interact", Approve("session"), session="s-3").allowed)
         registry.set_autonomy(agent["id"], "restricted")
         self.assertEqual(self.decide(agent["id"], "interact", session="s-3").reason, "no-approver")
+
+    def test_two_sessions_of_one_agent_keep_their_own_answers_until_they_disconnect(self):
+        # #705: an answer "until the agent disconnects" in one session never replaces another session's for the same
+        # capability, and the end of a session takes its own answers only.
+        agent, _ = registry.add("two", "other", "restricted")
+        self.assertTrue(self.decide(agent["id"], "interact", Approve("session"), session="s-1").allowed)
+        self.assertTrue(self.decide(agent["id"], "interact", Approve("session"), session="s-2").allowed)
+        self.assertEqual(self.decide(agent["id"], "interact", session="s-1").reason, "session-grant")
+        self.assertEqual(self.decide(agent["id"], "interact", session="s-2").reason, "session-grant")
+        self.assertEqual(self.decide(agent["id"], "interact", session="s-3").reason, "no-approver")
+        registry.end_session(agent["id"], "s-2")
+        self.assertEqual(self.decide(agent["id"], "interact", session="s-1").reason, "session-grant")
+        self.assertEqual(self.decide(agent["id"], "interact", session="s-2").reason, "no-approver")
+        self.assertEqual(set(registry.get(agent["id"])["session_grants"]["interact"]), {"s-1"})
+        # What the UI sees: the sessions that hold an answer, for the capability.
+        listed = ai_cli.api_request({"op": "overview"})["agents"][0]
+        self.assertEqual(set(listed["session_grants"]["interact"]), {"s-1"})
+        registry.end_session(agent["id"], "s-1")
+        self.assertEqual(registry.get(agent["id"])["session_grants"], {})
+        # The user's own choice for the capability takes every session's answer for it.
+        for session in ("s-4", "s-5"):
+            self.assertTrue(self.decide(agent["id"], "interact", Approve("session"), session=session).allowed)
+        registry.clear_grant(agent["id"], "interact")
+        self.assertEqual(registry.get(agent["id"])["session_grants"], {})
+
+    def test_answers_kept_as_before_705_count_for_nothing_and_go(self):
+        # A record of one session's answer in place of the sessions (before #705) holds no session's answer: it is not
+        # read as one, the UI does not see it, and the next answer or the end of a session drops it.
+        agent, _ = registry.add("old-shape", "other", "restricted")
+        old = {"session": "s-1", "set": "2026-11-01T10:00:00+00:00", "scopes": [[None, ""]]}
+        registry._change(agent["id"], lambda a: a.setdefault("session_grants", {}).update(interact=dict(old), navigate=dict(old)))
+        stored = registry.get(agent["id"])
+        for session in ("s-1", "session", "set", "scopes"):
+            self.assertIsNone(policy.session_answer(stored, "interact", session))
+            self.assertEqual(policy.effective_mode(stored, "interact", session, scope=(None, ""))[1], "preset:restricted")
+        self.assertEqual(ai_cli.api_request({"op": "overview"})["agents"][0]["session_grants"], {})
+        self.assertTrue(self.decide(agent["id"], "interact", Approve("session"), session="s-2").allowed)
+        self.assertEqual(registry.get(agent["id"])["session_grants"]["interact"].keys(), {"s-2"})
+        registry.end_session(agent["id"], "s-9")
+        self.assertEqual(set(registry.get(agent["id"])["session_grants"]), {"interact"})  # navigate's old record went
+
+    def test_answers_of_sessions_that_never_ended_are_bounded(self):
+        # #705: a bridge that is killed does not end its session; its answers stay until the user changes the
+        # capability. At most SESSION_ANSWERS_KEPT sessions are kept for one capability, the oldest going first.
+        agent, _ = registry.add("many", "other", "restricted")
+        kept = registry.SESSION_ANSWERS_KEPT
+        start = _dt.datetime(2026, 12, 1, tzinfo=_dt.UTC)
+        moments = (start + _dt.timedelta(minutes=n) for n in itertools.count())
+        with mock.patch.object(registry, "now", side_effect=lambda: next(moments)):
+            for n in range(kept + 3):
+                registry.grant_session(agent["id"], "interact", f"s-{n}")
+            registry.grant_session(agent["id"], "interact", "s-0")  # answered again: now the newest
+        held = registry.get(agent["id"])["session_grants"]["interact"]
+        self.assertEqual(len(held), kept)
+        self.assertEqual(set(held), {"s-0", *(f"s-{n}" for n in range(4, kept + 3))})  # s-1 to s-3 went, oldest first
 
     def test_an_answer_until_the_agent_disconnects_is_for_what_the_request_showed(self):
         # A request names a site and a place; "Allow until the agent disconnects" is for that site in that place, not
@@ -1078,6 +1154,57 @@ class AuditTest(Home):
         self.assertEqual(denied.exception.decision.reason, "key-replaced")
         self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
 
+    def test_a_request_open_when_the_key_is_replaced_closes_as_expired_at_once(self):
+        """#817: Settings replaces the key while the request page is shown. The request closes as expired now, not
+        when it expires two minutes later, the session is refused as re-keyed (and closed), and nothing is kept."""
+        agent, _ = registry.add("rekeyed", "other", "assisted")
+        shown: list[dict] = []
+
+        def rotate_once_seen():
+            for _ in range(100):
+                pending = list(registry.requests_dir().glob("*.json"))
+                if pending:
+                    pending[0].with_suffix(".seen").touch()
+                    time.sleep(0.3)
+                    registry.rotate_token(agent["id"])
+                    return
+                time.sleep(0.05)
+
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=3, timeout=10, poll=0.05,
+                                            on_request=shown.append)  # fmt: skip
+        bridge = tools.Bridge(agent["id"], "s-1", approver=approver, key_sha256=agent["token_sha256"])
+        thread = threading.Thread(target=rotate_once_seen)
+        thread.start()
+        started = time.monotonic()
+        with mock.patch.object(tools.Bridge, "close") as close, self.assertRaises(tools.Denied) as denied:
+            bridge.require("submit_forms", "https://example.org/", checked=[])
+        elapsed = time.monotonic() - started
+        thread.join()
+        self.assertEqual(denied.exception.decision.reason, "key-replaced")
+        self.assertLess(elapsed, 3)  # well before its expiry
+        close.assert_called()
+        self.assertEqual(len(shown), 1)
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])  # the page closes as expired
+        with self.assertRaises(registry.RegistryError):
+            registry.answer_request(shown[0]["id"], "once")  # an answer now is for no one
+        self.assertFalse(registry.get(agent["id"]).get("session_grants"))
+
+    def test_a_key_replaced_as_the_person_answers_keeps_no_answer_for_the_old_session(self):
+        """#817: an answer read in the same look as the key was replaced, or given before it: "allow until the agent
+        disconnects" is not kept for a session whose key is gone, and decide() itself refuses it as re-keyed."""
+        agent, _ = registry.add("answered", "other", "assisted")
+        old = agent["token_sha256"]
+        approver = Approve("session", meanwhile=lambda: registry.rotate_token(agent["id"]))
+        decision = registry.decide(agent["id"], "submit_forms", host="example.org", target="https://example.org",
+                                   session_id="s-1", approver=approver, key_sha256=old)  # fmt: skip
+        self.assertEqual((decision.allowed, decision.reason), (False, "key-replaced"))
+        self.assertFalse(registry.get(agent["id"]).get("session_grants"))
+        # Replaced before the question: no one is asked.
+        approver = Approve("once")
+        decision = registry.decide(agent["id"], "submit_forms", host="example.org", target="https://example.org",
+                                   session_id="s-1", approver=approver, key_sha256=old)  # fmt: skip
+        self.assertEqual((decision.allowed, decision.reason, approver.asked), (False, "key-replaced", []))
+
     def test_a_site_list_also_bounds_addresses_without_a_host(self):
         # "Only these sites": a file: address has no site, so it is not one of them; local_resources alone does not
         # open it for such an agent. Without a site list it stays what local_resources allows.
@@ -1231,6 +1358,7 @@ class AuditTest(Home):
         agent, _ = registry.add(f"forms-{level}-{len(registry.load()['agents'])}", "other", level)
         bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
         bridge.elements["t1"] = {"e1": "shared-1"}
+        bridge.owner["t1"] = ""  # what the tab's lookup (bidi(tab), _owner) records: the stand-in for bidi does not
         bridge._forms_ever = level != "autonomous"  # its documents got the guard when the engine started
         steps, answers = [], list(held)
         engine = mock.Mock()
@@ -1337,6 +1465,21 @@ class AuditTest(Home):
         self.assertLess(steps.index("inspect"), steps.index(self.INPUT))
         self.assertEqual(steps.count("send"), 1)
 
+    def test_a_permission_blocked_while_a_forms_question_is_open_sends_nothing(self):
+        # #743: the click was done and its form held; interact, allowed for the click, was blocked in Settings while
+        # submit_forms was asked. The form is not sent but dropped, and the refusal says the click was done.
+        approver = Approve("once")
+        bridge, steps = self.acting("assisted", approver, held=[0, 1])
+        approver.meanwhile = lambda: registry.grant(bridge.agent_id, "interact", "block")
+        result = bridge.call(*self.CLICK)
+        self.assertTrue(result["isError"], result)
+        self.assertIn(f"'{policy.CAPABILITIES['interact']}' is blocked", result["content"][0]["text"])
+        self.assertIn("The click was done; the form the page then tried to send was not sent.", result["content"][0]["text"])
+        self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+        self.assertEqual((steps.count(self.INPUT), steps[-1], "send" in steps), (1, "drop", False))
+        entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+        self.assertEqual((entry["decision"], entry["reason"]), ("deny", "grant"))
+
     def test_a_form_the_page_sent_later_is_settled_before_the_next_action(self):
         # A timer, or the answer to a dialog, sent it after the call returned: it is still held.
         bridge, steps = self.acting("assisted", registry.Approver(), held=[2])
@@ -1397,7 +1540,7 @@ class AuditTest(Home):
             return connection, commands
 
         first, commands = engine()
-        bridge.workspace = mock.Mock(bidi=first)
+        bridge.workspace = mock.Mock(bidi=first, process=None)
         self.assertFalse(bridge._forms_ever)
         bridge._sync_forms()
         bridge._sync_forms()  # once for the engine, not once a call
@@ -1422,7 +1565,7 @@ class AuditTest(Home):
         # The engine ended behind the Bridge's back (raw automation ended by a pause) and a new one
         # started: it is another connection, and gets its own guard before its first navigation.
         second, commands = engine()
-        bridge.workspace = mock.Mock(bidi=second)
+        bridge.workspace = mock.Mock(bidi=second, process=None)
         bridge.workspace.start.return_value = second
         self.assertIs(bridge.bidi(), second)
         self.assertEqual([m for m, _ in commands if m.startswith("script.")], ["script.addPreloadScript"])
@@ -1465,6 +1608,7 @@ class AuditTest(Home):
         agent, _ = registry.add(f"page-{len(registry.load()['agents'])}", "other", "assisted", domains=domains)
         bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
         bridge.elements["t1"] = {"e1": "shared-1"}
+        bridge.owner["t1"] = ""  # what the tab's lookup (bidi(tab), _owner) records: the stand-in for bidi does not
         bridge._forms_ever = True
         page = mock.Mock(url="https://example.org/cart", realm="realm-1", held=0, sent=[], dropped=[], fails=None)
         page.click = page.landed = lambda: None
@@ -1606,7 +1750,7 @@ class AuditTest(Home):
         self.assertEqual((entry["capability"], entry["target"]), ("interact,submit_forms", "https://pay.example"))
 
         class FormsOnly(Approve):  # yes to submitting, no to the local network
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return "once" if capability == "submit_forms" else "deny"
 
@@ -1649,7 +1793,11 @@ class AuditTest(Home):
         result = bridge.call("navigate", {"tab": "t1", "url": "https://example.org/1"})
         self.assertEqual(len(page.sent), 4)
         self.assertTrue(result["isError"], result)
-        self.assertIn("is not described. The tab is t1.", result["content"][0]["text"])
+        # It says that the navigation was done and a form let go (#1338), as _done does.
+        self.assertTrue(result["content"][0]["text"].endswith(
+            " The navigation was done, and the form the page then tried to send was let go; where it ended is outside"
+            " this agent's sites and is not described. The tab is t1."
+        ), result)  # fmt: skip
         self.assertNotIn("bank.example", json.dumps(result))
         # A fifth form stays held (for the next action there), on a page the agent may see.
         bridge, page = self.page(Approve("session"))
@@ -1661,6 +1809,7 @@ class AuditTest(Home):
         bridge, page, _approver = self.moving("once", "https://other.example/x")
         result = bridge.call("navigate", {"tab": "t1", "url": "https://example.org/pay"})
         self.assertIn("nothing was sent. Call page_snapshot again. The tab is t1.", result["content"][0]["text"])
+        self.assertEqual(result["content"][0]["text"].count("was done"), 1)  # _forms_settle's own words, once
 
     def test_a_form_the_engine_does_not_answer_for_is_not_said_to_be_sent_or_held(self):
         # "The document is gone" is one answer; a timeout is not that one, and is not asked twice:
@@ -1728,7 +1877,7 @@ class AuditTest(Home):
 
     def test_the_activity_names_the_site_that_was_refused(self):
         class Answers(Approve):  # one answer for each question, in order
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return self.answer.pop(0)
 
@@ -1834,7 +1983,10 @@ class AuditTest(Home):
             mock.patch.object(tools.Bridge, "_title", side_effect=AssertionError("described")),
         ):
             result = scoped.call("navigate", {"tab": "t1", "url": "https://example.org/pay"})
-        self.assertIn("is not described. The tab is t1.", result["content"][0]["text"])
+        self.assertTrue(result["content"][0]["text"].endswith(
+            " The navigation was done, and the form the page then tried to send was let go; where it ended is outside"
+            " this agent's sites and is not described. The tab is t1."
+        ), result)  # fmt: skip
         self.assertNotIn("bank.example", json.dumps(result))
         # Reading says that the page holds a form; it asks nothing.
         approver = Approve("once")
@@ -1895,6 +2047,7 @@ class AuditTest(Home):
             registry.grant(agent["id"], name, mode)
         bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
         bridge.elements["t1"] = {"e1": "shared-1"}
+        bridge.owner["t1"] = ""  # what the tab's lookup (bidi(tab), _owner) records: the stand-in for bidi does not
         bridge._forms_ever = level != "autonomous"
         done, page = [], {"held": held}
         engine = mock.Mock()
@@ -2027,6 +2180,125 @@ class AuditTest(Home):
                     self.assertFalse(bridge.call(tool, arguments)["isError"])
                     own = tools.BY_NAME[tool].capability
                     self.assertEqual(again.asked, [(own, "https://example.org")])
+
+    def test_a_held_forms_drop_that_finds_no_tab_keeps_the_refusal(self):
+        # #1385, left by #1367: _act_here drops a form held from an earlier action once submit_forms is refused before
+        # asking, and that drop looks the tab up again (bidi(tab)). A tab its owner no longer holds (close() after a stop
+        # turned off again before the drop) got _owner's "no tab t1; call tabs_list", which took the place of the
+        # person's refusal: the agent read no refusal, and the activity recorded a tool error for a call that was
+        # refused. A tab that is gone took its forms with it: the refusal is said, with its detail, and recorded.
+        cases = (
+            ("click", "restricted", {}),
+            ("type", "restricted", {"text": "abc"}),  # no submit: Enter's own submit_forms leaves the form held
+            ("upload", "assisted", {"file": "report.txt"}),
+        )
+        folder = self.home / "uploads"
+        folder.mkdir()
+        (folder / "report.txt").write_text("artificial")
+        owner_lookup = tools.Bridge._owner  # the real one: upload's harness stands in for it
+        # How the tab is gone at the drop: _in_realms' own error for it (_GoneMidway, #1367), or the real lookup with
+        # the tab's owner forgotten, which makes a new AI Workspace whose engine does not hold the tab.
+        for (tool, level, extra), how in itertools.product(cases, ("gone midway", "owner lost")):
+            with self.subTest(tool=tool, how=how):
+                approver = Approve("session")
+                bridge, done, page = self.element_page(level, approver, self.FIELD, held=1,
+                                                       grants=(("submit_forms", "block"),))  # fmt: skip
+                bridge.workspace = mock.Mock(uploads=True, bidi=None)
+                fresh = mock.Mock(uploads=True)
+                fresh.start.return_value.command.return_value = {"contexts": []}
+                bridge.workspace_factory = lambda _agent, fresh=fresh: fresh
+                in_realms = tools.Bridge._in_realms  # element_page's stand-in
+
+                def drop_finds_no_tab(bridge_, tab, realms, fn, cancel_, until=None, real=in_realms, how=how, done=done):
+                    if fn != tools.FORMS_DROP_FN:
+                        return real(bridge_, tab, realms, fn, cancel_, until=until)
+                    done.append("drop")
+                    if how == "gone midway":
+                        raise tools._GoneMidway(tools.ToolError(f"no tab {tab}; call tabs_list"), [])
+                    bridge_.owner.clear()
+                    bridge_.profiles.clear()
+                    bridge_.workspace = None
+                    try:
+                        owner_lookup(bridge_, tab)
+                    except tools.ToolError as gone:
+                        raise tools._GoneMidway(gone, []) from None
+                    self.fail("the tab was found")
+
+                with (
+                    mock.patch.object(tools, "_uploads", return_value=folder),
+                    mock.patch.object(tools.Bridge, "_owner", return_value=""),
+                    mock.patch.object(tools.Bridge, "_in_realms", drop_finds_no_tab),
+                ):
+                    result = bridge.call(tool, {"tab": "t1", "element": "e1", **extra})
+                self.assert_refused_before_asking(result, approver, bridge, done, "submit_forms", "grant",
+                                                  "https://example.org")  # fmt: skip
+                text = result["content"][0]["text"]
+                self.assertTrue(text.startswith("Denied by Nulavio: '"), text)
+                self.assertTrue(text.endswith(
+                    " An earlier action was done; the form the page then tried to send was not sent."
+                ), text)  # fmt: skip
+                self.assertNotIn("no tab", text)
+                self.assertEqual((done.count("drop"), page["held"]), (1, 1))  # tried once; the stand-in kept it
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["outcome"], "denied")
+
+    def test_a_held_forms_drop_starts_no_engine_for_a_tab_its_owner_no_longer_holds(self):
+        # #1414, left by #1385: the drop of a held form after submit_forms was refused looked the tab up again
+        # (bidi(tab), _owner). With the tab no longer in the owner's list and no engine running (the AI Workspace's
+        # engine ended, _stop_workspace_engine), that lookup started an AI Workspace engine, only to find no tab in it.
+        # The drop is skipped then: no engine starts, and the refusal is the same.
+        cases = (
+            ("click", "restricted", {}),
+            ("type", "restricted", {"text": "abc"}),
+            ("upload", "assisted", {"file": "report.txt"}),
+        )
+        folder = self.home / "uploads"
+        folder.mkdir()
+        (folder / "report.txt").write_text("artificial")
+        owner_lookup = tools.Bridge._owner  # the real one, which bidi(tab) begins with: upload's harness stands in for it
+        for tool, level, extra in cases:
+            with self.subTest(tool=tool):
+                approver = Approve("session")
+                bridge, done, page = self.element_page(level, approver, self.FIELD, held=1,
+                                                       grants=(("submit_forms", "block"),))  # fmt: skip
+                del bridge.owner["t1"]  # the owner no longer holds the tab
+                # Its engine is not running (upload reads the workspace's own setting): a lookup would start it. With no
+                # workspace kept, it would make one first (workspace_factory) and start that one's engine.
+                bridge.workspace = workspace = mock.Mock(uploads=True, bidi=None)
+                workspace.start.return_value.command.return_value = {"contexts": []}
+                bridge.workspace_factory = factory = mock.Mock()
+                factory.return_value.start.return_value.command.return_value = {"contexts": []}
+                in_realms = tools.Bridge._in_realms  # element_page's stand-in
+
+                def drop_looks_the_tab_up(bridge_, tab, realms, fn, cancel_, until=None, real=in_realms, done=done):
+                    if fn != tools.FORMS_DROP_FN:
+                        return real(bridge_, tab, realms, fn, cancel_, until=until)
+                    done.append("drop")
+                    try:
+                        owner_lookup(bridge_, tab)  # what bidi(tab) does first, as _in_sandbox calls it
+                    except tools.ToolError as gone:
+                        raise tools._GoneMidway(gone, []) from None
+                    self.fail("the tab was found")
+
+                with (
+                    mock.patch.object(tools, "_uploads", return_value=folder),
+                    mock.patch.object(tools.Bridge, "_owner", return_value=""),
+                    mock.patch.object(tools.Bridge, "_in_realms", drop_looks_the_tab_up),
+                ):
+                    result = bridge.call(tool, {"tab": "t1", "element": "e1", **extra})
+                workspace.start.assert_not_called()
+                factory.assert_not_called()
+                self.assert_refused_before_asking(result, approver, bridge, done, "submit_forms", "grant",
+                                                  "https://example.org")  # fmt: skip
+                text = result["content"][0]["text"]
+                self.assertTrue(text.startswith("Denied by Nulavio: '"), text)
+                self.assertTrue(text.endswith(
+                    " An earlier action was done; the form the page then tried to send was not sent."
+                ), text)  # fmt: skip
+                self.assertNotIn("no tab", text)
+                self.assertEqual((done.count("drop"), page["held"]), (0, 1))
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["outcome"], "denied")
 
     def test_a_form_held_from_an_earlier_action_is_still_asked_about_when_an_answer_can_allow_it(self):
         # I7: with submit_forms on ask, the held form is asked about after interact, and sent; nothing else is done.
@@ -2205,6 +2477,46 @@ class AuditTest(Home):
         self.assertEqual((done.count("drop"), page["held"]), (0, 1))
         self.assertEqual(approver.asked, [])
 
+    def test_a_held_forms_drop_after_a_cancel_depends_on_which_question_it_closed(self):
+        # #831, independent review of the changelog's line: a form held from an earlier action is dropped when the
+        # cancel closes the question about that form itself (_forms_settle sends the drop without the call's cancel),
+        # and stays held when the cancel closes an earlier question of the call (interact) or Enter's own submit_forms,
+        # which a refusal leaves held anyway (test_enter_refused_while_the_page_is_read_leaves_a_held_form_held).
+        for tool, extra, at, dropped in (
+            ("click", {}, "submit_forms", True),
+            ("type", {"text": "x"}, "submit_forms", True),
+            ("click", {}, "interact", False),
+            ("type", {"text": "x", "submit": True}, "interact", False),
+            ("type", {"text": "x", "submit": True}, "submit_forms", False),  # Enter's own question
+        ):
+            with self.subTest(tool=tool, extra=extra, at=at):
+                cancel = threading.Event()
+                approver = Approve("once")
+                approver.meanwhile = lambda at=at, c=cancel, a=approver: c.set() if a.asked[-1][0] == at else None
+                bridge, done, page = self.element_page("restricted", approver, self.FIELD, held=1)
+                drops = []
+                in_realms = tools.Bridge._in_realms  # element_page's stand-in
+
+                def recording(bridge_, tab, realms, fn, cancel_, until=None, real=in_realms, drops=drops):
+                    if fn == tools.FORMS_DROP_FN:
+                        drops.append(cancel_)
+                    return real(bridge_, tab, realms, fn, cancel_, until=until)
+
+                with mock.patch.object(tools.Bridge, "_in_realms", recording):
+                    result = bridge.call(tool, {"tab": "t1", "element": "e1", **extra}, cancel)
+                self.assertTrue(cancel.is_set())
+                self.assertEqual(approver.asked[-1], (at, "https://example.org"))
+                self.assertTrue(result["isError"], result)
+                self.assertIn("the call was cancelled while the user answered", result["content"][0]["text"])
+                self.assertNotIn("input.performActions", done)
+                self.assertFalse({"send", "open"} & set(done), done)
+                if dropped:
+                    self.assertEqual((drops, page["held"]), ([None], 0))  # sent without the call's cancel
+                    self.assertIn("An earlier action was done; the form the page then tried to send was not sent.",
+                                  result["content"][0]["text"])  # fmt: skip
+                else:
+                    self.assertEqual((drops, page["held"]), ([], 1))
+
     def test_a_links_host_is_not_looked_up_when_a_block_before_it_refuses_the_call(self):
         # navigate blocked, or submit_forms for a submit button with that link: refused before its host is looked up.
         for grants, info, looked in (
@@ -2220,6 +2532,175 @@ class AuditTest(Home):
                 with looks_up:
                     bridge.call("click", {"tab": "t1", "element": "e1"})
                 self.assertEqual("other.example" in hosts, looked, hosts)
+
+    # #754: navigate, tab_new and a click's link looked their destination's host up on this computer before
+    # _refuse_blocked and require_url refused it, with navigate blocked or for a host outside the agent's sites.
+    DESTINATION = "https://other.example/next"
+    DESTINATION_CASES = (
+        # (grants, sites, looked up, refusal: capability, reason). Restricted blocks local_resources, and the resolver
+        # says other.example is on this computer: a host looked up is refused for that, one not looked up for navigate.
+        ((("navigate", "block"),), None, False, "navigate", "grant"),
+        ((), ["example.org"], False, "navigate", "out-of-scope"),
+        ((), None, True, "local_resources", "preset:restricted"),
+    )
+
+    @staticmethod
+    def resolver(hosts: list[str]):
+        """A patch of this computer's lookup that lists the hosts looked up; other.example resolves to it."""
+        return mock.patch.object(policy, "_resolves_locally", side_effect=lambda h: hosts.append(h) or h == "other.example")
+
+    def destination_bridge(self, level, grants=(), sites=None):
+        agent, _ = registry.add(f"dest-{len(registry.load()['agents'])}", "other", level)
+        for name, mode in grants:
+            registry.grant(agent["id"], name, mode)
+        if sites:
+            registry.set_domains(agent["id"], sites)
+        return tools.Bridge(agent["id"], "s-1", approver=Approve("deny"))
+
+    def assert_destination_refused(self, result, bridge, hosts, looked, capability, reason):
+        self.assertTrue(result["isError"], result)
+        self.assertEqual("other.example" in hosts, looked, hosts)
+        self.assertEqual(bridge.approver.asked, [])
+        entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+        self.assertEqual((entry["capability"].split(",")[-1], entry["reason"]), (capability, reason))  # the last checked
+
+    def test_a_destination_is_looked_up_only_when_navigate_can_go_there(self):
+        for tool in ("navigate", "tab_new"):
+            for grants, sites, looked, capability, reason in self.DESTINATION_CASES:
+                with self.subTest(tool=tool, grants=grants, sites=sites):
+                    bridge = self.destination_bridge("restricted", grants, sites)
+                    hosts: list[str] = []
+                    arguments = {"url": self.DESTINATION, **({"tab": "t1"} if tool == "navigate" else {})}
+                    with (
+                        self.resolver(hosts),
+                        mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+                        mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+                    ):
+                        result = bridge.call(tool, arguments)
+                    self.assert_destination_refused(result, bridge, hosts, looked, capability, reason)
+                    self.assertEqual(hosts, ["other.example"] if looked else [])  # looked up once, or not at all
+
+    def test_a_links_host_is_looked_up_only_when_navigate_can_go_there(self):
+        # interact allowed: no question before the link, so the look before it (#748) refuses nothing, and the
+        # click's own check of the link (require_url) is what refuses it.
+        for grants, sites, looked, capability, reason in self.DESTINATION_CASES:
+            with self.subTest(grants=grants, sites=sites):
+                bridge, done, _page = self.element_page("restricted", Approve("deny"), self.LINK,
+                                                        grants=(("interact", "allow"), *grants))  # fmt: skip
+                if sites:
+                    registry.set_domains(bridge.agent_id, sites)
+                hosts: list[str] = []
+                with self.resolver(hosts):
+                    result = bridge.call("click", {"tab": "t1", "element": "e1"})
+                self.assert_destination_refused(result, bridge, hosts, looked, capability, reason)
+                self.assertNotIn("input.performActions", done)
+
+    def test_a_destination_not_looked_up_is_looked_up_once_navigate_is_allowed(self):
+        # navigate blocked when the destination was classified, allowed by the time decide() checks it (the user
+        # changed it meanwhile): what it needs on this computer is still checked, from a lookup made then. For each
+        # caller of require_url: navigate and tab_new hand it the address they classified, a click's link is
+        # classified there (as navigate's destination in a profile's tab is).
+        address = tools.Bridge._address
+
+        def unblocked_meanwhile(self_, url, **kwargs):
+            target, resolved = address(self_, url, **kwargs)
+            if not resolved:
+                registry.grant(self_.agent_id, "navigate", "allow")
+            return target, resolved
+
+        for tool in ("navigate", "tab_new", "click"):
+            with self.subTest(tool=tool):
+                hosts: list[str] = []
+                if tool == "click":
+                    bridge, done, _page = self.element_page("restricted", Approve("deny"), self.LINK,
+                                                            grants=(("interact", "allow"), ("navigate", "block")))  # fmt: skip
+                    arguments = {"tab": "t1", "element": "e1"}
+                    went = contextlib.nullcontext()
+                else:
+                    bridge, done = self.destination_bridge("restricted", (("navigate", "block"),)), []
+                    arguments = {"url": self.DESTINATION, **({"tab": "t1"} if tool == "navigate" else {})}
+                    went = contextlib.ExitStack()
+                    went.enter_context(mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART))
+                    went.enter_context(mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")))
+                with self.resolver(hosts), mock.patch.object(tools.Bridge, "_address", unblocked_meanwhile), went:
+                    result = bridge.call(tool, arguments)
+                self.assert_destination_refused(result, bridge, hosts, True, "local_resources", "preset:restricted")
+                self.assertEqual(hosts.count("other.example"), 1, hosts)  # looked up once (a click: the tab's too)
+                self.assertNotIn("input.performActions", done)
+
+    def test_the_lookup_once_navigate_is_allowed_is_made_whatever_navigate_is_by_then(self):
+        # As above, and navigate blocked again (or the site removed again) between decide() allowing it and the lookup
+        # made then: that lookup is made all the same (require_url's always=True), so a name on this computer is still
+        # refused for local_resources rather than opened with nothing more checked (outside the sites, decide() refuses
+        # it for that).
+        address = tools.Bridge._address
+
+        def navigate(mode):
+            return lambda agent: registry.grant(agent, "navigate", mode)
+
+        def sites(*domains):
+            return lambda agent: registry.set_domains(agent, list(domains))
+
+        changes = {
+            "block": (navigate("allow"), navigate("block"), "preset:restricted"),
+            "sites": (sites("example.org", "other.example"), sites("example.org"), "out-of-scope"),
+        }
+        for change, (lifted, back, reason) in changes.items():
+
+            def lifted_then_back(self_, url, *, always=False, lifted=lifted, back=back, **kwargs):
+                if always:
+                    back(self_.agent_id)  # after decide() allowed navigate, before the lookup made then
+                target, resolved = address(self_, url, always=always, **kwargs)
+                if not resolved:
+                    lifted(self_.agent_id)
+                return target, resolved
+
+            for tool in ("navigate", "tab_new", "click"):
+                with self.subTest(change=change, tool=tool):
+                    hosts: list[str] = []
+                    grants = (("navigate", "block"),) if change == "block" else ()
+                    if tool == "click":
+                        bridge, done, _page = self.element_page("restricted", Approve("deny"), self.LINK,
+                                                                grants=(("interact", "allow"), *grants))  # fmt: skip
+                        arguments = {"tab": "t1", "element": "e1"}
+                        went = contextlib.nullcontext()
+                    else:
+                        bridge, done = self.destination_bridge("restricted", grants), []
+                        arguments = {"url": self.DESTINATION, **({"tab": "t1"} if tool == "navigate" else {})}
+                        went = contextlib.ExitStack()
+                        went.enter_context(mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART))
+                        went.enter_context(mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")))
+                    if change == "sites":
+                        registry.set_domains(bridge.agent_id, ["example.org"])
+                    with self.resolver(hosts), mock.patch.object(tools.Bridge, "_address", lifted_then_back), went:
+                        result = bridge.call(tool, arguments)
+                    self.assert_destination_refused(result, bridge, hosts, True, "local_resources", reason)
+                    self.assertEqual(hosts.count("other.example"), 1, hosts)
+                    self.assertNotIn("input.performActions", done)
+
+    def test_an_address_agents_never_go_to_is_refused_as_before_whatever_navigate_is(self):
+        # Classified before the lookup is decided: the same tool error with navigate blocked, outside the sites or
+        # neither, and nothing looked up.
+        for url, message in (
+            ("https://a%41.example/", "addresses with an encoded host are not opened"),
+            ("https://u:p@other.example/", "addresses with a user name or password are not opened"),
+            ("javascript:alert(1)", "javascript: addresses are not opened"),
+        ):
+            for tool in ("navigate", "tab_new"):
+                for grants, sites, *_ in self.DESTINATION_CASES:
+                    with self.subTest(url=url[:30], tool=tool, grants=grants, sites=sites):
+                        bridge = self.destination_bridge("restricted", grants, sites)
+                        hosts: list[str] = []
+                        arguments = {"url": url, **({"tab": "t1"} if tool == "navigate" else {})}
+                        with (
+                            self.resolver(hosts),
+                            mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+                            mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+                        ):
+                            result = bridge.call(tool, arguments)
+                        self.assertTrue(result["isError"], result)
+                        self.assertIn(message, result["content"][0]["text"])
+                        self.assertEqual((hosts, bridge.approver.asked), ([], []))
 
     def test_the_look_has_one_time_budget_for_all_the_documents(self):
         # Documents that do not answer: the look stops at its budget, not after each of them, and the call goes on
@@ -2254,7 +2735,7 @@ class AuditTest(Home):
         # A page on this computer, local_resources on ask (an earlier answer "once" was for that call): nothing is
         # read of it, nor its held form dropped, before that question; the call asks as before #736.
         class Answers(Approve):
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return "deny" if capability == "local_resources" else "once"
 
@@ -2419,6 +2900,41 @@ class AuditTest(Home):
         self.assertIn(f"'{policy.CAPABILITIES['files']}'", result["content"][0]["text"])
         self.assertEqual(approver.asked, [("files", "https://example.org")])
         self.assertEqual((done.count("drop"), page["held"], "input.setFiles" in done), (0, 1, False))
+
+    def test_a_file_name_that_cannot_be_resolved_after_the_question_is_no_file(self):
+        # Issue #766. After files is allowed, a name that cannot be resolved (a loop of links: RuntimeError before
+        # Python 3.13) or checked (a folder the launcher may not read: PermissionError) is a tool error, not an
+        # internal one, and nothing is uploaded. The held form stays for the next call.
+        folder = self.home / "uploads"
+        folder.mkdir()
+        (folder / "loop.txt").write_text("artificial")
+        real_resolve, real_is_file = Path.resolve, Path.is_file
+
+        def resolve(path, *args, **kwargs):
+            if path.name == "loop.txt":
+                raise RuntimeError(f"Symlink loop from {path}")
+            return real_resolve(path, *args, **kwargs)
+
+        def is_file(path, *args, **kwargs):
+            if path.name == "loop.txt":
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_is_file(path, *args, **kwargs)
+
+        for method, fake in (("resolve", resolve), ("is_file", is_file)):
+            with self.subTest(method=method):
+                approver = Approve("once")
+                bridge, done, page = self.element_page("assisted", approver, self.FIELD, held=1)
+                bridge.workspace = mock.Mock(uploads=True, bidi=None)
+                with (
+                    mock.patch.object(tools, "_uploads", return_value=folder),
+                    mock.patch.object(tools.Bridge, "_owner", return_value=""),
+                    mock.patch.object(Path, method, fake),
+                ):
+                    result = bridge.call("upload", {"tab": "t1", "element": "e1", "file": "loop.txt"})
+                self.assertTrue(result["isError"], result)
+                self.assertIn("no file named 'loop.txt' in this agent's uploads folder", result["content"][0]["text"])
+                self.assertEqual(approver.asked, [("files", "https://example.org")])
+                self.assertEqual((done.count("drop"), page["held"], "input.setFiles" in done), (0, 1, False))
 
     # Issue #764: what can change while the page is read or a host is looked up is checked again before the result is
     # acted on: where the tab is, the cancel, the session.
@@ -2776,6 +3292,189 @@ class AuditTest(Home):
                 self.assertTrue(result["isError"], result)
                 self.assertIn("the tab moved to", result["content"][0]["text"])
 
+    # Issue #837: _forms_settle let a held form go after its read of the agent record (_may_submit) with no check of the
+    # session after that read; a click's link was asked about, or refused, after its host was looked up with no look at
+    # the tab after that lookup.
+    def changed_in_submit_read(self, bridge, name: str, cancel: threading.Event, armed: list[int]):
+        """A patch of _may_submit that changes the session during its read number `armed[0]` (0 the first), after the
+        agent record was read: `name` "stop", "pause", "key" (a new key), "revoke" or "cancel". Disarms then."""
+        real_may_submit = tools.Bridge._may_submit
+        change = {
+            "stop": lambda: registry.set_stopped(True),
+            "pause": lambda: registry.pause(bridge.agent_id, True),
+            "key": lambda: registry.rotate_token(bridge.agent_id),
+            "revoke": lambda: registry.revoke(bridge.agent_id),
+            "cancel": cancel.set,
+        }[name]
+
+        def may_submit(self_):
+            allowed = real_may_submit(self_)
+            if armed:
+                if armed[0] == 0:
+                    armed.clear()
+                    change()
+                else:
+                    armed[0] -= 1
+            return allowed
+
+        return mock.patch.object(tools.Bridge, "_may_submit", may_submit)
+
+    def test_a_session_changed_while_the_permission_for_a_held_form_is_read_lets_nothing_go(self):
+        # A form held from an earlier action, settled with submit_forms allowed (the read is the last before the documents
+        # are opened) or after a question about it (the read after the answer, before it is sent); and a form the click
+        # itself made the page send: a stop, a pause, a new key, a revocation or a cancel during that read lets nothing
+        # go.
+        self.addCleanup(registry.set_stopped, False)
+        cases = (
+            # (what was done, held from before, grants, the read that changes the session)
+            ("An earlier action", 1, (("submit_forms", "allow"),), 0),
+            ("An earlier action", 1, (), 1),
+            ("The click", 0, (("submit_forms", "allow"),), 0),
+        )
+        for what, held, grants, read in cases:
+            for name, reason in (("stop", "stopped"), ("pause", "paused"), ("key", "key-replaced"), ("revoke", "revoked"),
+                                 ("cancel", None)):  # fmt: skip
+                with self.subTest(what=what, grants=grants, name=name):
+                    registry.set_stopped(False)
+                    approver = Approve("once")
+                    bridge, done, page = self.element_page("restricted", approver, {"connected": True}, held=held,
+                                                           grants=grants)  # fmt: skip
+                    bridge.key_sha256 = registry.get(bridge.agent_id)["token_sha256"]
+                    engine = bridge.bidi("t1")
+
+                    def command(method, *_a, done=done, page=page, **_k):
+                        done.append(method)
+                        if method == "input.performActions":
+                            page["held"] = 1  # the click made the page send a form, held
+                        return {}
+
+                    engine.command.side_effect = command
+                    cancel, armed = threading.Event(), [read]
+                    with self.changed_in_submit_read(bridge, name, cancel, armed):
+                        result = bridge.call("click", {"tab": "t1", "element": "e1"}, cancel)
+                    self.assertEqual(armed, [], done)  # that read came, and changed the session
+                    self.assertTrue(result["isError"], result)
+                    self.assertFalse({"open", "send", "drop"} & set(done), done)
+                    # Nothing was taken from the page (in the Bridge, a stop, a revocation or a new key also ends the
+                    # session's engines; this stand-in keeps the page).
+                    self.assertEqual(page["held"], 1)
+                    entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                    if reason is None:
+                        self.assertEqual(entry["outcome"], "error:cancelled")
+                        continue
+                    self.assertEqual((entry["decision"], entry["reason"]), ("deny", reason))
+                    self.assertIn(f"{what} was done; the form the page then tried to send was not sent.",
+                                  result["content"][0]["text"])  # fmt: skip
+
+    def test_a_session_changed_while_the_permission_is_read_before_documents_are_opened_lets_nothing_go(self):
+        # _forms_prepare, with submit_forms allowed: its read of the agent record (_may_submit) is the last before the
+        # documents already open stop holding, and opening them sends what they hold (a form a timer sent after
+        # _earlier_forms counted none). A stop, a pause, a new key, a revocation or a cancel during that read opens
+        # nothing, and nothing else is done.
+        self.addCleanup(registry.set_stopped, False)
+        prepare = tools.Bridge._forms_prepare
+        for name, reason in (("stop", "stopped"), ("pause", "paused"), ("key", "key-replaced"), ("revoke", "revoked"),
+                             ("cancel", None)):  # fmt: skip
+            for tool, args in (self.CLICK, ("type", {"tab": "t1", "element": "e1", "text": "q"})):
+                with self.subTest(name=name, tool=tool):
+                    registry.set_stopped(False)
+                    bridge, steps = self.acting("assisted", registry.Approver(), held=[0, 0])
+                    registry.grant(bridge.agent_id, "submit_forms", "allow")
+                    bridge.key_sha256 = registry.get(bridge.agent_id)["token_sha256"]
+                    cancel, armed = threading.Event(), []
+
+                    def prepares(self_, *a, armed=armed, **k):
+                        armed.append(0)  # the next read of the agent record is the one in _forms_prepare
+                        return prepare(self_, *a, **k)
+
+                    with (
+                        self.changed_in_submit_read(bridge, name, cancel, armed),
+                        mock.patch.object(tools.Bridge, "_forms_prepare", prepares),
+                    ):
+                        result = bridge.call(tool, args, cancel)
+                    self.assertEqual(armed, [], steps)  # that read came, and changed the session
+                    self.assertTrue(result["isError"], result)
+                    # Typing reads its field before the forms are settled; a click reads its element after.
+                    after = {"open", "scroll", "focus", self.INPUT} | ({"inspect"} if tool == "click" else set())
+                    self.assertFalse(after & set(steps), steps)
+                    entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                    if reason is None:
+                        self.assertEqual(entry["outcome"], "error:cancelled")
+                    else:
+                        self.assertEqual((entry["decision"], entry["reason"]), ("deny", reason))
+
+    def test_a_links_question_is_not_asked_for_a_tab_that_moved_while_its_host_was_looked_up(self):
+        # A click's own check of its link (require_url): the tab went to another site while the link's host was looked
+        # up on this computer (it is on it). The link is not asked about for the page the tab left, nothing is left "for
+        # this session", nothing is clicked, and the move is said. Both lookups: the one before navigate is decided, and
+        # the one made once a navigate blocked when the link was classified is allowed, or asked about and answered
+        # (the move then came while waiting for approval, as far as the call can tell).
+        address = tools.Bridge._address
+
+        def unblocked_meanwhile(mode: str):
+            def classify(self_, url, **kwargs):
+                target, resolved = address(self_, url, **kwargs)
+                if not resolved:
+                    registry.grant(self_.agent_id, "navigate", mode)
+                return target, resolved
+
+            return mock.patch.object(tools.Bridge, "_address", classify)
+
+        for lookup, grants, patched, answer, during, asked in (
+            ("before navigate", (), contextlib.nullcontext(), "session", tools.READING, []),
+            ("after navigate", (("navigate", "block"),), unblocked_meanwhile("allow"), "session", tools.READING, []),
+            ("after navigate's question", (("navigate", "block"),), unblocked_meanwhile("ask"), "once",
+             "while waiting for approval", [("navigate", "https://other.example")]),
+        ):  # fmt: skip
+            with self.subTest(lookup=lookup):
+                approver = Approve(answer)
+                bridge, done, _page = self.element_page(
+                    "restricted", approver, self.LINK,
+                    grants=(("interact", "allow"), ("local_resources", "ask"), *grants))  # fmt: skip
+                where, moving = self.moving_tab()
+                hosts: list[str] = []
+
+                # The look before the question looks the link's host up too, unless navigate is blocked then: the
+                # click's own lookup is the last one.
+                last = 2 if lookup == "before navigate" else 1
+
+                def resolves(name, where=where, hosts=hosts, last=last):
+                    hosts.append(name)
+                    if name == "other.example" and where["url"] == self.CART and hosts.count(name) == last:
+                        where["url"] = self.ELSEWHERE
+                    return name == "other.example"
+
+                with moving, patched, mock.patch.object(policy, "_resolves_locally", side_effect=resolves):
+                    result = bridge.call("click", {"tab": "t1", "element": "e1"})
+                self.assertEqual(where["url"], self.ELSEWHERE, hosts)  # the move came at that lookup
+                self.assertTrue(result["isError"], result)
+                self.assertIn(f"the tab moved to https://elsewhere.example {during}", result["content"][0]["text"])
+                self.assertEqual(approver.asked, asked)  # the link's local_resources is not asked about
+                self.assertEqual(registry.get(bridge.agent_id).get("session_grants", {}), {})
+                self.assertNotIn("input.performActions", done)
+
+    def test_a_link_looked_at_before_the_question_decides_nothing_for_a_tab_that_moved_during_its_lookup(self):
+        # The look before the question (_element_needs): the tab went to another site while the link's host was looked
+        # up (it is on this computer, and Restricted blocks local_resources). The old page's link is not refused; the
+        # move is said after the question, as for every other read the look makes.
+        approver = Approve("once")
+        bridge, done, _page = self.element_page("restricted", approver, self.LINK)
+        where, moving = self.moving_tab()
+
+        def resolves(name, where=where):
+            if name == "other.example":
+                where["url"] = self.ELSEWHERE
+            return name == "other.example"
+
+        with moving, mock.patch.object(policy, "_resolves_locally", side_effect=resolves):
+            result = bridge.call("click", {"tab": "t1", "element": "e1"})
+        self.assertTrue(result["isError"], result)
+        self.assertIn("the tab moved to", result["content"][0]["text"])
+        self.assertEqual(approver.asked, [("interact", "https://example.org")])
+        entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+        self.assertNotIn("local_resources", entry["capability"])
+        self.assertFalse({"inspect", "input.performActions"} & set(done), done)
+
     def test_a_call_refused_at_a_host_lookup_names_the_address_looked_up(self):
         # OpenCodeReview on #812: a call paused or cancelled while a host was looked up is refused there, before the
         # question that would have named the address: the activity record still names it, as on main.
@@ -2882,6 +3581,917 @@ class AuditTest(Home):
         self.assertNotIn("TOPSECRET", text)
         self.assertNotIn("msg=42", text)
 
+    # #761: the lookups a call makes before its first question (the tab's own address, navigate's and tab_new's
+    # destination, a link the look reads, and require_url's lookup once navigate is allowed) waited as long as this
+    # computer's resolver took. They are made as a held request's are (Bridge._lookup): in a thread, with
+    # LOCAL_LOOKUP_TIMEOUT, and a name that does not answer in time counts as local (fail closed).
+    HANGS_FOR = 10.0  # how long the resolver below holds a name it does not answer, at most
+
+    def hanging_resolver(self, hosts: list[tuple[str, str]], hangs: tuple[str, ...]):
+        """A patch of this computer's lookup that lists (host, thread) and does not answer for `hangs` (released at the
+        end of the test); every other name is public. LOCAL_LOOKUP_TIMEOUT is short."""
+        released = threading.Event()
+        self.addCleanup(released.set)
+
+        def resolves(host):
+            hosts.append((host, threading.current_thread().name))
+            if host in hangs:
+                released.wait(self.HANGS_FOR)
+            return False  # public, had it answered
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(policy, "_resolves_locally", side_effect=resolves))
+        stack.enter_context(mock.patch.object(tools, "LOCAL_LOOKUP_TIMEOUT", 0.3))
+        stack.callback(released.set)
+        return stack
+
+    def assert_cut_short(self, started: float, hosts: list[tuple[str, str]], host: str):
+        self.assertLess(time.monotonic() - started, self.HANGS_FOR / 2)
+        self.assertIn(host, [name for name, _ in hosts])
+        self.assertEqual({thread for _, thread in hosts}, {"bridge-dns"}, hosts)  # never on the call's own thread
+
+    def test_a_destination_that_does_not_resolve_in_time_counts_as_local(self):
+        for tool in ("navigate", "tab_new"):
+            with self.subTest(tool=tool):
+                bridge = self.destination_bridge("restricted")
+                hosts: list[tuple[str, str]] = []
+                arguments = {"url": self.DESTINATION, **({"tab": "t1"} if tool == "navigate" else {})}
+                started = time.monotonic()
+                with (
+                    self.hanging_resolver(hosts, ("other.example",)),
+                    mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+                    mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+                ):
+                    result = bridge.call(tool, arguments)
+                self.assert_cut_short(started, hosts, "other.example")
+                # Restricted blocks local_resources: refused for it before anything is asked, nothing opened.
+                self.assert_destination_refused(result, bridge, [h for h, _ in hosts], True, "local_resources",
+                                                "preset:restricted")  # fmt: skip
+
+    def test_a_destination_looked_up_once_navigate_is_allowed_that_does_not_resolve_in_time_counts_as_local(self):
+        # require_url's lookup after a block on navigate ended (#754) has the same deadline.
+        address = tools.Bridge._address
+
+        def unblocked_meanwhile(self_, url, **kwargs):
+            target, resolved = address(self_, url, **kwargs)
+            if not resolved:
+                registry.grant(self_.agent_id, "navigate", "allow")
+            return target, resolved
+
+        bridge = self.destination_bridge("restricted", (("navigate", "block"),))
+        hosts: list[tuple[str, str]] = []
+        started = time.monotonic()
+        with (
+            self.hanging_resolver(hosts, ("other.example",)),
+            mock.patch.object(tools.Bridge, "_address", unblocked_meanwhile),
+            mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+            mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+        ):
+            result = bridge.call("navigate", {"tab": "t1", "url": self.DESTINATION})
+        self.assert_cut_short(started, hosts, "other.example")
+        self.assert_destination_refused(result, bridge, [h for h, _ in hosts], True, "local_resources", "preset:restricted")
+
+    def test_a_tab_or_a_link_whose_host_does_not_resolve_in_time_counts_as_local(self):
+        # The tab's own address (_looked_at), and the link the look reads before interact is asked (#748): both
+        # refused for local_resources, which Restricted blocks, before any question.
+        for hangs in ("example.org", "other.example"):
+            with self.subTest(hangs=hangs):
+                approver = Approve("once")
+                bridge, done, _page = self.element_page("restricted", approver, self.LINK)
+                hosts: list[tuple[str, str]] = []
+                started = time.monotonic()
+                with self.hanging_resolver(hosts, (hangs,)):
+                    result = bridge.call("click", {"tab": "t1", "element": "e1"})
+                self.assert_cut_short(started, hosts, hangs)
+                self.assertTrue(result["isError"], result)
+                self.assertEqual(approver.asked, [])
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual((entry["capability"].split(",")[-1], entry["reason"]),
+                                 ("local_resources", "preset:restricted"))  # fmt: skip
+                self.assertNotIn("input.performActions", done)
+
+    def test_a_link_lookup_cut_short_by_the_look_adds_nothing(self):
+        # The look's budget is shorter than the lookup's deadline: the lookup stops with it, and what the link needs is
+        # checked after the question, as before (#748), not refused before it as local.
+        approver = Approve("deny")
+        bridge, done, _page = self.element_page("restricted", approver, self.LINK)
+        hosts: list[tuple[str, str]] = []
+        started = time.monotonic()
+        with (
+            self.hanging_resolver(hosts, ("other.example",)),
+            mock.patch.object(tools, "LOOK_SECONDS", 0.05),
+            mock.patch.object(tools, "LOCAL_LOOKUP_TIMEOUT", 1.0),
+        ):
+            result = bridge.call("click", {"tab": "t1", "element": "e1"})
+        self.assertLess(time.monotonic() - started, 0.9)
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(approver.asked, [("interact", "https://example.org")])
+        self.assertNotIn("input.performActions", done)
+
+    def test_a_name_counts_as_local_while_too_many_are_looked_up(self):
+        # As for a held request: no thread is started past LOOKUPS_AT_ONCE, and the name counts as local.
+        bridge = self.destination_bridge("restricted")
+        hosts: list[str] = []
+        with (
+            self.resolver(hosts),
+            mock.patch.object(tools, "LOOKUPS_AT_ONCE", 0),
+            mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+            mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+        ):
+            result = bridge.call("tab_new", {"url": "https://public.example/"})
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(hosts, [])
+        entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+        self.assertEqual((entry["capability"].split(",")[-1], entry["reason"]), ("local_resources", "preset:restricted"))
+
+    def test_a_calls_lookup_is_made_again_not_taken_from_an_earlier_answer(self):
+        # A held request keeps a name's answer for LOCAL_HOST_TTL; a call looks the name up again (after a question it
+        # may point to this computer now), and keeps that answer for the requests that follow.
+        bridge = self.destination_bridge("restricted")
+        bridge._local_hosts["other.example"] = (time.monotonic(), False)
+        hosts: list[str] = []
+        with (
+            self.resolver(hosts),
+            mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+            mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+        ):
+            result = bridge.call("tab_new", {"url": self.DESTINATION})
+        self.assert_destination_refused(result, bridge, hosts, True, "local_resources", "preset:restricted")
+        self.assertTrue(bridge._local_hosts["other.example"][1])
+
+    # #843: a host looked up only to word a result (where a tab went: still_at's error, _landed, _where, tabs_list) was
+    # looked up with no check of the call after it, and for most of them none before it either.
+    ANOTHER_SITE = "https://other.example/x"
+
+    def called_off(self, how: str, bridge, cancel: threading.Event):
+        """What ends the call while a host is looked up: the refusal (or cancel) it then gets, and the change."""
+        changes = {
+            "paused": lambda: registry.pause(bridge.agent_id, True),
+            "stopped": lambda: registry.set_stopped(True),
+            "revoked": lambda: registry.revoke(bridge.agent_id),
+            "key-replaced": lambda: registry.rotate_token(bridge.agent_id),
+            "cancelled": cancel.set,
+        }
+        if how == "key-replaced":
+            bridge.key_sha256 = registry.get(bridge.agent_id)["token_sha256"]
+        return changes[how]
+
+    CALLED_OFF = ("paused", "stopped", "revoked", "key-replaced", "cancelled")
+
+    def assert_called_off(self, result, how: str, done: str | None = None, tab: str = "t1"):
+        """`done`: what a refusal after the action says was done, in `tab` (_hidden_after); None for one before it,
+        which says nothing was done. A cancel is not checked for either: the client no longer reads the result."""
+        self.assertTrue(result["isError"], result)
+        self.assertNotIn("other.example", json.dumps(result))
+        text = result["content"][0]["text"]
+        if how != "cancelled":
+            reason = tools._why(policy.Decision(False, "block", "x", how))
+            self.assertTrue(text.startswith("Denied by Nulavio: '"), text)  # the held refusal, in its own words
+            self.assertIn(f"' is {reason}. Only the user can change this", text)
+            if done is None:
+                self.assertNotIn(" was done", text)
+            else:
+                self.assertTrue(text.endswith(f" {done}; where it left the tab is not described. The tab is {tab}."), text)
+        entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+        if how == "cancelled":
+            self.assertEqual(entry["outcome"], "error:cancelled")
+        else:
+            self.assertEqual((entry["decision"], entry["reason"]), ("deny", how))
+
+    def during_lookup_of(self, host: str, change: Callable[[], None], hosts: list[str]):
+        """A patch of this computer's lookup that lists the hosts and makes `change` while `host` is looked up."""
+
+        def resolves(name):
+            hosts.append(name)
+            if name == host:
+                change()
+            return False
+
+        return mock.patch.object(policy, "_resolves_locally", side_effect=resolves)
+
+    def test_a_call_ended_while_the_site_a_tab_moved_to_is_looked_up_gets_its_own_refusal(self):
+        # still_at, after the question: the tab moved to another of the agent's sites, whose host is looked up to know
+        # whether the error may name it. A pause, a stop, a revocation, a new key or a cancel during that lookup ends
+        # the call with its own refusal, not "the tab moved to ...".
+        self.addCleanup(registry.set_stopped, False)
+        for how in self.CALLED_OFF:
+            with self.subTest(how=how):
+                registry.set_stopped(False)
+                where, moving = self.moving_tab()
+                approver = Approve("once", meanwhile=lambda where=where: where.update(url=self.ANOTHER_SITE))
+                bridge, done, _page = self.element_page("restricted", approver, {"connected": True})
+                cancel = threading.Event()
+                hosts: list[str] = []
+                with moving, self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts):
+                    result = bridge.call("click", {"tab": "t1", "element": "e1"}, cancel)
+                self.assertIn("other.example", hosts)
+                self.assertNotIn("the tab moved to", result["content"][0]["text"])
+                self.assert_called_off(result, how)
+                self.assertEqual(approver.asked, [("interact", "https://example.org")])
+                self.assertNotIn("input.performActions", done)
+
+    def test_a_call_ended_while_where_an_action_left_the_tab_is_looked_up_does_not_say_it(self):
+        # _where, after a click or typing: the page took the tab to another of the agent's sites, whose host is looked
+        # up to word the result. A call ended during that lookup gets its own refusal, and the result is not given.
+        self.addCleanup(registry.set_stopped, False)
+        typing = ("type", {"tab": "t1", "element": "e1", "text": "abc"})
+        answer = ("dialog", {"tab": "t1", "accept": True})
+        # The refusal says the action was done (#761 review): an agent that took it for not done would do it again.
+        said = {"click": "The click was done", "type": "The typing was done", "dialog": "The answer was done"}
+        for action in (self.CLICK, typing, answer):
+            for how in self.CALLED_OFF:
+                with self.subTest(action=action[0], how=how):
+                    registry.set_stopped(False)
+                    bridge, page = self.page(registry.Approver())
+                    page.click = lambda page=page: page.goes(self.ANOTHER_SITE, held=0)
+                    if action is answer:  # the page goes on from the dialog it had open
+                        page.dialog, command = {"type": "confirm", "message": "Go?"}, page.engine.command.side_effect
+
+                        def answered(method, *a, page=page, command=command, **k):
+                            if method == "browsingContext.handleUserPrompt":
+                                page.dialog = None
+                                page.click()
+                            return command(method, *a, **k)
+
+                        page.engine.command.side_effect = answered
+                    cancel = threading.Event()
+                    hosts: list[str] = []
+                    with self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts):
+                        result = bridge.call(action[0], action[1], cancel)
+                    self.assertIn("other.example", hosts)
+                    self.assert_called_off(result, how, said[action[0]])
+
+    def test_a_call_ended_before_where_an_action_left_the_tab_is_looked_up_looks_nothing_up(self):
+        # Paused while the click was done: nothing is looked up to word the result.
+        bridge, page = self.page(registry.Approver())
+
+        def click():
+            page.goes(self.ANOTHER_SITE, held=0)
+            registry.pause(bridge.agent_id, True)
+
+        page.click = click
+        hosts: list[str] = []
+        with self.resolver(hosts):
+            result = bridge.call(*self.CLICK)
+        self.assertNotIn("other.example", hosts)
+        self.assert_called_off(result, "paused", "The click was done")
+
+    def test_a_call_ended_while_where_a_navigation_ended_is_looked_up_does_not_say_it(self):
+        # _landed, after navigate and tab_new: the page moved on to another of the agent's sites after the address was
+        # checked, and that host is looked up to word the result. A call ended during that lookup gets its own refusal.
+        self.addCleanup(registry.set_stopped, False)
+        calls = (("navigate", {"tab": "t1", "url": self.CART}), ("tab_new", {"url": self.CART}))
+        # Said with the tab: tab_new's result was the only place its new tab's id was given.
+        said = {"navigate": ("The navigation was done", "t1"),
+                "tab_new": ("The tab was opened and the navigation was done", "t2")}  # fmt: skip
+        # `sent`: the loaded page sent a form by itself, which _arrived let go before the tab moved on; the refusal says
+        # so too (#1316 review), so that the agent does not navigate again and have it sent twice.
+        went = ", and the form the page then tried to send was let go"
+        for (tool, arguments), how, sent in itertools.product(calls, self.CALLED_OFF, (False, True)):
+            with self.subTest(tool=tool, how=how, sent=sent):
+                registry.set_stopped(False)
+                agent, _ = registry.add(f"landed-{tool}-{how}", "other", "autonomous")
+                bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+                engine = mock.Mock()
+                engine.command.side_effect = lambda method, *_a, **_k: {"context": "t2"} if method.endswith("create") else {}
+                titled: list[bool] = []
+                cancel = threading.Event()
+                hosts: list[str] = []
+                with (
+                    mock.patch.object(tools.Bridge, "bidi", return_value=engine),
+                    mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_settle", side_effect=[True, False] if sent else [False]) as settle,
+                    mock.patch.object(tools.Bridge, "_url_of",
+                                      side_effect=lambda *_a, t=titled, **_k: self.ANOTHER_SITE if t else self.CART),
+                    mock.patch.object(tools.Bridge, "_title", side_effect=lambda *_a, t=titled: t.append(True) or "t"),
+                    self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts),
+                ):  # fmt: skip
+                    result = bridge.call(tool, arguments, cancel)
+                self.assertEqual(settle.call_count, 2 if sent else 1)
+                self.assertIn("other.example", hosts)
+                done, tab = said[tool]
+                self.assert_called_off(result, how, done + (went if sent else ""), tab)
+
+    def test_a_call_ended_while_where_a_navigation_went_is_checked_says_it_was_done(self):
+        # _arrived, after navigate and tab_new (#1315): a redirect, or a form the loaded page sent by itself, took the
+        # tab to another of the agent's sites, whose host is looked up to check what that address needs. A call ended
+        # during that lookup gets its own refusal, which said only the tab: the agent could take the navigation for not
+        # done and navigate again, and have the form sent twice. It now says what was done, as _landed's does.
+        self.addCleanup(registry.set_stopped, False)
+        calls = (("navigate", {"tab": "t1", "url": self.CART}), ("tab_new", {"url": self.CART}))
+        said = {"navigate": ("The navigation was done", "t1"),
+                "tab_new": ("The tab was opened and the navigation was done", "t2")}  # fmt: skip
+        went = ", and the form the page then tried to send was let go"
+        for (tool, arguments), how, sent in itertools.product(calls, self.CALLED_OFF, (False, True)):
+            with self.subTest(tool=tool, how=how, sent=sent):
+                registry.set_stopped(False)
+                agent, _ = registry.add(f"arrived-{tool}-{how}-{int(sent)}", "other", "autonomous")
+                bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+                moved: list[bool] = []  # the tab is at the other site from then on
+
+                def command(method, *_a, sent=sent, moved=moved, **_k):
+                    if method == "browsingContext.navigate" and not sent:
+                        moved.append(True)  # a redirect
+                    return {"context": "t2"} if method.endswith("create") else {}
+
+                def settle(*_a, moved=moved, **_k):
+                    moved.append(True)  # where the form the page sent as it loaded went
+                    return True
+
+                engine = mock.Mock()
+                engine.command.side_effect = command
+                cancel = threading.Event()
+                hosts: list[str] = []
+                with (
+                    mock.patch.object(tools.Bridge, "bidi", return_value=engine),
+                    mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_settle", side_effect=settle) as settled,
+                    mock.patch.object(tools.Bridge, "_url_of",
+                                      side_effect=lambda *_a, m=moved, **_k: self.ANOTHER_SITE if m else self.CART),
+                    mock.patch.object(tools.Bridge, "_title", side_effect=AssertionError("described: not _arrived")),
+                    self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts),
+                ):  # fmt: skip
+                    result = bridge.call(tool, arguments, cancel)
+                self.assertEqual(settled.call_count, 1 if sent else 0)
+                self.assertIn("other.example", hosts)
+                done, tab = said[tool]
+                self.assert_called_off(result, how, done + (went if sent else ""), tab)
+
+    def test_a_call_ended_where_the_form_a_loaded_page_sent_went_says_it_went(self):
+        # The same, on a page real down to the engine's commands (#1315): the page sends a form as it loads, the person
+        # lets it go, it lands on another of the agent's sites, and the call is paused during that host's lookup.
+        approver = Approve("once")
+        bridge, page = self.page(approver)
+        page.landed = lambda: page.goes(self.ANOTHER_SITE, held=0)
+        hosts: list[str] = []
+        with self.during_lookup_of("other.example", self.called_off("paused", bridge, threading.Event()), hosts):
+            result = bridge.call("navigate", {"tab": "t1", "url": "https://example.org/pay"})
+        self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+        self.assertEqual(page.sent, [("realm-2", "https://example.org/pay")])
+        self.assertIn("other.example", hosts)
+        self.assert_called_off(result, "paused", "The navigation was done, and the form the page then tried to send was let go")
+
+    def test_a_refusal_where_a_navigation_went_says_it_was_done(self):
+        # _arrived, after navigate and tab_new (#1329): a redirect, or a form the loaded page sent by itself, took the
+        # tab to the local network with local_resources blocked or refused by the person, or to an internal page. The
+        # refusal said only the tab, as the held one did before #1315: the agent could take the navigation for not done
+        # and navigate again. It now says what was done, in _done's words, and names no site.
+        calls = (("navigate", {"tab": "t1", "url": self.CART}), ("tab_new", {"url": self.CART}))
+        said = {"navigate": ("The navigation was done", "t1"),
+                "tab_new": ("The tab was opened and the navigation was done", "t2")}  # fmt: skip
+        went = ", and the form the page then tried to send was let go"
+        places = {"blocked": "http://192.168.1.1/admin", "refused": "http://192.168.1.1/admin", "internal": "about:config"}
+        for (tool, arguments), case, sent in itertools.product(calls, places, (False, True)):
+            with self.subTest(tool=tool, case=case, sent=sent):
+                agent, _ = registry.add(f"refused-{tool}-{case}-{int(sent)}", "other", "autonomous")
+                registry.grant(agent["id"], "local_resources", "block" if case == "blocked" else "ask")
+                approver = Approve("deny")
+                bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
+                moved: list[bool] = []  # the tab is at that address from then on
+
+                def command(method, *_a, sent=sent, moved=moved, **_k):
+                    if method == "browsingContext.navigate" and not sent:
+                        moved.append(True)  # a redirect
+                    return {"context": "t2"} if method.endswith("create") else {}
+
+                def settle(*_a, moved=moved, **_k):
+                    moved.append(True)  # where the form the page sent as it loaded went
+                    return True
+
+                engine = mock.Mock()
+                engine.command.side_effect = command
+                with (
+                    mock.patch.object(tools.Bridge, "bidi", return_value=engine),
+                    mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_settle", side_effect=settle) as settled,
+                    mock.patch.object(tools.Bridge, "_url_of",
+                                      side_effect=lambda *_a, m=moved, to=places[case], **_k: to if m else self.CART),
+                    mock.patch.object(tools.Bridge, "_title", side_effect=AssertionError("described: not _arrived")),
+                ):  # fmt: skip
+                    result = bridge.call(tool, arguments)
+                self.assertEqual(settled.call_count, 1 if sent else 0)
+                self.assertEqual(approver.asked, [("local_resources", "http://192.168.1.1")] if case == "refused" else [])
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertTrue(text.startswith("Denied by Nulavio: '"), text)
+                done, tab = said[tool]
+                done += went if sent else ""
+                self.assertTrue(text.endswith(f" {done}; where it left the tab is not described. The tab is {tab}."), text)
+                self.assertNotIn("192.168.1.1", json.dumps(result))
+                self.assertNotIn("about:config", json.dumps(result))
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                reason = {"refused": "denied", "internal": "internal-pages-off"}.get(case)
+                self.assertEqual(entry["decision"], "deny")
+                if reason:
+                    self.assertEqual(entry["reason"], reason)
+
+    def test_a_refusal_outside_the_sites_or_at_an_address_not_acted_on_says_it_was_done(self):
+        # _arrived, after navigate and tab_new (#1338): a redirect, or a form the loaded page sent by itself, took the
+        # tab outside the agent's sites, or to an address agents do not act on. The first refusal said "The navigation
+        # was done" for tab_new too and nothing of a form let go before; the second, a tool error, said only the tab.
+        # The agent could take the tab for not opened, or the form for not sent, and do it again. Both now say what was
+        # done, in _done's words, and name no site.
+        calls = (("navigate", {"tab": "t1", "url": self.CART}), ("tab_new", {"url": self.CART}))
+        said = {"navigate": ("The navigation was done", "t1"),
+                "tab_new": ("The tab was opened and the navigation was done", "t2")}  # fmt: skip
+        went = ", and the form the page then tried to send was let go"
+        places = {"outside": "https://third.example/y", "not acted on": "data:text/html,<p>hi"}
+        why = {"outside": "; where it ended is outside this agent's sites and is not described.",
+               "not acted on": "; the tab is at an address agents do not act on: addresses with that scheme are not "
+                               "supported."}  # fmt: skip
+        for (tool, arguments), case, sent in itertools.product(calls, places, (False, True)):
+            with self.subTest(tool=tool, case=case, sent=sent):
+                # The site list keeps third.example out; with no list, data: is refused by its scheme alone.
+                domains = ["example.org"] if case == "outside" else None
+                agent, _ = registry.add(f"elsewhere-{tool}-{case[:3]}-{int(sent)}", "other", "autonomous", domains=domains)
+                approver = Approve("deny")
+                bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
+                moved: list[bool] = []  # the tab is at that address from then on
+
+                def command(method, *_a, sent=sent, moved=moved, **_k):
+                    if method == "browsingContext.navigate" and not sent:
+                        moved.append(True)  # a redirect
+                    return {"context": "t2"} if method.endswith("create") else {}
+
+                def settle(*_a, moved=moved, **_k):
+                    moved.append(True)  # where the form the page sent as it loaded went
+                    return True
+
+                engine = mock.Mock()
+                engine.command.side_effect = command
+                with (
+                    mock.patch.object(tools.Bridge, "bidi", return_value=engine),
+                    mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_settle", side_effect=settle) as settled,
+                    mock.patch.object(tools.Bridge, "_url_of",
+                                      side_effect=lambda *_a, m=moved, to=places[case], **_k: to if m else self.CART),
+                    mock.patch.object(tools.Bridge, "_title", side_effect=AssertionError("described: not _arrived")),
+                ):  # fmt: skip
+                    result = bridge.call(tool, arguments)
+                self.assertEqual(settled.call_count, 1 if sent else 0)
+                self.assertEqual(approver.asked, [])
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                done, tab = said[tool]
+                done += went if sent else ""
+                self.assertTrue(text.endswith(f"{done}{why[case]} The tab is {tab}."), text)
+                self.assertNotIn("third.example", json.dumps(result))
+                self.assertNotIn("data:", json.dumps(result))
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                if case == "outside":
+                    self.assertTrue(text.startswith("Denied by Nulavio: '"), text)
+                    self.assertEqual((entry["decision"], entry["reason"]), ("deny", "out-of-scope"))
+                else:
+                    self.assertTrue(text.startswith(done), text)  # a tool error: what was done comes first
+                    self.assertEqual(entry["outcome"], "error:tool")
+
+    def test_a_tab_new_whose_page_sends_a_form_says_the_tab_was_opened(self):
+        # _forms_settle, called from _arrived for tab_new (#1329), said "The navigation was done" where _landed and
+        # _arrived's own refusals say "The tab was opened and the navigation was done".
+        bridge, page = self.page(Approve("deny"))
+        command = page.engine.command.side_effect
+        page.engine.command.side_effect = lambda method, *a, **k: (
+            {"context": "t1"} if method == "browsingContext.create" else command(method, *a, **k)
+        )
+        result = bridge.call("tab_new", {"url": "https://example.org/pay"})
+        self.assertTrue(result["isError"], result)
+        self.assertTrue(result["content"][0]["text"].endswith(
+            " The tab was opened and the navigation was done; the form the page then tried to send was not sent. The tab is t1."
+        ), result)  # fmt: skip
+        self.assertEqual((page.sent, page.dropped), ([], [("realm-2", "https://example.org/pay")]))
+
+    def test_a_refusal_at_a_later_form_says_the_earlier_one_went(self):
+        # _forms_settle on a later hop of _arrived (#1329): the page sent a form as it loaded, the person let it go, and
+        # the page it led to sent one too. A refusal there said only "The navigation was done": the agent could take
+        # the first form for not sent and send it again. It now says that form was let go, in _done's words, and the
+        # form it refuses is the one of the page that form led to. Neither names a site.
+        went = "The navigation was done, and the form the page then tried to send was let go"
+        cases = {
+            # The person refuses the second form: it is dropped.
+            "refused": f"{went}; the form the page it led to then tried to send was not sent.",
+            # The page that form led to moves on, outside the agent's sites, while its forms are counted: it stays held.
+            "elsewhere": f"{went} and took the tab elsewhere; the form that page then tried to send was not sent.",
+            # The person lets the second form go too, but the page it led to moved on while asked: nothing more went.
+            "moved on": f"{went}; while the question about its form was open the page it led to moved on or took the "
+            "form back, and nothing more was sent. Call page_snapshot again.",
+        }
+        for case, said in cases.items():
+            with self.subTest(case=case):
+                approver = Approve("once")
+                bridge, page = self.page(approver, domains=["example.org", "other.example"])
+
+                def landed(page=page, approver=approver, case=case):
+                    if page.url != "https://example.org/pay":
+                        return  # the second form, let go
+                    page.goes(self.ANOTHER_SITE, held=1)  # and the page it led to sends one as it loads
+                    approver.answer = "once" if case == "moved on" else "deny"
+
+                page.landed = landed
+                if case == "moved on":  # while the second question is open
+                    approver.meanwhile = lambda a=approver, p=page: len(a.asked) == 2 and p.goes(self.ANOTHER_SITE, held=1)
+                moves = [lambda page=page: page.goes("https://third.example/y", held=1)] if case == "elsewhere" else []
+                with self.during_lookup_of("other.example", lambda moves=moves: moves and moves.pop()(), []):
+                    result = bridge.call("navigate", {"tab": "t1", "url": "https://example.org/pay"})
+                self.assertTrue(result["isError"], result)
+                self.assertTrue(result["content"][0]["text"].endswith(f"{said} The tab is t1."), result)
+                self.assertEqual(result["content"][0]["text"].count("was done"), 1)  # said once, by _forms_settle
+                self.assertEqual(page.sent, [("realm-2", "https://example.org/pay")])
+                if case == "refused":
+                    self.assertEqual(approver.asked, [("submit_forms", "https://example.org"),
+                                                      ("submit_forms", "https://other.example")])  # fmt: skip
+                    self.assertEqual(page.dropped, [("realm-3", self.ANOTHER_SITE)])
+                elif case == "moved on":
+                    self.assertEqual(len(approver.asked), 2)
+                    self.assertEqual((page.dropped, page.held, page.realm), ([], 1, "realm-4"))  # the new page's: held
+                else:
+                    self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+                    self.assertEqual((page.dropped, page.held, page.url), ([], 1, "https://third.example/y"))
+                self.assertNotIn("other.example", json.dumps(result))
+                self.assertNotIn("third.example", json.dumps(result))
+
+    def test_unwatched_forms_or_a_tab_gone_after_a_navigation_say_it_was_done(self):
+        # _arrived, after navigate and tab_new (#1351): two tool errors of that check said only the tab, after a sentence
+        # with no full stop ("…was not sent The tab is t1."). One is _forms_where's, for a page whose forms cannot be
+        # watched (a count with no realm), reached through _forms_settle; the other _url_of's, for a tab that is gone,
+        # in _arrived's loop or in _forms_settle's read after the count. The agent could take the navigation for not
+        # done, the tab for not opened, or the form an earlier hop let go for not sent, and do it again. Each now says
+        # what was done, in _done's words and once, and names no site.
+        url = "https://example.org/pay"
+        calls = (("navigate", {"tab": "t1", "url": url}), ("tab_new", {"url": url}))
+        said = {"navigate": "The navigation was done", "tab_new": "The tab was opened and the navigation was done"}
+        went = ", and the form the page then tried to send was let go"
+        unwatched = "this page's forms could not be watched; the form it tried to send was not sent"
+        # With a form let go by an earlier hop, the forms that cannot be watched are those of the page it led to.
+        unwatched_led_to = ("the forms of the page it led to could not be watched, and the form that page tried to send "
+                            "was not sent")  # fmt: skip
+        why = {"unwatched": unwatched, "gone": "no tab t1; call tabs_list", "gone after the count": "no tab t1; call tabs_list"}
+        for (tool, arguments), case, sent in itertools.product(calls, why, (False, True)):
+            with self.subTest(tool=tool, case=case, sent=sent):
+                approver = Approve("once")
+                bridge, page = self.page(approver)
+                page.gone = False
+                # Where the check ends: the page the navigation loaded, or the one its form, let go, led to.
+                last = "https://example.org/done" if sent else url
+                if sent:
+                    page.landed = lambda page=page, case=case: (
+                        page.goes("https://example.org/done", held=0 if case == "gone" else 1),
+                        case == "gone" and setattr(page, "gone", True),
+                    )
+                command = page.engine.command.side_effect
+
+                def engine(method, params=None, page=page, command=command, case=case, sent=sent, last=last, **k):
+                    if method == "browsingContext.create":
+                        return {"context": "t1"}
+                    if method == "browsingContext.getTree" and page.gone and "root" not in params:
+                        return {"contexts": []}  # where the tab is: it is gone (its documents are read by root)
+                    out = command(method, params, **k)
+                    if method == "browsingContext.navigate" and case == "gone" and not sent:
+                        page.gone = True
+                    if method == "script.callFunction" and params["functionDeclaration"] == tools.FORMS_HELD_FN:
+                        if page.url == last and case == "unwatched":
+                            out = {**out, "realm": ""}  # a count that cannot be tied to its document
+                        if page.url == last and case == "gone after the count":
+                            page.gone = True
+                    return out
+
+                page.engine.command.side_effect = engine
+                result = bridge.call(tool, arguments)
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                done = said[tool] + (went if sent else "")
+                reason = unwatched_led_to if sent and case == "unwatched" else why[case]
+                self.assertEqual(text, f"{done}; {reason}. The tab is t1.")
+                self.assertEqual(text.count("was done"), 1)
+                self.assertEqual(approver.asked, [("submit_forms", "https://example.org")] if sent else [])
+                self.assertEqual(page.sent, [("realm-2", url)] if sent else [])
+                self.assertNotIn("example.org", json.dumps(result))
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["outcome"], "error:tool")
+        # _forms_settle says it the same way after the other actions it settles forms for: a click, here.
+        bridge, page = self.page(Approve("once"))
+        page.click = lambda: setattr(page, "held", 1)  # a handler sends the form
+        command = page.engine.command.side_effect
+
+        def engine(method, params=None, **k):
+            out = command(method, params, **k)
+            if method == "script.callFunction" and params["functionDeclaration"] == tools.FORMS_HELD_FN and page.held:
+                out = {**out, "realm": ""}
+            return out
+
+        page.engine.command.side_effect = engine
+        result = bridge.call(*self.CLICK)
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(page.sent, [])
+        self.assertEqual(result["content"][0]["text"], f"The click was done; {unwatched}.")
+        # And for a form held from an earlier action, which the next call settles before it acts.
+        page.click = lambda: self.fail("clicked: the earlier form comes first")
+        result = bridge.call(*self.CLICK)
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(result["content"][0]["text"], f"An earlier action was done; {unwatched}.")
+        self.assertEqual((page.sent, page.held), ([], 1))
+
+    def test_a_tool_error_where_a_page_took_the_tab_with_its_form_ends_its_sentence(self):
+        # _forms_settle (#1351 review): a page that tried to send a form took the tab, while its forms were counted, to
+        # an address agents do not act on. Its tool error put the reason in brackets after "…was not sent" and ended
+        # there, so after navigate or tab_new it read "…was not sent (reason) The tab is t1.". The sentence now ends
+        # before the tab, and says what was done once.
+        url = "https://example.org/pay"
+        calls = (("navigate", {"tab": "t1", "url": url}), ("tab_new", {"url": url}))
+        said = {"navigate": "The navigation was done", "tab_new": "The tab was opened and the navigation was done"}
+        went = ", and the form the page then tried to send was let go"
+        why = ("and took the tab elsewhere; the form that page then tried to send was not sent (the tab is at an "
+               "address agents do not act on: addresses with that scheme are not supported).")  # fmt: skip
+
+        def counted_then_moves(page, last):
+            command = page.engine.command.side_effect
+
+            def engine(method, params=None, **k):
+                if method == "browsingContext.create":
+                    return {"context": "t1"}
+                out = command(method, params, **k)
+                counted = method == "script.callFunction" and params["functionDeclaration"] == tools.FORMS_HELD_FN
+                if counted and page.held and page.url == last:
+                    page.goes("data:text/html,<p>hi", held=1)  # counted, then the page moves on
+                return out
+
+            page.engine.command.side_effect = engine
+
+        for (tool, arguments), sent in itertools.product(calls, (False, True)):
+            with self.subTest(tool=tool, sent=sent):
+                approver = Approve("once")
+                bridge, page = self.page(approver)
+                last = "https://example.org/done" if sent else url
+                if sent:
+                    page.landed = lambda page=page: page.goes("https://example.org/done", held=1)
+                counted_then_moves(page, last)
+                result = bridge.call(tool, arguments)
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                done = said[tool] + (went if sent else "")
+                self.assertEqual(text, f"{done} {why} The tab is t1.")
+                self.assertEqual(text.count("was done"), 1)
+                self.assertEqual(approver.asked, [("submit_forms", "https://example.org")] if sent else [])
+                self.assertEqual((page.sent, page.held), ([("realm-2", url)] if sent else [], 1))
+                self.assertNotIn("data:", json.dumps(result))
+                self.assertNotIn("example.org", json.dumps(result))
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["outcome"], "error:tool")
+        # After a click it ends the same way, with no tab to name.
+        bridge, page = self.page(Approve("once"))
+        page.click = lambda: setattr(page, "held", 1)  # a handler sends the form
+        counted_then_moves(page, page.url)
+        result = bridge.call(*self.CLICK)
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(result["content"][0]["text"], f"The click was done {why}")
+        self.assertEqual((page.sent, page.held), ([], 1))
+
+    def tab_goes(self, page, gone="no tab t1; call tabs_list") -> None:
+        """The tab's engine, through Bridge.bidi, refuses the tab once `page.gone` is set, with _owner's error for a
+        tab no engine holds; _settle looks it up first, as it does. The page() harness stands in for both."""
+        page.gone = False
+        engine = page.engine
+
+        def bidi(tab=None, **_k):
+            if tab is not None and page.gone:
+                raise tools.ToolError(gone)
+            return engine
+
+        def settle(tab, *_a, **_k):
+            tools.Bridge.bidi(tab)
+            return False
+
+        tools.Bridge.bidi.side_effect = bidi
+        tools.Bridge._settle.side_effect = settle
+
+    def test_a_tab_gone_while_a_form_is_settled_says_what_was_done(self):
+        # _forms_settle (#1367, left by #1351): after the count and the read of the tab's address, the tab's engine is
+        # looked up again (bidi(tab)) to send the forms counted (mark, _in_realms) and to wait for the page they lead
+        # to (_settle). A tab gone by then got _owner's "no tab t1; call tabs_list" with nothing else, possibly after a
+        # form went: after navigate or tab_new the agent read only "no tab t1; call tabs_list The tab is t1." and could
+        # take the navigation, the tab or the form for not done. It now says what was done and whether a form of this
+        # settle went, in _done's words and once, ends its sentence before the tab, and names no site.
+        url = "https://example.org/pay"
+        calls = (("navigate", {"tab": "t1", "url": url}), ("tab_new", {"url": url}))
+        said = {"navigate": "The navigation was done", "tab_new": "The tab was opened and the navigation was done"}
+        went = ", and the form the page then tried to send was let go"
+        gone = "no tab t1; call tabs_list"
+        # Where the tab goes: before anything counted was sent (once its address was read after the count), between
+        # the two documents counted (the first one's form sent), or after the only one was sent.
+        stages = ("before the send", "during the send", "after the send")
+        for (tool, arguments), stage, sent in itertools.product(calls, stages, (False, True)):
+            with self.subTest(tool=tool, stage=stage, sent=sent):
+                approver = Approve("once")
+                bridge, page = self.page(approver)
+                self.tab_goes(page)
+                # Where the settle the tab goes in is: the page the navigation loaded, or the one its form led to.
+                last = "https://example.org/done" if sent else url
+                if sent:
+                    page.landed = lambda page=page: page.url == url and page.goes("https://example.org/done", held=1)
+                command = page.engine.command.side_effect
+                counted = []
+
+                def engine(method, params=None, page=page, command=command, stage=stage, last=last, counted=counted, **k):
+                    if method == "browsingContext.create":
+                        return {"context": "t1"}
+                    if (
+                        method == "browsingContext.getTree"
+                        and "root" in params
+                        and stage == "during the send"
+                        and page.url == last
+                    ):
+                        # A frame in the page, which holds a form too.
+                        return {"contexts": [{"context": "t1", "url": page.url, "children": [{"context": "f1"}]}]}
+                    fn = params.get("functionDeclaration") if method == "script.callFunction" else None
+                    if fn == tools.FORMS_HELD_FN and params["target"].get("context") == "f1":
+                        held = page.held
+                        return {"type": "success", "realm": f"{page.realm}-f1", "result": {"type": "number", "value": held}}
+                    at = page.url  # before a form sent here leads elsewhere
+                    out = command(method, params, **k)
+                    if fn == tools.FORMS_HELD_FN and at == last and page.held:
+                        counted.append(page.realm)
+                    if method == "browsingContext.getTree" and "root" not in params and counted:
+                        page.gone = stage == "before the send"  # the address after the count was read, then it went
+                    if fn in (tools.FORMS_SEND_FN, tools.FORMS_OPEN_FN) and at == last:
+                        page.gone = stage != "before the send"  # the first document's form was sent, then it went
+                    return out
+
+                page.engine.command.side_effect = engine
+                result = bridge.call(tool, arguments)
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                done = said[tool] + (went if sent else "")
+                if stage == "before the send":
+                    expected = f"{done}; {gone}."
+                elif sent:  # a second form went, the one of the page the first led to
+                    expected = f"{done}; the form the page it led to then tried to send was let go too; {gone}."
+                else:
+                    expected = f"{said[tool]}{went}; {gone}."
+                self.assertEqual(text, f"{expected} The tab is t1.")
+                self.assertEqual(text.count("was done"), 1)
+                self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+                first = [("realm-2", url)] if sent else []
+                last_sent = [] if stage == "before the send" else [("realm-3" if sent else "realm-2", last)]
+                self.assertEqual(page.sent, first + last_sent)
+                self.assertNotIn("example.org", json.dumps(result))
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["outcome"], "error:tool")
+        # After a click, and for a form held from an earlier action, the same: here the tab goes after the send.
+        for earlier in (False, True):
+            with self.subTest(earlier=earlier):
+                bridge, page = self.page(Approve("once"))
+                self.tab_goes(page)
+                if earlier:
+                    page.held = 1
+                    page.click = lambda: self.fail("clicked: the earlier form comes first")
+                else:
+                    page.click = lambda page=page: setattr(page, "held", 1)  # a handler sends the form
+                command = page.engine.command.side_effect
+
+                def engine(method, params=None, page=page, command=command, **k):
+                    out = command(method, params, **k)
+                    if method == "script.callFunction" and params["functionDeclaration"] == tools.FORMS_SEND_FN:
+                        page.gone = True
+                    return out
+
+                page.engine.command.side_effect = engine
+                result = bridge.call(*self.CLICK)
+                self.assertTrue(result["isError"], result)
+                what = "An earlier action" if earlier else "The click"
+                self.assertEqual(result["content"][0]["text"], f"{what} was done{went}; {gone}.")
+                self.assertEqual(page.sent, [("realm-1", "https://example.org/cart")])
+
+    def test_a_tab_gone_while_its_form_is_refused_keeps_the_refusal(self):
+        # _forms_settle (#1367): the person refused the form, and the tab went while the question was open. Dropping
+        # the form looked the tab up (bidi(tab)) and its "no tab t1; call tabs_list" took the place of the refusal.
+        # A tab that is gone took its forms with it: the refusal is said, with what was done.
+        url = "https://example.org/pay"
+        calls = (("navigate", {"tab": "t1", "url": url}), ("tab_new", {"url": url}))
+        said = {"navigate": "The navigation was done", "tab_new": "The tab was opened and the navigation was done"}
+        for tool, arguments in calls:
+            with self.subTest(tool=tool):
+                approver = Approve("deny")
+                bridge, page = self.page(approver)
+                self.tab_goes(page)
+                approver.meanwhile = lambda page=page: setattr(page, "gone", True)
+                command = page.engine.command.side_effect
+                page.engine.command.side_effect = lambda method, *a, command=command, **k: (
+                    {"context": "t1"} if method == "browsingContext.create" else command(method, *a, **k)
+                )
+                result = bridge.call(tool, arguments)
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertTrue(text.startswith("Denied by Nulavio: '"), text)
+                self.assertTrue(text.endswith(
+                    f" {said[tool]}; the form the page then tried to send was not sent. The tab is t1."
+                ), text)  # fmt: skip
+                self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+                self.assertEqual((page.sent, page.dropped, page.held), ([], [], 1))
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual((entry["outcome"], entry.get("reason")), ("denied", "denied"))
+
+    def uploads_from(self, bridge) -> None:
+        """An AI Workspace started with uploads, whose uploads folder holds report.txt."""
+        folder = self.home / "uploads"
+        folder.mkdir(exist_ok=True)
+        (folder / "report.txt").write_text("artificial")
+        bridge.workspace = mock.Mock(uploads=True, bidi=None)  # no engine of its own: the page is the stand-in
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(tools, "_uploads", return_value=folder))
+        stack.enter_context(mock.patch.object(tools.Bridge, "_owner", return_value=""))
+
+    def test_a_call_ended_while_where_a_sent_form_left_the_tab_is_looked_up_says_the_form_went(self):
+        # _where after a form went out (#761 review): one the click or the answer to a dialog made the page send, or one
+        # held from an earlier action that this call let go before anything else. It landed on another of the agent's
+        # sites, and a pause during that host's lookup ends the call: the refusal says the form went, so that it is not
+        # sent twice.
+        answer = ("dialog", {"tab": "t1", "accept": True})
+        cases = {
+            "click": (self.CLICK, "The click was done, and the form the page then tried to send was let go"),
+            "dialog": (answer, "The answer was done, and the form the page then tried to send was let go"),
+            "earlier": (self.CLICK,
+                        "The form the page had tried to send after an earlier action was let go, and nothing else was done"),
+            # onchange="this.form.submit()" on the file field (#1315: no test covered the upload's wording).
+            "upload": (("upload", {"tab": "t1", "element": "e1", "file": "report.txt"}),
+                       "The upload was done, and the form the page then tried to send was let go"),
+        }  # fmt: skip
+        for case, (call, done) in cases.items():
+            with self.subTest(case=case):
+                approver = Approve("once")  # asked: a grant would let the page send its forms without holding them
+                bridge, page = self.page(approver)
+                if case == "click":
+                    page.click = lambda page=page: setattr(page, "held", 1)  # a handler sends the form
+                elif case == "dialog":  # "if (confirm(…)) form.submit()"
+                    page.dialog, command = {"type": "confirm", "message": "Send?"}, page.engine.command.side_effect
+
+                    def answered(method, *a, page=page, command=command, **k):
+                        if method == "browsingContext.handleUserPrompt":
+                            page.dialog, page.held = None, 1
+                        return command(method, *a, **k)
+
+                    page.engine.command.side_effect = answered
+                elif case == "upload":
+                    self.uploads_from(bridge)
+                    command = page.engine.command.side_effect
+
+                    def chosen(method, *a, page=page, command=command, **k):
+                        if method == "input.setFiles":
+                            page.held = 1  # its change handler sends the form
+                        return command(method, *a, **k)
+
+                    page.engine.command.side_effect = chosen
+                else:
+                    page.held = 1
+                    page.click = lambda: self.fail("clicked: the earlier form comes first")
+                page.landed = lambda page=page: page.goes(self.ANOTHER_SITE, held=0)
+                hosts: list[str] = []
+                change = self.called_off("paused", bridge, threading.Event())
+                with self.during_lookup_of("other.example", change, hosts):
+                    result = bridge.call(*call)
+                self.assertEqual(approver.asked[-1], ("submit_forms", "https://example.org"))
+                self.assertEqual(page.sent, [("realm-1", self.CART)])
+                self.assertIn("other.example", hosts)
+                self.assert_called_off(result, "paused", done)
+
+    def test_a_call_ended_while_tabs_list_looks_a_tab_up_lists_nothing(self):
+        # Checked after each tab's lookup: ended during the last one, or during one before others (not looked up).
+        self.addCleanup(registry.set_stopped, False)
+        first = {"context": "t1", "profile": "AI Workspace", "url": "https://example.org/a"}
+        third = {"context": "t3", "profile": "AI Workspace", "url": "https://third.example/"}
+        for last, how in itertools.product((False, True), self.CALLED_OFF):
+            with self.subTest(last=last, how=how):
+                tabs = [first, *([third] if last else []), {"context": "t2", "profile": "AI Workspace", "url": self.ANOTHER_SITE},
+                        *([] if last else [third])]  # fmt: skip
+                registry.set_stopped(False)
+                agent, _ = registry.add(f"listed-{how}", "other", "restricted")
+                bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+                cancel = threading.Event()
+                hosts: list[str] = []
+                with (
+                    mock.patch.object(tools.Bridge, "_tabs", return_value=tabs),
+                    mock.patch.object(tools.Bridge, "_title", return_value="t"),
+                    self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts),
+                ):
+                    result = bridge.call("tabs_list", {}, cancel)
+                self.assertEqual(hosts[-1], "other.example")  # nothing more looked up for it
+                self.assert_called_off(result, how)
+
+    def test_tabs_list_does_not_describe_a_tab_whose_host_does_not_resolve_in_time(self):
+        agent, _ = registry.add("listed-slow", "other", "restricted")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+        tabs = [{"context": "t1", "profile": "AI Workspace", "url": self.ANOTHER_SITE}]
+        hosts: list[tuple[str, str]] = []
+        started = time.monotonic()
+        with (
+            self.hanging_resolver(hosts, ("other.example",)),
+            mock.patch.object(tools.Bridge, "_tabs", return_value=tabs),
+            mock.patch.object(tools.Bridge, "_title", return_value="t"),
+        ):
+            result = bridge.call("tabs_list", {})
+        self.assert_cut_short(started, hosts, "other.example")
+        entry = result["structuredContent"]["tabs"][0]
+        self.assertEqual((entry["url"], entry["needs_permission"]), (None, ["local_resources"]))
+
 
 def _s(value: str) -> dict:
     return {"type": "string", "value": value}
@@ -2963,6 +4573,51 @@ class PageResultsTest(Home):
         self.assertFalse(read["isError"], read)
         self.assertEqual((read["structuredContent"]["text"], read["structuredContent"]["title"]), ("Hello", "Example"))
 
+    def read_page(self, text: str, max_chars: int) -> dict:
+        page = _obj(title=_s("Example"), url=_s("https://example.org/"), text=_s(text))
+        result = self.reading(page).call("page_read", {"tab": "t1", "max_chars": max_chars})
+        self.assertFalse(result["isError"], result)
+        return result
+
+    def test_a_read_cut_at_max_chars_says_so_in_its_text(self):
+        # #1295: the cut was only in structuredContent's `truncated`; the text, all the built-in assistant gives the
+        # model and all most MCP clients show, read as the whole page. Its last line now says so, as the Bridge's.
+        result = self.read_page("x" * 99 + "END", 100)
+        data = result["structuredContent"]
+        self.assertEqual(set(data), {"tab", "url", "title", "text", "truncated", "dialog", "untrusted"})
+        self.assertEqual((data["text"], data["truncated"]), ("x" * 99 + "E", True))
+        text = result["content"][0]["text"]
+        head, line = text.rsplit("\n\n", 1)
+        self.assertTrue(head.endswith("\n\n" + "x" * 99 + "E"), head[-120:])
+        self.assertEqual(line, "[Nulavio: page_read cut the page's text here, at max_chars (100 characters); the page "
+                               "goes on. page_read returns more of it with a larger max_chars, up to 100,000.]")  # fmt: skip
+        # The built-in assistant gets the same line (its own cut, at 20,000 characters, is not reached here).
+        self.assertTrue(assistant._tool_text(result).endswith("\n\n" + line))
+        # At the largest max_chars there is no more to ask for, and the line does not suggest it.
+        text = self.read_page("y" * 100_001, 100_000)["content"][0]["text"]
+        self.assertTrue(text.endswith("\n\n[Nulavio: page_read cut the page's text here, at max_chars (100,000 "
+                                      "characters); the page goes on. 100,000 is the most page_read returns.]"))  # fmt: skip
+        self.assertNotIn("larger max_chars", text[-300:])
+
+    def test_the_read_cut_line_is_shorter_than_the_assistants_cut_line(self):
+        """The assistant ends a result it cuts with TOOL_CUT inside its 20,000 characters (#860): page_read's own line
+        (#1295) must be shorter, so such a result loses it whole and never ends in a part of it."""
+        longest = tools.READ_CUT.format(limit=tools.READ_MAX_CHARS, more=tools.READ_MORE.format(most=tools.READ_MAX_CHARS))
+        self.assertLess(len(longest), len(assistant.TOOL_CUT))
+        # The worst case: a result one character over the budget that ends in the line, which starts as late as it can.
+        cut = assistant._cut("x" * (assistant.MAX_TOOL_CHARS + 1 - len(longest)) + longest, assistant.MAX_TOOL_CHARS)
+        self.assertEqual(cut, "x" * (assistant.MAX_TOOL_CHARS - len(assistant.TOOL_CUT)) + assistant.TOOL_CUT)
+
+    def test_a_read_that_fits_max_chars_ends_with_the_pages_text(self):
+        for page in ("Hello", "z" * 100):
+            with self.subTest(chars=len(page)):
+                result = self.read_page(page, 100)
+                self.assertEqual((result["structuredContent"]["text"], result["structuredContent"]["truncated"]),
+                                 (page, False))  # fmt: skip
+                text = result["content"][0]["text"]
+                self.assertTrue(text.endswith("URL: https://example.org/\n\n" + page), text[-200:])
+                self.assertNotIn("[Nulavio:", text)
+
     def test_a_snapshot_of_another_shape_is_a_tool_error(self):
         info = _obj(role=_s("link"), name=_s("Home"), tag=_s("a"))
         for name, result in (
@@ -3014,6 +4669,40 @@ class PageResultsTest(Home):
         self.assertEqual(listed["structuredContent"]["elements"], [{"element": "e1", "role": None, "name": "Home"}])
         self.assertEqual(title(self.reading(BIGINT), "t1", None), "")
         self.assertEqual(bidi_mod.deserialize(_arr(BIGINT, {"type": "bigint", "value": "-12"})), [None, -12])
+
+    def test_a_maps_keys_that_read_the_same_keep_every_entry(self):
+        # #789: a Map became a dict keyed by str() of each key, so keys of different types that read the same
+        # (null, undefined, NaN or a BigInt too long for an int and the string "None"; 1 and "1") were one entry,
+        # the last value silently replacing the others. A Map is now its [key, value] pairs, in the Map's order.
+        def map_of(*entries) -> dict:
+            return {"type": "map", "value": [list(entry) for entry in entries]}
+
+        null, undefined = {"type": "null"}, {"type": "undefined"}
+        nan, infinity = {"type": "number", "value": "NaN"}, {"type": "number", "value": "Infinity"}
+        for name, value, expected in (
+            ('null and "None"', map_of((null, _s("a")), ("None", _s("b"))), [[None, "a"], ["None", "b"]]),
+            ('1 and "1"', map_of(({"type": "number", "value": 1}, _s("a")), ("1", _s("b"))), [[1, "a"], ["1", "b"]]),
+            ('"None" and a BigInt too long for an int', map_of(("None", _s("a")), (BIGINT, _s("b"))),
+             [["None", "a"], [None, "b"]]),
+            ("NaN, undefined and Infinity", map_of((nan, _s("a")), (undefined, _s("b")), (infinity, _s("c"))),
+             [[None, "a"], [None, "b"], [None, "c"]]),
+            ("string keys", map_of(("b", NUMBER), ("a", _s("x"))), [["b", 7], ["a", "x"]]),
+            ("an object as a key", map_of((_obj(k=_s("v")), _s("a")),), [[{"k": "v"}, "a"]]),
+            ("no entries", map_of(), []),
+            ("past maxObjectDepth: no value", {"type": "map"}, []),
+            ("a Map inside an object", _obj(m=map_of((NUMBER, _s("a")),)), {"m": [[7, "a"]]}),
+        ):  # fmt: skip
+            with self.subTest(name):
+                self.assertEqual(bidi_mod.deserialize(value), expected)
+        # An object's keys are its property names, which BiDi sends as strings: still a dict.
+        self.assertEqual(bidi_mod.deserialize(_obj(a=NUMBER, b=_s("x"))), {"a": 7, "b": "x"})
+
+        # Through evaluate: a successful result that holds both entries.
+        bridge = self.reading(map_of(({"type": "number", "value": 1}, _s("a")), ("1", _s("b"))))
+        registry.grant(bridge.agent_id, "execute_js", "allow")
+        result = bridge.call("evaluate", {"tab": "t1", "expression": "new Map([[1, 'a'], ['1', 'b']])"})
+        self.assertFalse(result["isError"], result)
+        self.assertEqual(result["structuredContent"]["value"], [[1, "a"], ["1", "b"]])
 
 
 class PageTextMarkedTest(Home):
@@ -3097,13 +4786,11 @@ class PageTextMarkedTest(Home):
         engine = mock.Mock()
         engine.mark.return_value = 0
         engine.command.side_effect = command
-        engine.events = [
-            (1, {"method": "browsingContext.downloadWillBegin", "params": {
-                "navigation": "n1", "suggestedFilename": f"{s}.bin", "url": f"https://{s}.example/f"}}),
-            (2, {"method": "browsingContext.downloadEnd", "params": {
-                "navigation": "n1", "status": "complete", "filepath": str(self.home / f"{s}.bin")}}),
-        ]  # fmt: skip
-        target = mock.Mock(bidi=engine, downloads_dir=self.home / "downloads", uploads=True, uploads_dir=uploads)
+        engine.downloads.return_value = [(
+            {"navigation": "n1", "suggestedFilename": f"{s}.bin", "url": f"https://{s}.example/f"},
+            {"navigation": "n1", "status": "complete", "filepath": str(self.home / f"{s}.bin")},
+        )]  # fmt: skip
+        target = mock.Mock(bidi=engine, process=None, downloads_dir=self.home / "downloads", uploads=True, uploads_dir=uploads)
         target.start.return_value = engine
         bridge.workspace = target
         node = bidi_mod.Node(sharedId="n1", localName="button")
@@ -3231,7 +4918,9 @@ class OpenProfileTest(Home):
 
         engine = mock.Mock(events=[])
         engine.command.side_effect = command
-        target = mock.Mock(bidi=engine, profile_dir=Path(self.PATH))
+        engine.open_dialog.return_value = None  # no dialog open, no download (#679)
+        engine.downloads.return_value = []
+        target = mock.Mock(bidi=engine, profile_dir=Path(self.PATH), granted=self.PATH, process=None)
         target.start.return_value = engine
         bridge.profiles["Trabalho"] = target
         bridge.owner["w1"] = "Trabalho"
@@ -3310,7 +4999,7 @@ class OpenProfileTest(Home):
         registry.set_profiles(agent["id"], [])
         workspace = mock.Mock(events=[])
         workspace.command.side_effect = lambda method, *_a, **_k: {"script": "p-2", "intercept": "i-2", "contexts": []}
-        bridge.workspace = mock.Mock(bidi=workspace)
+        bridge.workspace = mock.Mock(bidi=workspace, process=None)
         bridge.workspace.start.return_value = workspace
         listed = bridge.call("tabs_list", {})
         self.assertFalse(listed["isError"], listed)
@@ -3321,9 +5010,8 @@ class OpenProfileTest(Home):
     def test_a_profiles_downloads_are_listed_only_where_acting_there_would_not_ask(self):
         agent, bridge, approver, target, _commands = self.opened(answer="deny")
         registry.grant(agent["id"], "files", "allow")
-        target.bidi.events = [
-            (1, {"method": "browsingContext.downloadWillBegin",
-                 "params": {"navigation": "n1", "url": "https://mail.example/a.pdf", "suggestedFilename": "salary.pdf"}}),
+        target.bidi.downloads.return_value = [
+            ({"navigation": "n1", "url": "https://mail.example/a.pdf", "suggestedFilename": "salary.pdf"}, None),
         ]  # fmt: skip
         self.assertNotIn("salary.pdf", json.dumps(bridge.call("downloads_list", {})))
         self.assertEqual(approver.asked, [])  # a list does not ask
@@ -3332,7 +5020,7 @@ class OpenProfileTest(Home):
 
     def test_a_new_tab_in_an_open_profile_asks_once_in_that_call_and_again_in_the_next(self):
         _agent, bridge, approver, _target, _commands = self.opened(answer="once")
-        with mock.patch.object(tools.Bridge, "_arrived"):
+        with mock.patch.object(tools.Bridge, "_arrived", return_value=(mock.MagicMock(), False)):
             made = bridge.call("tab_new", {"profile": "Trabalho", "url": "https://mail.example/new"})
         self.assertFalse(made["isError"], made)
         self.assertEqual(approver.asked, [("authenticated_sessions", "https://mail.example")])  # asked once, not per step
@@ -3356,7 +5044,7 @@ class OpenProfileTest(Home):
         agent, bridge, approver, _target, _commands = self.opened(level="autonomous", answer="session")
         workspace = mock.Mock(events=[])
         workspace.command.side_effect = lambda method, *_a, **_k: {"script": "p-2", "intercept": "i-2", "contexts": []}
-        bridge.workspace = mock.Mock(bidi=workspace)
+        bridge.workspace = mock.Mock(bidi=workspace, process=None)
         bridge.workspace.start.return_value = workspace
         self.assertFalse(bridge.call("page_read", {"tab": "w1"})["isError"])
         self.assertEqual(approver.asked, [("multiple_profiles", None)])
@@ -3375,7 +5063,7 @@ class OpenProfileTest(Home):
         asks (multiple_profiles, the test above)."""
         _agent, bridge, approver, _target, _commands = self.opened(level="autonomous", answer="deny")
         self.assertFalse(bridge.call("page_read", {"tab": "w1"})["isError"])
-        with mock.patch.object(tools.Bridge, "_arrived"):
+        with mock.patch.object(tools.Bridge, "_arrived", return_value=(mock.MagicMock(), False)):
             made = bridge.call("tab_new", {"profile": "Trabalho", "url": "https://mail.example/new"})
         self.assertFalse(made["isError"], made)
         self.assertEqual(approver.asked, [])
@@ -3394,7 +5082,7 @@ class OpenProfileTest(Home):
 
     def test_navigating_a_profiles_tab_asks_for_the_site_it_goes_to(self):
         _agent, bridge, approver, _target, commands = self.opened(answer="session")
-        with mock.patch.object(tools.Bridge, "_arrived"):
+        with mock.patch.object(tools.Bridge, "_arrived", return_value=(mock.MagicMock(), False)):
             self.assertFalse(bridge.call("navigate", {"tab": "w1", "url": "https://mail.example/sent"})["isError"])
             self.assertEqual(approver.asked, [("authenticated_sessions", "https://mail.example")])
             later = Approve("deny")
@@ -3408,7 +5096,7 @@ class OpenProfileTest(Home):
         # A redirect, or a page after a click, can take a profile's tab to another of the agent's sites: the user's
         # signed-in session there is asked about for that site too (a navigation), or its address is not described.
         class PerSite(Approve):
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return "deny" if target == "https://bank.example" else "once"
 
@@ -3455,7 +5143,7 @@ class OpenProfileTest(Home):
                    "https://third.example": "https://bank.example/account"}  # fmt: skip
 
         class GoesOn(Approve):
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 for tab, at in list(test.tabs.items()):
                     if target in goes_on and policy.origin(at) == target:
                         test.tabs[tab] = goes_on[target]
@@ -3502,7 +5190,7 @@ class OpenProfileTest(Home):
         agent, bridge, approver, target, _commands = self.opened(level="autonomous", answer="session")
         workspace = mock.Mock(events=[])
         workspace.command.side_effect = lambda method, *_a, **_k: {"script": "p-2", "intercept": "i-2", "contexts": []}
-        bridge.workspace = mock.Mock(bidi=workspace)
+        bridge.workspace = mock.Mock(bidi=workspace, process=None)
         bridge.workspace.start.return_value = workspace
         self.assertFalse(bridge.call("page_read", {"tab": "w1"})["isError"])
         registry.grant(agent["id"], "multiple_profiles", "block")
@@ -3522,7 +5210,7 @@ class OpenProfileTest(Home):
         """The AI Workspace open beside the profile: a second place, which Autonomous asks about (multiple_profiles)."""
         workspace = mock.Mock(events=[])
         workspace.command.side_effect = lambda method, *_a, **_k: {"script": "p-2", "intercept": "i-2", "contexts": []}
-        bridge.workspace = mock.Mock(bidi=workspace)
+        bridge.workspace = mock.Mock(bidi=workspace, process=None)
         bridge.workspace.start.return_value = workspace
 
     def test_a_profiles_tab_asks_nothing_before_a_refusal_no_answer_changes(self):
@@ -3639,7 +5327,7 @@ class OpenProfileTest(Home):
         self.assertEqual(approver.asked, [("multiple_profiles", None), ("local_resources", "http://localhost:8080")])
         agent, bridge, approver, _target, _commands = self.opened(level="assisted", answer="once")
         registry.grant(agent["id"], "local_resources", "ask")
-        with mock.patch.object(tools.Bridge, "_arrived", return_value="http://localhost:8080/"):
+        with mock.patch.object(tools.Bridge, "_arrived", return_value=("http://localhost:8080/", False)):
             result = bridge.call("navigate", {"tab": "w1", "url": "http://localhost:8080/"})
         self.assertFalse(result["isError"], result)
         self.assertEqual(approver.asked, [("authenticated_sessions", "https://mail.example"),
@@ -3675,7 +5363,7 @@ class OpenProfileTest(Home):
         registry.grant(agent["id"], "multiple_profiles", "ask")
 
         class SecondNo(Approve):
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return "deny" if capability == "multiple_profiles" else "once"
 
@@ -3884,7 +5572,7 @@ class OpenProfileTest(Home):
         registry.grant(agent["id"], "submit_forms", "ask")
 
         class NoToInteract(Approve):
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return "deny" if capability == "interact" else "session"
 
@@ -4062,6 +5750,252 @@ class OpenProfileTest(Home):
         entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
         self.assertEqual((entry["capability"], entry["reason"]), ("navigate", "denied"))
 
+    # #743 (OpenCodeReview's fourth round on #737): what a call already answered, and where its tab is, between two of
+    # its questions.
+    def test_a_permission_blocked_while_a_later_question_is_open_refuses_the_call(self):
+        # The person allowed a permission, and blocked it in Settings while the call's next question was open: the call
+        # went ahead with it. After every question, what the call already allowed is looked at again.
+        link = {"connected": True, "submits": True, "href": "https://mail.example/sent"}
+        cases = (
+            # A script: execute_js answered, cookies_storage open.
+            ("evaluate", {"execute_js": "ask", "cookies_storage": "ask"}, "cookies_storage", "execute_js", False),
+            # A submit button with a link: submit_forms answered, the link's navigate open.
+            ("click", {"submit_forms": "ask", "navigate": "ask"}, "navigate", "submit_forms", False),
+            # A script at a host that turns local while cookies_storage is open: local_resources is asked after it,
+            # and cookies_storage, answered, is blocked while that question is open.
+            ("evaluate", {"execute_js": "allow", "cookies_storage": "ask", "local_resources": "ask"},
+             "local_resources", "cookies_storage", True),
+        )  # fmt: skip
+        # Blocked in Settings, or the grant taken away (cookies_storage goes back to Autonomous's block); after an
+        # answer "once" or "until the agent disconnects", which the block replaces (registry.grant).
+        changes = (("block", "grant"), ("withdrawn", "preset:autonomous"))
+        for (tool, grants, open_, blocked, turns_local), (change, reason), answer in itertools.product(
+            cases, changes, ("once", "session")
+        ):
+            if change == "withdrawn" and blocked != "cookies_storage":
+                continue  # the other presets ask: taking their grant away does not block them
+            with self.subTest(tool=tool, blocked=blocked, change=change, answer=answer):
+                agent, bridge, approver, _target, commands = self.opened(level="autonomous", answer=answer)
+                for capability, mode in grants.items():
+                    registry.grant(agent["id"], capability, mode)
+                state = {"local": False}
+
+                def meanwhile(agent_id=agent["id"], open_=open_, blocked=blocked, state=state, approver=approver,
+                              turns_local=turns_local, change=change):  # fmt: skip
+                    if approver.asked[-1][0] == "cookies_storage":
+                        state["local"] = turns_local
+                    if approver.asked[-1][0] == open_:
+                        if change == "block":
+                            registry.grant(agent_id, blocked, "block")
+                        else:
+                            registry.clear_grant(agent_id, blocked)
+
+                approver.meanwhile = meanwhile
+                with (
+                    mock.patch.object(policy, "_resolves_locally", side_effect=lambda host, s=state: s["local"]),
+                    mock.patch.object(tools.Bridge, "_earlier_forms", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_prepare"),
+                    mock.patch.object(tools.Bridge, "_call_fn", return_value=link),
+                ):
+                    result = bridge.call(tool, self.here_arguments(tool))
+                self.assertTrue(result["isError"], result)
+                self.assertEqual(approver.asked[-1][0], open_)  # the question was asked, and nothing after it
+                self.assertFalse(self.ACTS & set(commands), commands)
+                self.read.assert_not_called()
+                self.assertIn(f"'{policy.CAPABILITIES[blocked]}' is blocked", result["content"][0]["text"])
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["reason"], reason)
+                self.assertIn(blocked, entry["capability"].split(","))
+        # The page's site taken off the agent's list while the link's navigate question, for another of its sites, is
+        # open: submit_forms was allowed at a site the agent may no longer use, and navigate's own answer, for the
+        # link's site, does not see it.
+        for answer in ("once", "session"):
+            with self.subTest(tool="click", change="site removed", answer=answer):
+                agent, bridge, approver, _target, commands = self.opened(level="autonomous", answer=answer)
+                registry.set_domains(agent["id"], ["mail.example", "docs.example"])
+                for capability in ("submit_forms", "navigate"):
+                    registry.grant(agent["id"], capability, "ask")
+
+                def removed(agent_id=agent["id"], approver=approver):
+                    if approver.asked[-1][0] == "navigate":
+                        registry.set_domains(agent_id, ["docs.example"])
+
+                approver.meanwhile = removed
+                info = {"connected": True, "submits": True, "href": "https://docs.example/sent"}
+                with (
+                    mock.patch.object(tools.Bridge, "_earlier_forms", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_prepare"),
+                    mock.patch.object(tools.Bridge, "_call_fn", return_value=info),
+                ):
+                    result = bridge.call("click", {"tab": "w1", "element": "e1"})
+                self.assertTrue(result["isError"], result)
+                self.assertEqual([c for c, _ in approver.asked], ["submit_forms", "navigate"])
+                self.assertEqual(approver.asked[-1], ("navigate", "https://docs.example"))
+                self.assertFalse(self.ACTS & set(commands), commands)
+                self.assertIn("outside the sites this agent may use", result["content"][0]["text"])
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["reason"], "out-of-scope")
+                self.assertIn("submit_forms", entry["capability"].split(","))
+
+    def test_a_yes_given_earlier_in_the_call_is_reused_after_a_later_question(self):
+        # I7: the look after a question refuses only what is blocked now. A yes given earlier in the call is not asked
+        # again, and a permission that turned to ask meanwhile does not stop the call.
+        # (execute_js as it starts, what it is set to while cookies_storage is asked, the questions asked)
+        for start, change, asked in (("ask", None, ["execute_js", "cookies_storage"]),
+                                     ("allow", "ask", ["cookies_storage"])):  # fmt: skip
+            with self.subTest(start=start, change=change):
+                agent, bridge, approver, _target, _commands = self.opened(level="autonomous", answer="once")
+                registry.grant(agent["id"], "execute_js", start)
+                registry.grant(agent["id"], "cookies_storage", "ask")
+
+                def meanwhile(agent_id=agent["id"], change=change, approver=approver):
+                    if change and approver.asked[-1][0] == "cookies_storage":
+                        registry.grant(agent_id, "execute_js", change)
+
+                approver.meanwhile = meanwhile
+                result = bridge.call("evaluate", {"tab": "w1", "expression": "1"})
+                self.assertFalse(result["isError"], result)
+                self.assertEqual([c for c, _ in approver.asked], asked)
+                self.read.assert_called_once()
+
+    def test_a_tabs_second_question_is_not_asked_after_it_moved(self):
+        # require_needs asked about the local network and then the signed-in session in a row. The tab went to a local
+        # address while the profile's question was open, and then to another site while local_resources was open: the
+        # session question named the page it had left, and its answer stayed. The tab is looked at between the two.
+        agent, bridge, approver, _target, commands = self.opened(level="assisted", answer="once")
+        registry.grant(agent["id"], "local_resources", "ask")
+        registry.grant(agent["id"], "read_pages", "allow")
+
+        def meanwhile():
+            if len(approver.asked) == 1:
+                self.tabs["w1"] = "http://192.168.1.5/"
+            elif approver.asked[-1][0] == "local_resources":
+                self.tabs["w1"] = "https://news.example/"
+
+        approver.meanwhile = meanwhile
+        result = bridge.call("page_read", {"tab": "w1"})
+        self.assertTrue(result["isError"], result)
+        self.assertIn("moved", result["content"][0]["text"])
+        self.assertEqual(approver.asked, [("authenticated_sessions", "https://mail.example"),
+                                          ("local_resources", "http://192.168.1.5")])  # fmt: skip
+        self.read.assert_not_called()
+        self.assertFalse(self.ACTS & set(commands), commands)
+
+    def test_a_links_next_question_is_not_asked_after_the_tab_moved(self):
+        # require_url asked a link's questions in a row (navigate, what its address needs, the signed-in session in a
+        # profile), and only then looked at the tab the link is in. The tab moved while navigate was open.
+        for href, then in (("https://docs.example/x", "authenticated_sessions"), ("http://192.168.1.9/x", "local_resources")):
+            with self.subTest(then=then):
+                agent, bridge, approver, _target, commands = self.opened(level="autonomous", answer="once")
+                for capability in ("navigate", "authenticated_sessions", "local_resources"):
+                    registry.grant(agent["id"], capability, "ask")
+                self.move_on(approver, "navigate", "https://news.example/")
+                info = {"connected": True, "href": href}
+                with (
+                    mock.patch.object(tools.Bridge, "_earlier_forms", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_prepare"),
+                    mock.patch.object(tools.Bridge, "_call_fn", return_value=info),
+                ):
+                    result = bridge.call("click", {"tab": "w1", "element": "e1"})
+                self.assertTrue(result["isError"], result)
+                self.assertIn("the tab moved to another site while waiting for approval", result["content"][0]["text"])
+                self.assertEqual([c for c, _ in approver.asked], ["authenticated_sessions", "navigate"])
+                self.assertNotIn("input.performActions", commands)
+
+    def test_where_a_navigation_ended_is_not_asked_about_after_the_tab_left_it(self):
+        # _arrived asked what the address a redirect ended at needs in a row: the local network and then the signed-in
+        # session in a profile's tab. The tab moved on while local_resources was open, and the session question named
+        # the page it had left; an answer "until the agent disconnects" was stored for it. The tab is now read again
+        # after each question: nothing more is asked about the page it left, and the result does not describe it, nor
+        # the page it came back to (it was not asked about in full).
+        # (tab_new enters its new tab where the navigation ended, so the session there is asked before the rest.)
+        local = "http://192.168.1.5/"
+        real_url_of = tools.Bridge._url_of
+        for answer, back in itertools.product(("once", "session"), (False, True)):
+            with self.subTest(answer=answer, comes_back=back):
+                agent, bridge, approver, _target, _commands = self.opened(answer=answer)
+                registry.grant(agent["id"], "local_resources", "ask")
+                self.redirects["https://mail.example/x"] = local
+                self.move_on(approver, "local_resources", "https://news.example/")
+
+                def url_of(bridge, tab, cancel, back=back, **kwargs):
+                    url = real_url_of(bridge, tab, cancel, **kwargs)
+                    if back and url == "https://news.example/":
+                        self.tabs[tab] = local  # read once there, and then it is back where it was asked about
+                    return url
+
+                with (
+                    mock.patch.object(tools.Bridge, "_url_of", url_of),
+                    mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_settle", return_value=False) as settle,
+                ):
+                    result = bridge.call("navigate", {"tab": "w1", "url": "https://mail.example/x"})
+                self.assertFalse(result["isError"], result)
+                self.assertEqual(approver.asked[-1], ("local_resources", "http://192.168.1.5"))
+                self.assertNotIn(("authenticated_sessions", "http://192.168.1.5"), approver.asked)
+                settle.assert_not_called()  # the forms of a page it left are not settled there
+                where = result["structuredContent"]
+                self.assertEqual((where["url"], where["title"]), (None, None))
+                self.assertIn("authenticated_sessions", where.get("needs_permission", []))
+                self.assertNotIn("192.168.1.5", json.dumps(result))
+                self.assertNotIn("news.example", json.dumps(result))
+                self.assertNotIn("Inbox", json.dumps(result))
+        # tab_new, which asks the session question entering its tab first: local_resources is still the last question,
+        # and where the tab went meanwhile is not described.
+        with self.subTest(tool="tab_new"):
+            agent, bridge, approver, _target, _commands = self.opened(answer="once")
+            registry.grant(agent["id"], "local_resources", "ask")
+            self.redirects["https://mail.example/x"] = local
+
+            def moves(approver=approver):
+                if approver.asked[-1][0] == "local_resources":
+                    self.tabs["w2"] = "https://news.example/"  # the new tab (move_on moves w1)
+
+            approver.meanwhile = moves
+            with (
+                mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                mock.patch.object(tools.Bridge, "_forms_settle", return_value=False) as settle,
+            ):
+                result = bridge.call("tab_new", {"profile": "Trabalho", "url": "https://mail.example/x"})
+            self.assertFalse(result["isError"], result)
+            self.assertEqual(approver.asked[-1], ("local_resources", "http://192.168.1.5"))
+            settle.assert_not_called()
+            where = result["structuredContent"]
+            self.assertEqual((where["tab"], where["url"], where["title"]), ("w2", None, None))
+            self.assertIn("authenticated_sessions", where.get("needs_permission", []))
+            self.assertNotIn("192.168.1.5", json.dumps(result))
+            self.assertNotIn("news.example", json.dumps(result))
+
+    def test_where_a_click_took_the_tab_is_not_asked_about_after_it_left(self):
+        # _forms_settle asked what the address a click took the tab to needs, before its form, in a row: the local
+        # network and then the signed-in session in a profile's tab. The tab moved on while local_resources was open:
+        # the session question named the page it had left, and its form was then asked about too. Now nothing more is
+        # asked about the page it left, and nothing of it is sent.
+        for answer in ("once", "session"):
+            with self.subTest(answer=answer):
+                agent, bridge, approver, _target, _commands = self.opened(answer=answer)
+                registry.grant(agent["id"], "local_resources", "ask")
+                self.click_goes = "http://192.168.1.5/"
+                self.move_on(approver, "local_resources", "https://news.example/")
+                with (
+                    mock.patch.object(tools.Bridge, "_call_fn", return_value={"connected": True}),
+                    mock.patch.object(tools.Bridge, "_settle", return_value=True),
+                    mock.patch.object(tools.Bridge, "_earlier_forms", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_prepare"),
+                    mock.patch.object(tools.Bridge, "_forms_where", return_value=["realm-1"]),
+                    mock.patch.object(tools.Bridge, "_in_realms") as in_realms,
+                    mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                ):
+                    result = bridge.call("click", {"tab": "w1", "element": "e1"})
+                self.assertFalse(result["isError"], result)
+                self.assertEqual(approver.asked, [("authenticated_sessions", "https://mail.example"),
+                                                  ("local_resources", "http://192.168.1.5")])  # fmt: skip
+                in_realms.assert_not_called()  # nothing of that page is sent or dropped: its forms stay held
+                where = result["structuredContent"]
+                self.assertEqual((where["url"], where.get("needs_permission")), (None, ["authenticated_sessions"]))
+                self.assertNotIn("192.168.1.5", json.dumps(result))
+                self.assertNotIn("news.example", json.dumps(result))
+
 
 class LocalRequestsTest(Home):
     """R29 (LESIS 83a648d8): an agent without local_resources has every request of its engines held, and one
@@ -4099,7 +6033,7 @@ class LocalRequestsTest(Home):
     def test_the_intercept_follows_the_permission(self):
         agent, bridge = self.bridge("ask")
         connection, commands, handlers = self.engine()
-        bridge.workspace = mock.Mock(bidi=connection)
+        bridge.workspace = mock.Mock(bidi=connection, process=None)
         bridge._sync_network()
         bridge._sync_network()  # once for the engine, not once a call
         self.assertEqual(
@@ -4120,7 +6054,7 @@ class LocalRequestsTest(Home):
         self.assertEqual([m for m, _ in commands].count("network.addIntercept"), 2)
         # A new connection (the engine ended and another started) gets its own, before its first navigation.
         second, commands, _ = self.engine()
-        bridge.workspace = mock.Mock(bidi=second)
+        bridge.workspace = mock.Mock(bidi=second, process=None)
         bridge.workspace.start.return_value = second
         self.assertIs(bridge.bidi(), second)
         self.assertEqual([m for m, _ in commands if m.startswith(("network.", "session."))],
@@ -4271,7 +6205,7 @@ class LocalRequestsTest(Home):
         bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("session"))
         self.addCleanup(bridge.close)
         connection, commands, _ = self.engine()
-        bridge.workspace = mock.Mock(bidi=connection)
+        bridge.workspace = mock.Mock(bidi=connection, process=None)
         shell = bridge._local_path()
         bridge._sync_network()
         self.assertFalse(bridge._request_allowed("http://127.0.0.1:8080/other", label=""))
@@ -4365,7 +6299,7 @@ class LocalRequestsTest(Home):
         self.assertTrue(read()["all"])
         # One that can be neither written nor removed still says "all": the engines that read it are closed, and the
         # next engine is given a new file that says what is allowed now.
-        workspace = mock.Mock(bidi=mock.Mock())
+        workspace = mock.Mock(bidi=mock.Mock(), process=None)
         bridge.workspace = workspace
         registry.grant(agent["id"], "local_resources", "block")
         real_unlink = Path.unlink
@@ -4408,12 +6342,6 @@ class WorkspaceTest(Home):
         class Started(Exception):
             pass
 
-        seen = {}
-
-        def popen(_command, env, **_kwargs):
-            seen.update(env)
-            raise Started
-
         engine = mock.Mock(path=Path("/opt/engine/nulavio"), vendor="Nulavio")  # the Bridge drives only Nulavio's
         targets = (
             (Workspace("ag-1", engine=engine, headless=True), "ag-1"),
@@ -4424,12 +6352,15 @@ class WorkspaceTest(Home):
         )
         (self.home / "p").mkdir(parents=True)
         for target, marker in targets:
-            seen.clear()
+
+            def popen(_command, env, *, expected=marker, profile_dir=target.profile_dir, **_kwargs):
+                self.assertEqual(env[workspace.WORKSPACE_ENV], expected)
+                user_js = (profile_dir / "user.js").read_text()
+                self.assertIn(f'user_pref("nulavio.ai.workspace", "{expected}");', user_js)
+                raise Started
+
             with mock.patch.object(workspace.subprocess, "Popen", side_effect=popen), self.assertRaises(Started):
                 target.start()
-            self.assertEqual(seen[workspace.WORKSPACE_ENV], marker)
-            user_js = (target.profile_dir / "user.js").read_text()
-            self.assertIn(f'user_pref("nulavio.ai.workspace", "{marker}");', user_js)
         root = Path(__file__).resolve().parents[2]
         shell = (root / "browser" / "shell" / "modules" / "NulavioAI.sys.mjs").read_text(encoding="utf-8")
         self.assertIn(f'const WORKSPACE_ENV = "{workspace.WORKSPACE_ENV}";', shell)
@@ -4757,6 +6688,41 @@ class WorkspaceTest(Home):
         box.vault_path.write_text("{}", encoding="utf-8")
         return box
 
+    @staticmethod
+    def mount_row(folder: Path, mount_id: bytes, parent: bytes, kind: bytes, source: bytes) -> bytes:
+        """A row of /proc/self/mountinfo mounted at `folder`: its resolved path escaped as the kernel writes it, so a
+        TMPDIR with a space in it does not cut the field (#959, #996 review)."""
+        field = os.fsencode(str(folder.resolve()))
+        for byte, escape in ((b"\\", b"\\134"), (b" ", b"\\040"), (b"\t", b"\\011"), (b"\n", b"\\012")):
+            field = field.replace(byte, escape)
+        return b" ".join((mount_id, parent, b"0:" + mount_id, b"/", field, b"rw,nosuid,nodev", b"-", kind, source, b"rw"))
+
+    def volume_row(self, folder: Path, mount_id: bytes = b"40", parent: bytes = b"35") -> bytes:
+        """The profile's own gocryptfs volume mounted at its folder."""
+        cipher = os.fsencode(str(folder.with_name(folder.name + ".vault") / "cipher")).replace(b" ", b"\\040")
+        return self.mount_row(folder, mount_id, parent, b"fuse.gocryptfs", cipher)
+
+    def sshfs_row(self, folder: Path, mount_id: bytes = b"41", parent: bytes = b"35") -> bytes:
+        """Another file system of the user's (SSHFS) mounted at the profile's folder; `parent` 40 puts it over the volume."""
+        return self.mount_row(folder, mount_id, parent, b"fuse.sshfs", b"host:/home")
+
+    @staticmethod
+    def faked_mounts(table: list):
+        """storage.mountinfo_lines reading `table` as it is at each call, so a test can change what is mounted while the
+        target starts. An OSError in it is a mount table that cannot be read (ENOMEM): a strict read raises it, a
+        lenient one reads nothing mounted, as paths.mountinfo_lines does."""
+        from nulavio_launcher.vault import storage
+
+        def lines(*, strict: bool = False) -> list[bytes]:
+            failure = next((row for row in table if isinstance(row, OSError)), None)
+            if failure is None:
+                return list(table)
+            if strict:
+                raise failure
+            return []
+
+        return mock.patch.object(storage, "mountinfo_lines", side_effect=lines)
+
     def test_a_protected_profile_is_not_locked_before_its_prefs_are_gone(self):
         """The auto-lock watcher sees the agent's engine exit and unmounts the volume under the profile's state lock.
         stop() holds that lock from before the engine exits until the temporary prefs are out of prefs.js, so the
@@ -4948,6 +6914,79 @@ class WorkspaceTest(Home):
         self.assertIn("try again", outcome[0])
         self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
 
+    ENGINE_CHANGE = 'user_pref("browser.engine.saved", true);'
+
+    def test_an_engine_started_during_the_clean_up_opens_the_profile_only_after_it(self):
+        """#842: an engine started from outside the Bridge (the browser run directly, its profile menu) between the
+        clean-up's look at the profile and its replace of prefs.js fails to take the engine's own lock, which the
+        clean-up holds, and tries again (for up to 5 s); once the clean-up is done it opens it and saves over the clean
+        file."""
+        from nulavio_launcher import paths
+        from test_profile_and_paths import engine_saves, engine_stand_in
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        (folder / ".parentlock").touch(0o600)  # as the session's engine left it
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+        real_write = paths.write_private_file
+        said = []
+
+        def write(path, data, **kw):
+            if Path(path).name == "prefs.js" and not said:
+                said.append(engine_stand_in(self, folder)[1])
+            return real_write(path, data, **kw)
+
+        with mock.patch.object(paths, "write_private_file", write):
+            ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")._remove_saved()
+        self.assertEqual(said, ["refused"])
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
+        engine, said_now = engine_stand_in(self, folder)
+        self.assertEqual(said_now, "open")
+        engine_saves(engine, self.ENGINE_CHANGE)
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS + self.ENGINE_CHANGE + "\n")
+
+    def test_an_engine_that_opened_the_profile_after_the_look_is_left_its_prefs_js(self):
+        """#842: an engine that took the profile right after the clean-up's look (found by the engine's own lock, held
+        before its `+` link is made) is left prefs.js: the clean-up writes nothing, and the engine's save stays. The
+        values stay with it until the next agent session or `nulavio run` there (R36)."""
+        from nulavio_launcher import profile
+        from test_profile_and_paths import engine_saves, engine_stand_in
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        (folder / ".parentlock").touch(0o600)
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+        real_running_pid = profile.Profile.running_pid
+        engines = []
+
+        def running_pid(prof, **kw):
+            pid = real_running_pid(prof, **kw)
+            if pid is None and not engines:
+                engines.append(engine_stand_in(self, folder))
+            return pid
+
+        with mock.patch.object(profile.Profile, "running_pid", running_pid):
+            ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")._remove_saved()
+        engine, said = engines[0]
+        self.assertEqual(said, "open")
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.ENGINE_PREFS, "written while open")
+        engine_saves(engine, self.ENGINE_CHANGE)
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.ENGINE_PREFS + self.ENGINE_CHANGE + "\n")
+
+    def test_without_the_engines_lock_the_clean_up_looks_again_before_the_replace(self):
+        """#842: no `.parentlock` to lock (none is made) or a file system that does not lock: the profile is looked
+        at again right before the replace, and one opened by then is left as it is."""
+        from nulavio_launcher import profile
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+        calls = iter([None])
+        with mock.patch.object(profile.Profile, "running_pid", lambda _self, **_: next(calls, 4242)):
+            ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")._remove_saved()
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.ENGINE_PREFS)
+        self.assertFalse((folder / ".parentlock").exists())
+
     def test_a_linked_profile_folder_shares_the_prefs_js_lock(self):
         """A profile given by a link to its folder takes the same lock as `nulavio run` on the folder itself, so the
         clean-up never puts back a copy from before that launch's change (review 3 of #826)."""
@@ -4976,6 +7015,255 @@ class WorkspaceTest(Home):
         with mock.patch.object(Workspace, "stop") as stopped:
             target.stop()
         stopped.assert_called_once()
+
+    def special_user_js(self, folder: Path, kind: str) -> Path | None:
+        """A user.js in `folder` that is not a file of the user's to read (#848): a link to a file of temporary lines
+        elsewhere (returned), a FIFO with no writer, whose plain read blocks (a cleanup opens it for writing so a reader
+        still stuck there ends), or a Unix socket, whose open fails with ENXIO."""
+        user_js = folder / "user.js"
+        if kind == "a link":
+            elsewhere = self.home / "elsewhere.js"
+            elsewhere.write_text(f'user_pref("nulavio.ai.target", "profile"); {TEMPORARY}\n', encoding="utf-8")
+            user_js.symlink_to(elsewhere)
+            return elsewhere
+        if kind == "a socket":
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(listener.close)
+            # Bound through a descriptor of its folder: a long $TMPDIR can make the whole path longer than AF_UNIX
+            # takes (as test_confine.listen, #961).
+            parent = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                listener.bind(f"/proc/self/fd/{parent}/user.js")
+            finally:
+                os.close(parent)
+            return None
+        os.mkfifo(user_js, 0o600)
+
+        def release():
+            with contextlib.suppress(OSError):
+                os.close(os.open(user_js, os.O_WRONLY | os.O_NONBLOCK))
+
+        self.addCleanup(release)
+        return None
+
+    def in_thread(self, call: Callable[[], None]) -> list[BaseException]:
+        """Runs `call` on a thread of its own and fails when it has not returned within 5 s (a read blocked on a FIFO);
+        returns what it raised."""
+        raised: list[BaseException] = []
+
+        def run():
+            try:
+                call()
+            except BaseException as exc:  # what the test looks at
+                raised.append(exc)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "blocked on user.js")
+        return raised
+
+    def assert_user_js_left(self, folder: Path, kind: str, elsewhere: Path | None) -> None:
+        user_js = folder / "user.js"
+        if kind == "a link":
+            self.assertTrue(user_js.is_symlink(), "the link was replaced")
+            self.assertIn(TEMPORARY, elsewhere.read_text(encoding="utf-8"), "the file it leads to was changed")
+        elif kind == "a socket":
+            self.assertTrue(stat.S_ISSOCK(os.lstat(user_js).st_mode), "the socket was replaced")
+        else:
+            self.assertTrue(stat.S_ISFIFO(os.lstat(user_js).st_mode), "the FIFO was replaced")
+
+    def test_the_end_of_a_session_leaves_a_user_js_that_is_a_link_or_a_fifo_and_still_cleans_prefs_js(self):
+        """#848: user.js was read by path with Path.read_text, which follows a link there and blocks on a FIFO with no
+        writer, so the end of the session never reached prefs.js and Bridge.close() never stopped the other engines. It
+        is read as prefs.js is now (paths.read_private_file: no link followed, no wait on a FIFO, the user's own file):
+        one that is not is left as it is, and prefs.js is still cleaned. A socket there, which that read refuses with
+        ENXIO, is left as it is too."""
+        for kind in ("a link", "a FIFO", "a socket"):
+            with self.subTest(kind):
+                folder = self.home / "profiles" / kind.replace(" ", "-")
+                folder.mkdir(parents=True)
+                elsewhere = self.special_user_js(folder, kind)
+                (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+                target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+                target.wrote_prefs = True  # its lines went in, and the user.js became this during the session
+                with mock.patch.object(Workspace, "stop"):
+                    self.assertEqual(self.in_thread(target.stop), [])
+                self.assert_user_js_left(folder, kind, elsewhere)
+                self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
+
+    def test_a_start_is_refused_with_a_user_js_that_is_not_a_file_of_the_users(self):
+        """#848: before the temporary lines are written, a user.js that is a link, a FIFO, a socket or a file the user
+        cannot read or does not own is left as it is and the start is refused (`profile-unsafe-file`), never followed,
+        waited on or replaced; what an earlier session left in prefs.js is cleaned all the same. A socket made the read
+        raise a plain OSError (ENXIO), which reached the agent as a failed start naming the profile's path."""
+        from nulavio_launcher import paths
+        from nulavio_launcher.ai.workspace import TargetError
+
+        real_read = paths.read_private_file
+        special = ("a link", "a FIFO", "a socket")
+        for kind in (*special, "not the user's", "not readable"):
+            with self.subTest(kind):
+                folder = self.home / "profiles" / kind.replace(" ", "-").replace("'", "")
+                folder.mkdir(parents=True)
+                elsewhere = self.special_user_js(folder, kind) if kind in special else None
+                if kind not in special:
+                    (folder / "user.js").write_text('user_pref("browser.startup.page", 3);\n', encoding="utf-8")
+                failure = {
+                    "not the user's": paths.UnsafePathError("not owned by the current user"),
+                    "not readable": PermissionError(errno.EACCES, os.strerror(errno.EACCES)),
+                }.get(kind)
+
+                def read(path, failure=failure):
+                    if failure is not None and Path(path).name == "user.js":
+                        raise failure
+                    return real_read(path)
+
+                (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+                target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+                with mock.patch.object(paths, "read_private_file", read):
+                    raised = self.in_thread(target._write_prefs)
+                self.assertEqual([getattr(exc, "code", exc) for exc in raised], ["profile-unsafe-file"])
+                self.assertIsInstance(raised[0], TargetError)
+                self.assertFalse(target.wrote_prefs)
+                if kind in special:
+                    self.assert_user_js_left(folder, kind, elsewhere)
+                else:
+                    self.assertEqual((folder / "user.js").read_text(encoding="utf-8"), 'user_pref("browser.startup.page", 3);\n')
+                self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
+
+    def test_an_agent_is_told_why_a_profile_with_a_linked_user_js_does_not_open(self):
+        """#848: the agent's call says why in the Bridge's words, naming the profile and no path, and no engine starts:
+        for a user.js that is a link, a socket (a plain OSError before, which reached the agent with the profile's
+        path), or a file of the user's that the user cannot read (mode 000, PermissionError: the words said "not the
+        user's" of it)."""
+        from nulavio_launcher import engine, paths
+        from nulavio_launcher.ai import workspace
+
+        real_read = paths.read_private_file
+
+        def read(path):
+            if Path(path).name == "user.js" and stat.S_IMODE(os.lstat(path).st_mode) == 0:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))  # as for anyone but root
+            return real_read(path)
+
+        nulavio = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+        for kind in ("a link", "a socket", "not readable"):
+            with self.subTest(kind):
+                folder = self.home / "profiles" / kind.replace(" ", "-")
+                folder.mkdir(parents=True)
+                if kind == "not readable":
+                    elsewhere = None
+                    (folder / "user.js").write_text('user_pref("browser.startup.page", 3);\n', encoding="utf-8")
+                    (folder / "user.js").chmod(0)
+                else:
+                    elsewhere = self.special_user_js(folder, kind)
+                bridge = self.protected_bridge(folder)
+                with (
+                    mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                    mock.patch.object(workspace.engine_mod, "check_supported"),
+                    mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                    mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+                    mock.patch.object(paths, "read_private_file", read),
+                ):
+                    result = bridge.call("tab_new", {"profile": "Trabalho"})
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertIn(self.BRIDGE_REFUSALS["profile-unsafe-file"], text)
+                self.assertNotIn(str(self.home), text)
+                popen.assert_not_called()
+                self.assertNotIn("Trabalho", bridge.profiles)
+                if kind == "not readable":
+                    self.assertEqual(stat.S_IMODE(os.lstat(folder / "user.js").st_mode), 0, "the file was replaced")
+                else:
+                    self.assert_user_js_left(folder, kind, elsewhere)
+
+    def test_a_protected_profile_given_by_a_link_is_checked_as_its_folder(self):
+        """#702: the target kept the path as given, and its Vault was looked for beside it (`<link>.vault`): a link to
+        a protected profile read as an unprotected one, so check() did not look at the mount table (a locked profile
+        passed) and _held() took no state lock. The folder is resolved once, when the target is made, and the Vault,
+        the mount table, the state lock, the engine lock and the engine's --profile all go by the folder itself: a
+        profile and a link to it get the same answers."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai.workspace import TargetError
+        from nulavio_launcher.vault.storage import StorageError
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        box = self.protected(folder)
+        link = self.home / "work-link"
+        link.symlink_to(folder)
+        chain = self.home / "work-chain"
+        chain.symlink_to(link)
+        for given in (folder, link, chain):
+            with self.subTest(given=given.name):
+                target = ProfileTarget("ag-1", "Trabalho", given, downloads_dir=self.home / "dl",
+                                       engine=engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio"))  # fmt: skip
+                self.assertEqual(target.profile_dir, folder.resolve())
+                self.assertEqual(target.granted, str(given))  # what the grant says, for _sync_profiles
+                with self.faked_mounts([]), self.assertRaises(TargetError) as refused:
+                    target.check()
+                self.assertEqual(refused.exception.code, "profile-locked")
+                with self.faked_mounts([self.volume_row(folder)]):
+                    target.check()  # its volume alone at the folder: open
+                with target._held(), self.assertRaises(StorageError) as held, box._state_lock(wait=0):
+                    self.fail("the state lock was not taken")
+                self.assertEqual(held.exception.code, "busy")
+                self.assertIn(str(folder.resolve()), target.command())
+        self.assertEqual(list(folder.iterdir()), [])  # nothing was written into the locked folder
+
+    def test_a_profile_folder_that_cannot_be_resolved_is_refused_before_anything_is_written(self):
+        """#702: the folder is resolved strictly, as `nulavio run`'s looks resolve it (#1050): a link loop there is
+        `profile-unchecked` on every Python (storage.resolved_folder, #1109), a folder that is gone `profile-missing`.
+        Making the target never raises; its start is refused before the profile is written or an engine starts, and
+        stop() still runs."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+        from nulavio_launcher.ai.workspace import TargetError
+
+        loop = self.home / "loop"
+        loop.symlink_to(loop)
+        cases = {"profile-unchecked": loop, "profile-missing": self.home / "gone"}
+        for code, given in cases.items():
+            with self.subTest(code):
+                target = ProfileTarget("ag-1", "Trabalho", given, downloads_dir=self.home / "dl",
+                                       engine=engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio"))  # fmt: skip
+                with self.assertRaises(TargetError) as refused:
+                    target.check()
+                self.assertEqual(refused.exception.code, code)
+                with (
+                    mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                    mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")),
+                    mock.patch.object(ProfileTarget, "_write_prefs", side_effect=AssertionError("written")),
+                    self.assertRaises(TargetError) as refused,
+                ):
+                    target.start()
+                self.assertEqual(refused.exception.code, code)
+                with mock.patch.object(Workspace, "stop") as stopped:
+                    target.stop()
+                stopped.assert_called_once()
+
+    def test_a_profile_granted_by_a_link_stays_open_while_its_grant_is_unchanged(self):
+        """#702: a target's folder is resolved, and the registry keeps the path the grant was made with (Settings
+        matches its boxes by it): the profile stays open while that path is the grant's, and closes when the grant
+        names another one."""
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        link = self.home / "work-link"
+        link.symlink_to(folder)
+        bridge = self.protected_bridge(link)
+        agent_id = bridge.agent_id
+        self.assertEqual(registry.get(agent_id)["profiles"], [{"label": "Trabalho", "path": str(link)}])
+        target = ProfileTarget(agent_id, "Trabalho", link, downloads_dir=self.home / "dl")
+        bridge.profiles["Trabalho"] = target
+        with mock.patch.object(ProfileTarget, "stop") as stopped:
+            bridge._sync_profiles()
+            self.assertIs(bridge.profiles.get("Trabalho"), target)
+            stopped.assert_not_called()
+            registry.set_profiles(agent_id, [{"label": "Trabalho", "path": str(folder)}])  # the folder, now by itself
+            bridge._sync_profiles()
+            self.assertNotIn("Trabalho", bridge.profiles)
+            stopped.assert_called_once()
 
     def test_the_bridge_drives_only_the_nulavio_build(self):
         # The band and lock of an agent's window, the forms guard and Nulavio's pages refusing permission requests
@@ -5049,11 +7337,1570 @@ class WorkspaceTest(Home):
         ):
             Workspace("ag-4", engine=firefox, headless=True).start()
 
+    def test_closed_profile_leaves_live_tabs_and_can_be_reopened(self):
+        from nulavio_launcher.ai import workspace
+
+        agent, _ = registry.add("profiles", "other", "autonomous")
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        user_pref = 'user_pref("browser.startup.page", 3);\n'
+        (folder / "user.js").write_text(user_pref)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        registry.grant(agent["id"], "multiple_profiles", "allow")
+        registry.grant(agent["id"], "authenticated_sessions", "ask")
+        approver = Approve("once")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
+        live = mock.Mock()
+        live.command.return_value = {
+            "contexts": [{"context": "live", "url": "about:blank"}],
+            "script": "guard",
+            "intercept": "network",
+        }
+        bridge.workspace = mock.Mock(bidi=live, process=None, downloads_dir=self.home / "downloads")
+        bridge.workspace.start.return_value = live
+        self.addCleanup(bridge.close)
+        targets = []
+
+        def start(target, timeout=60.0):
+            if target.bidi is not None:
+                return target.bidi
+            targets.append(target)
+            tab = f"work-{len(targets)}"
+            target._write_prefs()
+            (folder / GUARD_READY).touch()
+            target.process = mock.Mock(**{"poll.return_value": None, "wait.return_value": 0})
+            target.bidi = mock.Mock(disconnected=False)
+
+            def command(method, params, **kwargs):
+                if target.process.poll() is not None or target.bidi.disconnected:
+                    raise bidi_mod.BidiError("disconnected")
+                if method == "browsingContext.create":
+                    return {"context": tab}
+                if method == "browsingContext.getTree":
+                    return {"contexts": [{"context": tab, "url": "about:blank"}]}
+                return {"script": "guard", "intercept": "network"}
+
+            target.bidi.command.side_effect = command
+            return target.bidi
+
+        open_args = {"profile": "Trabalho"}
+        with mock.patch.object(workspace.Workspace, "start", start):
+            before = bridge.call("tab_new", open_args)
+            self.assertFalse(before["isError"], before)
+            old = targets[0]
+            old_bidi = old.bidi
+            bridge.elements["work-1"] = {"e1": "old"}
+            (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+            old.process.poll.return_value = 0  # the last window closed normally
+
+            listed = bridge.call("tabs_list", {})
+            self.assertFalse(listed["isError"], listed)
+            self.assertEqual([t["tab"] for t in listed["structuredContent"]["tabs"]], ["live"])
+            self.assertNotIn("work-1", bridge.owner)
+            self.assertNotIn("work-1", bridge.elements)
+            self.assertNotIn("Trabalho", bridge._downloads_mode)
+            old_bidi.ws.close.assert_called_once()
+            self.assertEqual((folder / "user.js").read_text(), user_pref)
+            self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+            self.assertFalse((folder / GUARD_READY).exists())
+            profiles = bridge.call("profiles_list", {})["structuredContent"]["profiles"]
+            self.assertIn({"profile": "Trabalho", "open": False}, profiles)
+
+            with mock.patch.object(ProfileTarget, "check", autospec=True, side_effect=ProfileTarget.check) as check:
+                reopened = bridge.call("tab_new", open_args)
+                self.assertFalse(reopened["isError"], reopened)
+                self.assertEqual(reopened["structuredContent"]["tab"], "work-2")
+                check.assert_called_once_with(targets[1])
+
+            # The reader can report the end of the connection before poll reports that the process exited.
+            targets[1].bidi.disconnected = True
+            reopened = bridge.call("tab_new", open_args)
+            self.assertFalse(reopened["isError"], reopened)
+            self.assertEqual(reopened["structuredContent"]["tab"], "work-3")
+            self.assertEqual(approver.asked, [("authenticated_sessions", None)] * 3)
+
+            # If the connection ends during getTree, the list still returns the other engine's tabs.
+            connection = targets[2].bidi
+            command = connection.command.side_effect
+
+            def disconnect_during_tree(method, params, **kwargs):
+                if method == "browsingContext.getTree":
+                    connection.disconnected = True
+                return command(method, params, **kwargs)
+
+            connection.command.side_effect = disconnect_during_tree
+            listed = bridge.call("tabs_list", {})
+            self.assertFalse(listed["isError"], listed)
+            self.assertEqual([t["tab"] for t in listed["structuredContent"]["tabs"]], ["live"])
+            self.assertNotIn("Trabalho", bridge.profiles)
+
+        local_file = bridge._local_file
+        bridge.close()
+        self.assertFalse(local_file.exists())
+        self.assertEqual((folder / "user.js").read_text(), user_pref)
+        self.assertFalse((folder / GUARD_READY).exists())
+
+    def test_profile_engine_that_exits_during_start_cleans_up(self):
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl",
+                               engine=engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio"))  # fmt: skip
+        self.addCleanup(target.stop)
+        exited = mock.Mock(returncode=1, **{"poll.return_value": 1, "wait.return_value": 1})
+
+        def popen(*args, **kwargs):
+            (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+            (folder / GUARD_READY).touch()
+            return exited
+
+        with (
+            mock.patch.object(engine, "require_nulavio"),
+            mock.patch.object(workspace.subprocess, "Popen", side_effect=popen),
+            self.assertRaisesRegex(workspace.WorkspaceError, "engine exited with 1"),
+        ):
+            target.start()
+        self.assertIsNone(target.process)
+        self.assertFalse((folder / "user.js").exists())
+        self.assertFalse((folder / GUARD_READY).exists())
+        self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+
+    def test_a_failed_start_in_a_protected_profile_cleans_up_before_the_lock_goes(self):
+        """#640: a profile engine that exits during its start leaves no temporary prefs, and in a protected profile
+        they go while start() still holds the state lock, so the Vault's auto-lock cannot lock the volume first."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+        from nulavio_launcher.vault.storage import Container, StorageError
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        box = self.protected(folder)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl",
+                               engine=engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio"))  # fmt: skip
+        self.addCleanup(target.stop)
+        exited = mock.Mock(returncode=1, **{"poll.return_value": 1, "wait.return_value": 1})
+
+        def popen(*args, **kwargs):
+            (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+            return exited
+
+        watcher: list[str] = []
+        remove_saved = ProfileTarget._remove_saved
+        state_lock = Container._state_lock
+        taken: list[float | None] = []
+
+        def watched(this):
+            try:
+                with state_lock(box, wait=0):  # the watcher, at any moment the profile is cleaned
+                    watcher.append("could lock")
+            except StorageError as exc:
+                watcher.append(exc.code)
+            remove_saved(this)
+
+        def counted(this, *args, **kwargs):
+            taken.append(kwargs.get("wait"))
+            return state_lock(this, *args, **kwargs)
+
+        with (
+            mock.patch.object(engine, "require_nulavio"),
+            self.faked_mounts([self.volume_row(folder)]),  # open: its volume alone at its folder (#1041)
+            mock.patch.object(Container, "_state_lock", counted),
+            mock.patch.object(workspace.subprocess, "Popen", side_effect=popen),
+            mock.patch.object(ProfileTarget, "_remove_saved", watched),
+            self.assertRaisesRegex(workspace.WorkspaceError, "engine exited with 1"),
+        ):
+            target.start()
+        self.assertEqual(watcher, ["busy", "busy"])  # the clean-up before the engine starts, and the one after it failed
+        self.assertEqual(len(taken), 1)  # taken once: never let go between the failed start and its clean-up
+        self.assertFalse((folder / "user.js").exists())
+        self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+        with box._state_lock(wait=0):
+            pass  # released once the start has failed
+
+    def end_cleans_up_while_a_start_holds_the_lock(self, during_start: Callable[[ProfileTarget], None] = lambda _t: None):
+        """#1333: a start holds a protected profile's state lock on the call's thread (`_held`, from check() until it
+        gives up) when the end of the session stops the target on the server's thread, and the end's clean-up then
+        meets the start leaving: `during_start` runs on the start's thread once the clean-up is under way, as the start
+        that gave up would stop the target itself. The auto-lock watcher looks at the lock while the lines are removed;
+        returns what it found."""
+        from nulavio_launcher.vault.storage import StorageError
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        box = self.protected(folder)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        target._write_prefs()
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+        holding, leave, left, cleaning = (threading.Event() for _ in range(4))
+        watcher: list[str] = []
+        remove_saved = ProfileTarget._remove_saved
+
+        def start():
+            with target._held():
+                holding.set()
+                leave.wait(5)
+                during_start(target)
+            left.set()
+
+        def watched(this):
+            cleaning.set()
+            left.wait(1)  # the start leaves while the lines are removed (at once, before #1333)
+            try:
+                with box._state_lock(wait=0):  # the watcher, which sees no engine and would lock the volume
+                    watcher.append("could lock")
+            except StorageError as exc:
+                watcher.append(exc.code)
+            remove_saved(this)
+
+        worker = threading.Thread(target=start, daemon=True)
+        ender = threading.Thread(target=target.stop, daemon=True)
+        with mock.patch.object(Workspace, "stop"), mock.patch.object(ProfileTarget, "_remove_saved", watched):
+            worker.start()
+            self.assertTrue(holding.wait(5))
+            ender.start()
+            self.assertTrue(cleaning.wait(5))
+            leave.set()
+            ender.join(5)
+            worker.join(5)
+        self.assertFalse(ender.is_alive() or worker.is_alive(), "the end and the start wait for each other")
+        self.assertFalse((folder / "user.js").exists())
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
+        with box._state_lock(wait=0):
+            pass  # released once both are over
+        return watcher
+
+    def test_the_ends_clean_up_on_another_thread_keeps_the_lock_a_start_holds(self):
+        """#1333: the end's clean-up ran under the start's lock without taking it (`holding` was shared by the
+        threads), and the start could leave and let the lock go while the lines were still being removed, so the
+        auto-lock could lock the volume mid clean-up. The lock now goes only once that clean-up is over."""
+        self.assertEqual(self.end_cleans_up_while_a_start_holds_the_lock(), ["busy"])
+
+    def test_a_start_that_gave_up_stops_while_the_end_cleans_up_on_another_thread(self):
+        """#1333: the start that gave up stops the target itself under the lock it holds while the end cleans up on
+        the server's thread: it waits for that stop (one at a time), which already took the lines out, and neither
+        thread waits for the other to let go of the lock."""
+        self.assertEqual(self.end_cleans_up_while_a_start_holds_the_lock(lambda target: target.stop()), ["busy"])
+
+    def test_a_start_that_meets_the_ends_stop_on_another_thread_gives_up(self):
+        """#1333: the other way round, the end's stop holds the lock when a start comes on another thread. The start no
+        longer runs under that hold: it waits for the stop, and gives up once the stop has closed the target, without
+        waiting out the lock."""
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        self.protected(folder)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        stopping, done = threading.Event(), threading.Event()
+
+        def engine_stops():
+            target._closed = True  # as Workspace.stop marks it first
+            stopping.set()
+            done.wait(5)
+
+        ender = threading.Thread(target=target.stop, daemon=True)
+        with mock.patch.object(Workspace, "stop", side_effect=engine_stops):
+            ender.start()
+            self.assertTrue(stopping.wait(5))
+            began = time.monotonic()
+            with self.assertRaises(bidi_mod.Cancelled), target._held():
+                self.fail("the start ran under the stop's hold")
+            self.assertLess(time.monotonic() - began, 5)
+            done.set()
+            ender.join(5)
+        self.assertFalse(ender.is_alive())
+
+    def test_a_start_that_times_out_while_the_end_stops_the_target_cleans_up_once(self):
+        """#1031: a profile's engine slow to open its endpoint, the agent's client gone meanwhile: the end's stop
+        (Bridge.end's close() on the server's thread) waits for the engine to exit, and the start's deadline falls
+        inside that wait. The start's own clean-up waits for that stop (stop_engine's lock, the target's `_stopping`)
+        and does not stop the profile a second time: what another bridge wrote in the profile after the first clean-up
+        stays. The end comes between the start's look at the end of the session and its next poll, so that poll comes
+        after the end took `self.process`: the start's loop polls the process it launched, never `self.process`, so it
+        raises no AttributeError (a poll of `self.process` there makes this test fail). A guard: it passes on main since
+        #1229 and #1331, which fixed this in the code."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl",
+                               engine=engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio"))  # fmt: skip
+        timeout = 1.0
+        ender = threading.Thread(target=target.stop, daemon=True)
+        in_wait, start_cleaning, launched, ending, passed = (threading.Event() for _ in range(5))
+        # The start's clock: it stands still until the end's stop waits for the engine, then is past the deadline, so
+        # however slow the machine, the end comes inside the start's loop and the deadline passes during that wait.
+        clock = SimpleNamespace(monotonic=lambda: timeout + 1.0 if passed.is_set() else 0.0, sleep=time.sleep)
+        polled: list[object] = []  # the target's `process` at each poll of the start's loop
+
+        class SlowEngine:
+            """The profile's engine, which never opens its endpoint and exits once the start is in its clean-up."""
+
+            pid = -1
+            returncode = None
+
+            def poll(self):
+                polled.append(target.process)
+                return self.returncode
+
+            def wait(self, timeout=None):
+                if self.returncode is None:
+                    in_wait.set()
+                    start_cleaning.wait(5)  # the start reached its own clean-up meanwhile
+                    self.returncode = 0
+                return self.returncode
+
+        def popen(*args, **kwargs):
+            (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+            launched.set()
+            return SlowEngine()
+
+        give_up = ProfileTarget._give_up_if_called_off
+
+        def giving_up(this):
+            give_up(this)
+            if this is target and polled and not ending.is_set():
+                # The loop's look at the end of the session, after its first poll: the session still lasts. The agent's
+                # client goes away right after it: the end stops the target and takes its engine.
+                ending.set()
+                ender.start()
+                assert in_wait.wait(5), "the end's stop never waited for the engine"
+                passed.set()  # the start's deadline passes while that stop waits
+
+        stop_engine = ProfileTarget.stop_engine
+
+        def stopping_engine(this, *args, **kwargs):
+            if threading.current_thread() is not ender:
+                start_cleaning.set()
+            return stop_engine(this, *args, **kwargs)
+
+        removals: list[str] = []
+        remove_temporary = ProfileTarget._remove_temporary
+
+        def removing(this):
+            remove_temporary(this)
+            if this is target and launched.is_set():
+                removals.append(threading.current_thread().name)
+                # Another bridge opens the same (unprotected) profile between the two stops of #1031.
+                ProfileTarget("ag-2", "Trabalho", folder, downloads_dir=self.home / "dl")._write_prefs()
+                (folder / GUARD_READY).touch()
+
+        with (
+            mock.patch.object(engine, "require_nulavio"),
+            mock.patch.object(workspace.subprocess, "Popen", side_effect=popen),
+            mock.patch.object(workspace.os, "killpg") as killpg,
+            mock.patch.object(ProfileTarget, "stop_engine", stopping_engine),
+            mock.patch.object(ProfileTarget, "_remove_temporary", removing),
+            mock.patch.object(ProfileTarget, "_give_up_if_called_off", giving_up),
+            mock.patch.object(workspace, "time", clock),
+        ):
+            with self.assertRaises((bidi_mod.Cancelled, workspace.WorkspaceError)) as raised:
+                target.start(timeout=timeout)
+            ender.join(5)  # the end's clean-up may still be under way once the start has given up
+        self.assertFalse(ender.is_alive(), "the end's stop and the start's clean-up wait for each other")
+        self.assertTrue(ending.is_set())
+        # Polled once before the end took the engine and once after: the second poll is the one #1031's AttributeError
+        # came from.
+        self.assertEqual([process is None for process in polled], [False, True])
+        self.assertNotIsInstance(raised.exception.__context__, AttributeError)
+        self.assertIn("did not start", str(raised.exception.__cause__ or raised.exception))  # the deadline's path
+        killpg.assert_not_called()  # the engine exited inside the end's wait
+        self.assertEqual(removals, [ender.name])  # once, by the end's stop
+        self.assertTrue(start_cleaning.is_set())
+        self.assertIsNone(target.process)
+        user_js = (folder / "user.js").read_text(encoding="utf-8")
+        self.assertEqual(user_js.count(TEMPORARY), 4)
+        self.assertIn(f'"ag-2:{os.getpid()}"', user_js)  # the other bridge's lines stay
+        self.assertTrue((folder / GUARD_READY).exists())
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
+
+    def test_a_protected_profile_reads_as_open_only_with_its_volume_at_its_folder(self):
+        """#1041: check() asked only whether anything was mounted at the profile's folder P, so another file system there
+        (SSHFS, say), alone or over the volume, read as an open profile and the agent's engine started on it. It goes by
+        the mount table's type field now, as `nulavio run` does (#984): no gocryptfs volume at P is a locked profile,
+        another file system there, alone, over or under the volume, is refused with its own code, and a mount table
+        that cannot be read is refused too, never read as nothing mounted. Nothing is written into the folder."""
+        from nulavio_launcher.ai.workspace import TargetError
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        self.protected(folder)
+        enomem = OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+        cases = {
+            "nothing mounted": ([], "profile-locked"),
+            "another file system alone": ([self.sshfs_row(folder)], "profile-other-mount"),
+            "another file system over the volume": ([self.volume_row(folder), self.sshfs_row(folder, parent=b"40")],
+                                                    "profile-other-mount"),
+            "the volume over another file system": ([self.sshfs_row(folder), self.volume_row(folder, b"42", b"41")],
+                                                    "profile-other-mount"),
+            "a mount table that cannot be read": ([enomem], "profile-unchecked"),
+        }  # fmt: skip
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        for case, (table, code) in cases.items():
+            with self.subTest(case), self.faked_mounts(table), self.assertRaises(TargetError) as refused:
+                target.check()
+            self.assertEqual(refused.exception.code, code, case)
+            self.assertEqual(list(folder.iterdir()), [], case)
+        with self.faked_mounts([self.volume_row(folder)]):
+            target.check()  # its volume alone: open
+        plain = self.home / "profiles" / "plain"
+        plain.mkdir()
+        with self.faked_mounts([self.sshfs_row(plain)]):
+            # A profile with no Vault beside it is not one the Vault protects: a file system of the user's there is
+            # the user's choice, as for `nulavio run`.
+            ProfileTarget("ag-1", "Plain", plain, downloads_dir=self.home / "dl").check()
+
+    def foreign_volume_rows(self, folder: Path) -> dict[str, list[bytes]]:
+        """A gocryptfs volume at the profile's folder that is not served from its own `<name>.vault/cipher`: another
+        encrypted folder's alone, another profile's, a folder beside the cipher, and another folder's over the
+        profile's own (as test_vault_storage's _foreign_volumes for #801)."""
+        root = folder.with_name(folder.name + ".vault")
+
+        def row(source: Path, mount_id: bytes = b"40", parent: bytes = b"35") -> bytes:
+            return self.mount_row(folder, mount_id, parent, b"fuse.gocryptfs", os.fsencode(str(source)).replace(b" ", b"\\040"))
+
+        elsewhere = self.home / "else where" / "cipher"
+        return {
+            "another encrypted folder": [row(elsewhere)],
+            "another profile's": [row(root.with_name("other.vault") / "cipher")],
+            "a folder beside the cipher": [row(root / "cipher-copy")],
+            "another folder's over the profile's own": [self.volume_row(folder), row(elsewhere, b"41", b"40")],
+        }
+
+    def test_a_protected_profile_with_another_folders_volume_at_its_folder_is_not_open(self):
+        """#1438, after #801: check() and the last look before the engine starts went by the mount table's type alone,
+        so a gocryptfs volume of another encrypted folder alone at the profile's folder read as the open profile and
+        the agent's engine wrote into that folder's volume. By the rule an unlock goes by, only the profile's own
+        volume (served from its `<name>.vault/cipher`) is the open profile; anything else is refused as another mount
+        (`profile-other-mount`), and nothing is written into the folder."""
+        from nulavio_launcher.ai.workspace import TargetError
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        self.protected(folder)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        for case, table in self.foreign_volume_rows(folder).items():
+            with self.subTest(case), self.faked_mounts(table), self.assertRaises(TargetError) as refused:
+                target.check()
+            self.assertEqual(refused.exception.code, "profile-other-mount", case)
+            self.assertEqual(list(folder.iterdir()), [], case)
+        # The last look too: the profile's own volume when check() looked, another folder's in its place right before
+        # the engine would start.
+        table = [self.volume_row(folder)]
+        with self.faked_mounts(table):
+            target.check()
+            for case, rows in self.foreign_volume_rows(folder).items():
+                table[:] = rows
+                with self.subTest(f"last look: {case}"), self.assertRaises(TargetError) as refused:
+                    target._before_launch()
+                self.assertEqual(refused.exception.code, "profile-other-mount", case)
+        under = self.foreign_volume_rows(folder)["another encrypted folder"][0]
+        with self.faked_mounts([under, self.volume_row(folder, b"41", b"40")]):
+            target.check()  # the profile's own volume visible over another folder's: open, as for an unlock
+            target._before_launch()
+
+    def test_an_agent_is_refused_a_protected_profile_with_another_folders_volume_at_its_folder(self):
+        """#1438: the agent's call says why in the Bridge's words, naming the profile and no path, and no engine starts."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        self.protected(folder)
+        bridge = self.protected_bridge(folder)
+        nulavio = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+        for case, table in self.foreign_volume_rows(folder).items():
+            with (
+                self.subTest(case),
+                self.faked_mounts(table),
+                mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                mock.patch.object(workspace.engine_mod, "check_supported"),
+                mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+            ):
+                result = bridge.call("tab_new", {"profile": "Trabalho"})
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertIn(self.BRIDGE_REFUSALS["profile-other-mount"], text)
+                self.assertNotIn(str(self.home), text)
+                popen.assert_not_called()
+                self.assertNotIn("Trabalho", bridge.profiles)
+                self.assertEqual(list(folder.iterdir()), [])
+
+    def protected_bridge(self, folder: Path):
+        """A Bridge whose agent may use the protected profile "Trabalho" at `folder` without asking."""
+        agent, _ = registry.add("profiles", "other", "autonomous")
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        registry.grant(agent["id"], "multiple_profiles", "allow")
+        registry.grant(agent["id"], "authenticated_sessions", "allow")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        self.addCleanup(bridge.close)
+        return bridge
+
+    BRIDGE_REFUSALS: ClassVar[dict[str, str]] = {
+        "profile-locked": "the profile Trabalho is locked: only the user can unlock it; agents never get keys",
+        "profile-migrating": "the profile Trabalho is being protected or has an unfinished protection; nothing was started",
+        "profile-other-mount": "another file system is mounted at the folder of the profile Trabalho; nothing was started",
+        "profile-unchecked": "the folder of the profile Trabalho could not be checked; nothing was started",
+        "profile-unsafe-file": (
+            "the profile Trabalho has a user.js that is a link, a special file, not the user's or not readable;"
+            " nothing was started"
+        ),
+    }
+
+    def test_an_agent_is_refused_a_protected_profile_with_another_file_system_at_its_folder(self):
+        """#1041: the agent's call says why in the Bridge's words, naming the profile and no path, and no engine starts."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        self.protected(folder)
+        bridge = self.protected_bridge(folder)
+        nulavio = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+        enomem = OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+        cases = {
+            "profile-other-mount": [self.sshfs_row(folder)],
+            "profile-locked": [],
+            "profile-unchecked": [enomem],
+        }
+        for code, table in cases.items():
+            with (
+                self.subTest(code),
+                self.faked_mounts(table),
+                mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                mock.patch.object(workspace.engine_mod, "check_supported"),
+                mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+            ):
+                result = bridge.call("tab_new", {"profile": "Trabalho"})
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertIn(self.BRIDGE_REFUSALS[code], text)
+                self.assertNotIn(str(self.home), text)
+                popen.assert_not_called()
+                self.assertNotIn("Trabalho", bridge.profiles)
+                self.assertEqual(list(folder.iterdir()), [])
+
+    def test_an_agent_is_refused_a_profile_with_a_staging_entry_beside_it(self):
+        """#1471: while a protection is copying (volume mounted at P, P.plaintext-migrating beside it) or stopped
+        mid-copy, an agent session must refuse the profile (profile-migrating) without writing prefs or starting an
+        engine — both at check() (protected or plain, folder or symlink) and if staging appears before _before_launch()."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        nulavio = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+
+        for kind in ("protected-folder", "plain-folder", "protected-symlink"):
+            with self.subTest(kind):
+                folder = self.home / "profiles" / f"work-{kind}"
+                folder.mkdir(parents=True)
+                if kind.startswith("protected"):
+                    self.protected(folder)
+                staging = folder.with_name(f"{folder.name}.plaintext-migrating")
+                if kind.endswith("symlink"):
+                    staging.symlink_to(self.home / "nowhere")
+                else:
+                    staging.mkdir()
+                bridge = self.protected_bridge(folder)
+                table = [self.volume_row(folder)] if kind.startswith("protected") else []
+                with (
+                    self.faked_mounts(table),
+                    mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                    mock.patch.object(workspace.engine_mod, "check_supported"),
+                    mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                    mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+                ):
+                    result = bridge.call("tab_new", {"profile": "Trabalho"})
+                    self.assertTrue(result["isError"], result)
+                    text = result["content"][0]["text"]
+                    self.assertIn(self.BRIDGE_REFUSALS["profile-migrating"], text)
+                    self.assertNotIn(str(self.home), text)
+                    popen.assert_not_called()
+                    self.assertNotIn("Trabalho", bridge.profiles)
+                    self.assertEqual(list(folder.iterdir()), [])
+
+        with self.subTest("migration-lock-held"):
+            from nulavio_launcher.vault import storage
+
+            folder = self.home / "profiles" / "work-locked-migration"
+            folder.mkdir(parents=True)
+            bridge = self.protected_bridge(folder)
+            fd = storage._migration_lock(folder, wait=False)
+            self.assertIsNotNone(fd)
+            try:
+                with (
+                    self.faked_mounts([]),
+                    mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                    mock.patch.object(workspace.engine_mod, "check_supported"),
+                    mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                    mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+                ):
+                    result = bridge.call("tab_new", {"profile": "Trabalho"})
+                    self.assertTrue(result["isError"], result)
+                    self.assertIn(self.BRIDGE_REFUSALS["profile-migrating"], result["content"][0]["text"])
+                    popen.assert_not_called()
+                    self.assertNotIn("Trabalho", bridge.profiles)
+                    self.assertEqual(list(folder.iterdir()), [])
+            finally:
+                storage._release(folder, fd)
+
+        with self.subTest("migration-lock-held-across-write-prefs-and-rollback"):
+            from nulavio_launcher.vault import storage
+
+            folder = self.home / "profiles" / "work-mid-start"
+            folder.mkdir(parents=True)
+            staging = folder.with_name(f"{folder.name}.plaintext-migrating")
+            bridge = self.protected_bridge(folder)
+            write_prefs = ProfileTarget._write_prefs
+            observed_lock = []
+
+            def written(this):
+                write_prefs(this)
+                # While _write_prefs -> _before_launch runs, encrypt_existing cannot acquire the migration lock to rename P.
+                observed_lock.append(storage._migration_lock(folder, wait=False))
+                staging.mkdir()  # even if a staging entry appeared, _before_launch refuses and stop() cleans user.js
+
+            with (
+                self.faked_mounts([]),
+                mock.patch.object(ProfileTarget, "_write_prefs", written),
+                mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                mock.patch.object(workspace.engine_mod, "check_supported"),
+                mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+            ):
+                result = bridge.call("tab_new", {"profile": "Trabalho"})
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertIn(self.BRIDGE_REFUSALS["profile-migrating"], text)
+                popen.assert_not_called()
+                self.assertNotIn("Trabalho", bridge.profiles)
+                self.assertEqual(observed_lock, [None])
+                # Temporary user.js lines were rolled back and the migration lock file was released.
+                self.assertFalse((folder / "user.js").exists())
+                self.assertFalse(folder.with_name(f"{folder.name}.migrating.lock").exists())
+
+    def test_a_protected_profile_is_looked_at_again_right_before_its_engine_starts(self):
+        """#1041, as #1013 for `nulavio run`: check() looks at P before the temporary prefs are written, and the engine
+        is handed P as a path. Another file system mounted over the volume in between (SSHFS, say), the volume gone
+        (unmounted by hand, say: the watcher locks under the state lock the start holds), or a mount table that cannot be read at
+        that moment: the start is refused as check() refuses it, right before the engine would have started, and lets
+        go of the profile's state lock. Its clean-up goes by path, as for any failed start: with a cover at P it is the
+        cover's user.js it reads, and the lines left in the volume under it go at the next agent session (R36)."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        box = self.protected(folder)
+        bridge = self.protected_bridge(folder)
+        nulavio = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+        enomem = OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+        volume = self.volume_row(folder)
+        cases = {
+            "profile-other-mount": [volume, self.sshfs_row(folder, parent=b"40")],
+            "profile-locked": [],
+            "profile-unchecked": [enomem],
+        }
+        write_prefs = ProfileTarget._write_prefs
+        for code, meanwhile in cases.items():
+            table = [volume]
+
+            def written(this, meanwhile=meanwhile, table=table):
+                write_prefs(this)
+                table[:] = meanwhile  # mounted, unmounted or unreadable once the profile is prepared
+
+            with (
+                self.subTest(code),
+                self.faked_mounts(table),
+                mock.patch.object(ProfileTarget, "_write_prefs", written),
+                mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                mock.patch.object(workspace.engine_mod, "check_supported"),
+                mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+            ):
+                result = bridge.call("tab_new", {"profile": "Trabalho"})
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertIn(self.BRIDGE_REFUSALS[code], text)
+                self.assertNotIn(str(self.home), text)
+                popen.assert_not_called()
+                self.assertNotIn("Trabalho", bridge.profiles)
+                self.assertFalse((folder / "user.js").exists())  # the failed start's clean-up, by path
+            with box._state_lock(wait=0):
+                pass  # let go once the start was refused
+
+    def test_a_profile_engine_whose_endpoint_refuses_the_connection_is_not_left_open(self):
+        """#640: the engine wrote its endpoint but the connection to it failed (refused, or a broken handshake). The call
+        says the profile could not be opened, as an error of the call, the profile is not counted as open, and its
+        temporary prefs are gone."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        agent, _ = registry.add("profiles", "other", "autonomous")
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        registry.grant(agent["id"], "multiple_profiles", "allow")
+        registry.grant(agent["id"], "authenticated_sessions", "allow")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        self.addCleanup(bridge.close)
+        running = mock.Mock(**{"poll.return_value": None, "wait.return_value": 0})
+
+        def popen(*args, **kwargs):
+            (folder / "WebDriverBiDiServer.json").write_text('{"ws_port": 9}')
+            (folder / GUARD_READY).touch()
+            return running
+
+        nulavio = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+        for failure in (ConnectionRefusedError(111, "Connection refused"), WebSocketError("bad handshake")):
+            with self.subTest(failure=failure):
+                with (
+                    mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                    mock.patch.object(workspace.engine_mod, "check_supported"),
+                    mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                    mock.patch.object(workspace.subprocess, "Popen", side_effect=popen),
+                    mock.patch.object(workspace, "Bidi", side_effect=failure),
+                ):
+                    result = bridge.call("tab_new", {"profile": "Trabalho"})
+                self.assertTrue(result["isError"], result)
+                self.assertIn("could not start the engine for Trabalho", result["content"][0]["text"])
+                self.assertNotIn("Trabalho", bridge.profiles)
+                profiles = bridge.call("profiles_list", {})["structuredContent"]["profiles"]
+                self.assertIn({"profile": "Trabalho", "open": False}, profiles)
+                self.assertFalse((folder / "user.js").exists())
+                self.assertFalse((folder / GUARD_READY).exists())
+
+    def profile_bridge(self, approver):
+        """A Bridge with a live AI Workspace and the profile "Trabalho", whose engines Workspace.start fakes: each start
+        appends its target to the list returned, its tab is work-<n>, and a command fails as disconnected once that
+        engine's process has exited."""
+        agent, _ = registry.add("profiles", "other", "autonomous")
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        registry.grant(agent["id"], "multiple_profiles", "allow")
+        registry.grant(agent["id"], "authenticated_sessions", "ask")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
+        live = mock.Mock()
+        live.command.return_value = {"contexts": [{"context": "live", "url": "about:blank"}], "script": "guard",
+                                     "intercept": "network"}  # fmt: skip
+        bridge.workspace = mock.Mock(bidi=live, process=None, downloads_dir=self.home / "downloads")
+        bridge.workspace.start.return_value = live
+        self.addCleanup(bridge.close)
+        targets: list[ProfileTarget] = []
+
+        def start(target, timeout=60.0):
+            if target.bidi is not None:
+                return target.bidi
+            targets.append(target)
+            tab = f"work-{len(targets)}"
+            target._write_prefs()
+            target.process = mock.Mock(**{"poll.return_value": None, "wait.return_value": 0})
+            target.bidi = mock.Mock(disconnected=False)
+
+            def command(method, params, **kwargs):
+                if target.process.poll() is not None or target.bidi.disconnected:
+                    raise bidi_mod.BidiError("disconnected")
+                if method == "browsingContext.create":
+                    return {"context": tab}
+                if method == "browsingContext.getTree":
+                    return {"contexts": [{"context": tab, "url": "about:blank"}]}
+                return {"script": "guard", "intercept": "network"}
+
+            target.bidi.command.side_effect = command
+            return target.bidi
+
+        starts = mock.patch.object(Workspace, "start", start)
+        starts.start()
+        self.addCleanup(starts.stop)
+        return bridge, folder, targets
+
+    def test_a_profile_engine_that_closes_while_the_user_answers_is_started_again(self):
+        """#640: the profile's last window closed while the user answered the call's question. The call starts a new
+        engine there, after the profile's checks, instead of using the connection to the one that ended."""
+        approver = Approve("once")
+        bridge, _, targets = self.profile_bridge(approver)
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        bridge.elements["work-1"] = {"e1": "old"}
+        approver.meanwhile = lambda: setattr(targets[0].process.poll, "return_value", 0)
+
+        with mock.patch.object(ProfileTarget, "check", autospec=True, side_effect=ProfileTarget.check) as check:
+            reopened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(reopened["isError"], reopened)
+        self.assertEqual(reopened["structuredContent"]["tab"], "work-2")
+        check.assert_called_once_with(targets[1])
+        self.assertEqual(approver.asked, [("authenticated_sessions", None)] * 2)
+        self.assertNotIn("work-1", bridge.owner)
+        self.assertNotIn("work-1", bridge.elements)
+
+    def test_a_profile_engine_that_ends_during_a_call_is_cleaned_up_when_the_call_ends(self):
+        """#640: the engine exited while a call used it, and the call itself went through. Its temporary prefs go when the
+        call ends, not at the agent's next call, and the profile no longer counts as open."""
+        bridge, folder, targets = self.profile_bridge(Approve("once"))
+        user_pref = 'user_pref("browser.startup.page", 3);\n'
+        (folder / "user.js").write_text(user_pref)
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        connection = targets[0].bidi
+        command = connection.command.side_effect
+
+        def ends_after_tree(method, params, **kwargs):
+            result = command(method, params, **kwargs)
+            if method == "browsingContext.getTree":
+                (folder / "prefs.js").write_text(self.ENGINE_PREFS)  # the engine, on its way out
+                targets[0].process.poll.return_value = 0
+            return result
+
+        connection.command.side_effect = ends_after_tree
+        listed = bridge.call("tabs_list", {})
+        self.assertFalse(listed["isError"], listed)
+        self.assertNotIn("Trabalho", bridge.profiles)
+        self.assertNotIn("work-1", bridge.owner)
+        self.assertEqual((folder / "user.js").read_text(), user_pref)
+        self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+
+    def quitting(self, target: ProfileTarget, shutdown: float, gate: threading.Event | None = None):
+        """The target's engine quits by itself, slowly (#1343): its connection has closed, and its process exits once a
+        wait gives it `shutdown` seconds; a shorter wait times out at once, and nothing sleeps. With `gate`, the long
+        enough wait returns only once the gate is set. Returns the engine (its waits and the signals sent to its group
+        are kept; a signal ends it) and an event set when the long enough wait starts. The profile counts as in use
+        while the engine runs, as its lock file says."""
+        from nulavio_launcher import profile
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        engine = SimpleNamespace(pid=4_000_000, returncode=None, waits=[], signals=[])
+        waiting = threading.Event()
+
+        def wait(timeout=None):
+            engine.waits.append(timeout)
+            if engine.returncode is None:
+                if timeout is not None and timeout < shutdown:
+                    raise subprocess.TimeoutExpired("nulavio", timeout)
+                waiting.set()
+                if gate is not None:
+                    gate.wait(10)
+                engine.returncode = 0
+            return engine.returncode
+
+        def killpg(pid, sig):
+            self.assertEqual(pid, engine.pid)
+            engine.signals.append(sig)
+            engine.returncode = -sig
+
+        engine.wait, engine.poll = wait, lambda: engine.returncode
+        self.enterContext(mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg))
+        self.enterContext(mock.patch.object(profile.Profile, "running_pid", lambda _self, strict=False: (
+            engine.pid if engine.returncode is None else None)))  # fmt: skip
+        target.process = engine
+        target.bidi.disconnected = True
+        return engine, waiting
+
+    def test_a_profile_engine_that_quits_by_itself_gets_the_time_a_clean_shutdown_takes(self):
+        """#1343: the profile's last window closed, and its engine takes 40 s to quit, as a clean Gecko shutdown may (up
+        to 60 s and 10 s per phase). The Bridge's reap at the next call waits for it, then takes the temporary prefs out.
+        Before, it sent SIGTERM after 10 s and SIGKILL 5 s later, while the engine may still have been writing the
+        profile."""
+        bridge, folder, targets = self.profile_bridge(Approve("once"))
+        user_pref = 'user_pref("browser.startup.page", 3);\n'
+        (folder / "user.js").write_text(user_pref)
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        engine, _ = self.quitting(targets[0], shutdown=40)
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+        listed = bridge.call("tabs_list", {})
+        self.assertFalse(listed["isError"], listed)
+        self.assertEqual((engine.signals, engine.waits, engine.returncode), ([], [70], 0))
+        self.assertNotIn("Trabalho", bridge.profiles)
+        self.assertEqual((folder / "user.js").read_text(), user_pref)
+        self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+
+    def test_the_end_waits_for_a_profile_engine_that_quits_by_itself(self):
+        """#1343 with #864: the session ends while the reap at the start of a call waits for a profile's engine that
+        quits by itself. end() returns only once that engine has exited by itself and its temporary prefs are out."""
+        bridge, folder, targets = self.profile_bridge(Approve("once"))
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        engine, waiting = self.quitting(targets[0], shutdown=40, gate=gate)
+        worker, _ = DisconnectTest.call_aside(bridge, "tabs_list", {})
+        self.assertTrue(waiting.wait(5), "the reap did not wait for the engine to quit")
+        ender = threading.Thread(target=bridge.end, daemon=True)
+        ender.start()
+        ender.join(0.5)
+        self.assertTrue(ender.is_alive(), "end() returned while the engine was still quitting")
+        self.assertIn(TEMPORARY, (folder / "user.js").read_text())
+        gate.set()
+        ender.join(5)
+        worker.join(5)
+        self.assertFalse(ender.is_alive())
+        self.assertFalse(worker.is_alive())
+        self.assertEqual((engine.signals, engine.waits, engine.returncode), ([], [70], 0))
+        self.assertFalse((folder / "user.js").exists(), "the temporary prefs stayed in the profile")
+        self.assertEqual(bridge.profiles, {})
+
+    def test_closing_the_session_gives_a_profile_engine_that_quits_by_itself_its_time(self):
+        """#1343: the session closes before a call saw that the profile's engine quits by itself. close() gives it the
+        same time as the reap, then takes the temporary prefs out."""
+        bridge, folder, targets = self.profile_bridge(Approve("once"))
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        engine, _ = self.quitting(targets[0], shutdown=40)
+        bridge.close()
+        self.assertEqual((engine.signals, engine.waits, engine.returncode), ([], [70], 0))
+        self.assertFalse((folder / "user.js").exists(), "the temporary prefs stayed in the profile")
+        self.assertEqual(bridge.profiles, {})
+
+    def test_a_profile_engine_whose_frame_the_reader_refused_gets_a_clean_quit(self):
+        """#1350: the Bridge's reader refused a frame of the profile's engine (over 64 MiB, masked, an unknown opcode, not
+        JSON) and dropped its connection while the engine still runs. The reap at the next call sends SIGTERM at once,
+        which starts a clean quit, and gives that quit 70 s (here it takes 40 s) before SIGKILL, then takes the
+        temporary prefs out. Before, it waited 70 s for nothing, then gave the quit 5 s and sent SIGKILL."""
+        from nulavio_launcher import profile
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        bridge, folder, targets = self.profile_bridge(Approve("once"))
+        user_pref = 'user_pref("browser.startup.page", 3);\n'
+        (folder / "user.js").write_text(user_pref)
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        engine = SimpleNamespace(pid=4_000_000, returncode=None, waits=[], signals=[])
+
+        def wait(timeout=None):
+            engine.waits.append(timeout)
+            if engine.returncode is None and signal.SIGTERM in engine.signals and (timeout is None or timeout >= 40):
+                engine.returncode = 0
+            if engine.returncode is None:
+                raise subprocess.TimeoutExpired("nulavio", timeout)
+            return engine.returncode
+
+        def killpg(pid, sig):
+            self.assertEqual(pid, engine.pid)
+            engine.signals.append(sig)
+            if sig == signal.SIGKILL:
+                engine.returncode = -sig
+
+        engine.wait, engine.poll = wait, lambda: engine.returncode
+        self.enterContext(mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg))
+        self.enterContext(mock.patch.object(profile.Profile, "running_pid", lambda _self, strict=False: (
+            engine.pid if engine.returncode is None else None)))  # fmt: skip
+        targets[0].process = engine
+        targets[0].bidi.disconnected, targets[0].bidi.refused = True, True
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+        listed = bridge.call("tabs_list", {})
+        self.assertFalse(listed["isError"], listed)
+        self.assertEqual((engine.signals, engine.waits, engine.returncode), ([signal.SIGTERM], [0, 70], 0))
+        self.assertNotIn("Trabalho", bridge.profiles)
+        self.assertEqual((folder / "user.js").read_text(), user_pref)
+        self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+
+    def test_a_profile_another_engine_took_over_is_left_to_it(self):
+        """#640: the agent's engine ended and another one started in the profile before the Bridge saw it (`nulavio run
+        --allow-weakened`, another Firefox). stop() leaves that engine's files as they are, user.js too: the next agent
+        session in the profile clears them (R36)."""
+        from nulavio_launcher import profile
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        target._write_prefs()
+        written = (folder / "user.js").read_text()
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+        with mock.patch.object(Workspace, "stop"), mock.patch.object(profile.Profile, "running_pid", return_value=4242):
+            target.stop()
+        self.assertEqual((folder / "user.js").read_text(), written)
+        self.assertEqual((folder / "prefs.js").read_text(), self.ENGINE_PREFS)
+        self.assertFalse(target.wrote_prefs)
+
+    def test_a_profile_whose_stop_fails_still_loses_its_tabs_and_elements(self):
+        """#640: the Bridge forgets a closed profile's tabs, element handles and download mode before it stops the
+        engine, so a stop that fails leaves no handle of that engine for a later call to use."""
+        agent, _ = registry.add("profiles", "other", "autonomous")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        target = mock.Mock()
+        target.stop.side_effect = ProcessLookupError(3, "No such process")
+        bridge.profiles["Trabalho"] = target
+        bridge.owner.update({"w1": "Trabalho", "live": ""})
+        bridge.elements["w1"] = {"e1": "old"}
+        bridge._downloads_mode["Trabalho"] = False
+        with self.assertRaises(ProcessLookupError):
+            bridge._close_profile("Trabalho")
+        self.assertEqual(bridge.owner, {"live": ""})
+        self.assertNotIn("w1", bridge.elements)
+        self.assertNotIn("Trabalho", bridge._downloads_mode)
+        self.assertNotIn("Trabalho", bridge.profiles)
+
+    def test_a_paused_agents_profile_whose_engine_closed_is_cleaned_up_at_its_next_call(self):
+        """#640: the user paused the agent and then closed the profile's window. The agent's next call is refused, and
+        the engine that ended is still stopped and its temporary prefs removed, without waiting for a resume."""
+        bridge, folder, targets = self.profile_bridge(Approve("once"))
+        user_pref = 'user_pref("browser.startup.page", 3);\n'
+        (folder / "user.js").write_text(user_pref)
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        bridge.elements["work-1"] = {"e1": "old"}
+        registry.pause(bridge.agent_id, True)
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+        targets[0].process.poll.return_value = 0
+
+        refused = bridge.call("tabs_list", {})
+        self.assertTrue(refused["isError"], refused)
+        self.assertIn("paused", refused["content"][0]["text"])
+        self.assertNotIn("Trabalho", bridge.profiles)
+        self.assertNotIn("work-1", bridge.owner)
+        self.assertNotIn("work-1", bridge.elements)
+        self.assertEqual((folder / "user.js").read_text(), user_pref)
+        self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+
+    def test_a_profile_engine_that_ends_while_the_call_syncs_it_is_cleaned_up_when_the_call_ends(self):
+        """#640: the engine ended as the call set its downloads up, before the tool ran. The call fails, and the profile
+        is closed when it ends, like an engine that ends during the tool itself."""
+        bridge, folder, targets = self.profile_bridge(Approve("once"))
+        user_pref = 'user_pref("browser.startup.page", 3);\n'
+        (folder / "user.js").write_text(user_pref)
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        connection = targets[0].bidi
+        command = connection.command.side_effect
+
+        def ends_on_downloads(method, params, **kwargs):
+            if method == "browser.setDownloadBehavior":
+                (folder / "prefs.js").write_text(self.ENGINE_PREFS)  # the engine, on its way out
+                targets[0].process.poll.return_value = 0
+            return command(method, params, **kwargs)
+
+        connection.command.side_effect = ends_on_downloads
+        bridge._downloads_mode.clear()  # the next call sets every engine's downloads again
+        failed = bridge.call("tabs_list", {})
+        self.assertTrue(failed["isError"], failed)
+        self.assertIn("disconnected", failed["content"][0]["text"])
+        self.assertNotIn("Trabalho", bridge.profiles)
+        self.assertEqual((folder / "user.js").read_text(), user_pref)
+        self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+
+    def test_a_profile_closed_by_the_end_while_the_tabs_are_listed_is_skipped(self):
+        """#640: end() closed the session's engines on the server's thread while tabs_list went through them. The profile
+        it closed has no connection left, and the list goes on without it."""
+        bridge, _, _ = self.profile_bridge(Approve("once"))
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        live = bridge.workspace.bidi
+
+        def end_during_tree(method, params, **kwargs):
+            if method == "browsingContext.getTree":
+                bridge.end()
+            return {"contexts": [{"context": "live", "url": "about:blank"}], "script": "guard", "intercept": "network"}
+
+        live.command.side_effect = end_during_tree
+        listed = bridge.call("tabs_list", {})
+        self.assertFalse(listed["isError"], listed)
+        self.assertEqual([t["tab"] for t in listed["structuredContent"]["tabs"]], ["live"])
+
+    def test_a_profile_engine_error_that_is_not_its_end_leaves_the_profile_open(self):
+        """#640: only a connection that has ended closes the profile. Another error of the engine (a timeout), or one
+        said to be a disconnection while the connection is still open, fails the call and leaves the profile open."""
+        bridge, _, targets = self.profile_bridge(Approve("once"))
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        connection = targets[0].bidi
+        command = connection.command.side_effect
+        for error in ("timeout", "disconnected"):
+            with self.subTest(error=error):
+
+                def fails_on_tree(method, params, *, error=error, **kwargs):
+                    if method == "browsingContext.getTree":
+                        raise bidi_mod.BidiError(error)
+                    return command(method, params, **kwargs)
+
+                connection.command.side_effect = fails_on_tree
+                listed = bridge.call("tabs_list", {})
+                self.assertTrue(listed["isError"], listed)
+                self.assertIn(f"Browser error: {error}", listed["content"][0]["text"])
+                self.assertIs(bridge.profiles.get("Trabalho"), targets[0])
+                self.assertIs(targets[0].bidi, connection)
+        self.assertEqual(len(targets), 1)
+
+    @staticmethod
+    def fake_workspace_start(started: list[tuple[Workspace, mock.Mock]]):
+        """A Workspace.start that gives each new engine one tab, ws-1, ws-2...: (workspace, connection) go in `started`."""
+
+        def start(target, timeout=60.0):
+            if target.bidi is not None:
+                return target.bidi
+            tab = f"ws-{len(started) + 1}"
+            connection = mock.Mock(disconnected=False, events=[])
+
+            def command(method, params, **kwargs):
+                if connection.disconnected:
+                    raise bidi_mod.BidiError("disconnected")
+                if method == "browsingContext.create":
+                    return {"context": tab}
+                if method == "browsingContext.getTree":
+                    return {"contexts": [{"context": tab, "url": "about:blank"}]}
+                return {"script": "guard", "intercept": "network"}
+
+            connection.command.side_effect = command
+            target.process = mock.Mock(**{"poll.return_value": None, "wait.return_value": 0})
+            target.bidi = connection
+            started.append((target, connection))
+            return connection
+
+        return start
+
+    def test_an_ai_workspace_engine_that_closes_is_started_again(self):
+        """#640: the agent's AI Workspace window closed (or its engine crashed). Its tabs and element ids are forgotten,
+        and the next call that needs the workspace starts a new engine in it, instead of failing as disconnected for the
+        rest of the session. The same when its connection ends while the tabs are listed."""
+        agent, _ = registry.add("ws", "other", "autonomous")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        self.addCleanup(bridge.close)
+        started: list[tuple[Workspace, mock.Mock]] = []
+
+        with mock.patch.object(Workspace, "start", self.fake_workspace_start(started)):
+            opened = bridge.call("tab_new", {})
+            self.assertFalse(opened["isError"], opened)
+            self.assertEqual(opened["structuredContent"]["tab"], "ws-1")
+            bridge.elements["ws-1"] = {"e1": "old"}
+            workspace, first = started[0]
+            workspace.process.poll.return_value = 0  # the window closed
+            first.disconnected = True
+
+            listed = bridge.call("tabs_list", {})
+            self.assertFalse(listed["isError"], listed)
+            self.assertEqual([t["tab"] for t in listed["structuredContent"]["tabs"]], ["ws-2"])
+            self.assertIs(started[1][0], workspace)  # the same workspace, folders and all, with a new engine
+            self.assertNotIn("ws-1", bridge.owner)
+            self.assertNotIn("ws-1", bridge.elements)
+            first.ws.close.assert_called_once()
+            stale = bridge.call("page_read", {"tab": "ws-1"})
+            self.assertTrue(stale["isError"], stale)
+            self.assertIn("no tab ws-1", stale["content"][0]["text"])
+
+            # Its connection ends during getTree: the list is empty, not an error, and the next call starts it again.
+            second = started[1][1]
+            command = second.command.side_effect
+
+            def disconnect_during_tree(method, params, **kwargs):
+                if method == "browsingContext.getTree":
+                    second.disconnected = True
+                return command(method, params, **kwargs)
+
+            second.command.side_effect = disconnect_during_tree
+            listed = bridge.call("tabs_list", {})
+            self.assertFalse(listed["isError"], listed)
+            self.assertEqual(listed["structuredContent"]["tabs"], [])
+            self.assertIsNone(workspace.bidi)
+            opened = bridge.call("tab_new", {})
+            self.assertFalse(opened["isError"], opened)
+            self.assertEqual(opened["structuredContent"]["tab"], "ws-3")
+        self.assertTrue(workspace.dir.exists())
+
+    def test_a_disposable_ai_workspace_keeps_its_folder_and_download_mode_across_a_new_engine(self):
+        """#640: the engine that starts again in a disposable AI Workspace finds the files the agent downloaded and the
+        ones the user put there for it, and is told again that downloads are refused."""
+        for mode in ("block", "ask"):
+            with self.subTest(files=mode):
+                agent, _ = registry.add(f"ws-{mode}", "other", "autonomous", disposable=True)
+                registry.grant(agent["id"], "files", mode)
+                bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+                self.addCleanup(bridge.close)
+                started: list[tuple[Workspace, mock.Mock]] = []
+                with mock.patch.object(Workspace, "start", self.fake_workspace_start(started)):
+                    denied = mock.call("browser.setDownloadBehavior", {"downloadBehavior": {"type": "denied"}})
+                    for name in ("tab_new", "tabs_list"):  # a call sets the downloads of the engines already running
+                        result = bridge.call(name, {})
+                        self.assertFalse(result["isError"], result)
+                    workspace, first = started[0]
+                    self.assertTrue(workspace.disposable)
+                    self.assertIn(denied, first.command.call_args_list)
+                    kept = [workspace.downloads_dir / "report.pdf", workspace.uploads_dir / "form.txt"]
+                    for path in kept:
+                        path.write_text("kept")
+                    workspace.process.poll.return_value = 0  # the window closed
+                    first.disconnected = True
+
+                    for _ in range(2):  # the first starts the new engine, the second sets its downloads
+                        listed = bridge.call("tabs_list", {})
+                        self.assertFalse(listed["isError"], listed)
+                    self.assertEqual(len(started), 2)
+                    self.assertIs(started[1][0], workspace)
+                    for path in kept:
+                        self.assertEqual(path.read_text(), "kept")
+                    self.assertIn(denied, started[1][1].command.call_args_list)
+                bridge.close()
+                self.assertFalse(workspace.dir.exists())  # the session's end removes it
+
+    def ai_workspace_start_that_times_out(self, started: list[tuple[Workspace, mock.Mock]], *, after: int):
+        """A Workspace.start that starts `after` engines (fake_workspace_start), then runs the real start() with an
+        engine whose automation endpoint never comes up."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        fake, real = self.fake_workspace_start(started), Workspace.start
+        timed_out: list[mock.Mock] = []
+
+        def start(target, timeout=60.0):
+            if target.bidi is not None or len(started) < after:
+                return fake(target, timeout)
+            target.engine = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+            process = mock.Mock(**{"poll.return_value": None, "wait.return_value": 0})
+            timed_out.append(process)
+            with (
+                mock.patch.object(engine, "require_nulavio"),
+                mock.patch.object(workspace_mod.subprocess, "Popen", return_value=process),
+            ):
+                return real(target, timeout=0)
+
+        return start, timed_out
+
+    def test_an_ai_workspace_engine_that_does_not_start_again_keeps_the_folder_until_the_session_ends(self):
+        """#640: the new engine of a disposable AI Workspace did not start in time. That engine is stopped, the call
+        fails, and the workspace's folder, with its files, stays the agent's until the session ends."""
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        self.addCleanup(bridge.close)
+        started: list[tuple[Workspace, mock.Mock]] = []
+        start, timed_out = self.ai_workspace_start_that_times_out(started, after=1)
+        with mock.patch.object(Workspace, "start", start):
+            opened = bridge.call("tab_new", {})
+            self.assertFalse(opened["isError"], opened)
+            workspace, first = started[0]
+            kept = [workspace.downloads_dir / "report.pdf", workspace.uploads_dir / "form.txt"]
+            for path in kept:
+                path.write_text("kept")
+            workspace.process.poll.return_value = 0  # the window closed
+            first.disconnected = True
+
+            failed = bridge.call("tab_new", {})
+            self.assertTrue(failed["isError"], failed)
+            self.assertIn("did not start", failed["content"][0]["text"])
+            self.assertEqual(len(timed_out), 1)
+            self.assertIs(bridge.workspace, workspace)
+            self.assertIsNone(workspace.bidi)
+            self.assertIsNone(workspace.process)  # the engine that did not start was stopped
+            for path in kept:
+                self.assertEqual(path.read_text(), "kept")
+        bridge.end()
+        self.assertFalse(workspace.dir.exists())
+
+    def test_an_ai_workspace_whose_first_engine_does_not_start_leaves_no_folder_after_the_session(self):
+        """#640: the first engine of a disposable AI Workspace did not start in time. Its folder goes when the session
+        ends."""
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        self.addCleanup(bridge.close)
+        start, timed_out = self.ai_workspace_start_that_times_out([], after=0)
+        with mock.patch.object(Workspace, "start", start):
+            failed = bridge.call("tab_new", {})
+        self.assertTrue(failed["isError"], failed)
+        self.assertIn("did not start", failed["content"][0]["text"])
+        self.assertEqual(len(timed_out), 1)
+        workspace = bridge.workspace
+        self.assertTrue(workspace.disposable)
+        self.assertIsNone(workspace.process)
+        bridge.end()
+        self.assertFalse(workspace.dir.exists())
+
+    def test_a_second_stop_leaves_the_lines_of_a_later_session(self):
+        """#640: a target stopped twice (a failed start, then the Bridge's close) cleans the profile once. The second
+        stop leaves the lines another session wrote there since (#887)."""
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        target._write_prefs()
+        with mock.patch.object(Workspace, "stop"):
+            target.stop()
+            self.assertFalse((folder / "user.js").exists())
+            ProfileTarget("ag-2", "Trabalho", folder, downloads_dir=self.home / "dl")._write_prefs()
+            written = (folder / "user.js").read_text()
+            target.stop()
+        self.assertEqual((folder / "user.js").read_text(), written)
+
+    def test_a_profile_whose_engine_lock_cannot_be_read_is_left_as_it_is(self):
+        """#640: stop() cannot tell whether another engine took the profile over (its lock cannot be read), so it leaves
+        the files as they are, as for one that did; the next agent session clears them (R36)."""
+        from nulavio_launcher import profile
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        target._write_prefs()
+        written = (folder / "user.js").read_text()
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+
+        def running_pid(_profile, *, strict=False):
+            if strict:
+                raise PermissionError(13, "Permission denied")
+            return None  # what a lenient look says of a lock it cannot read
+
+        with mock.patch.object(Workspace, "stop"), mock.patch.object(profile.Profile, "running_pid", running_pid):
+            target.stop()
+        self.assertEqual((folder / "user.js").read_text(), written)
+        self.assertEqual((folder / "prefs.js").read_text(), self.ENGINE_PREFS)
+
+    def test_two_stops_of_one_target_run_one_after_the_other(self):
+        """#640: a failed start and the Bridge's shutdown can stop the same target at once. The second waits for the
+        first, then finds nothing left to clean."""
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        target._write_prefs()
+        inside, release = threading.Event(), threading.Event()
+        entered: list[str] = []
+
+        def engine_stop(_target):
+            entered.append(threading.current_thread().name)
+            inside.set()
+            release.wait(10)
+
+        with mock.patch.object(Workspace, "stop", engine_stop):
+            first = threading.Thread(target=target.stop, name="first")
+            first.start()
+            self.assertTrue(inside.wait(10))
+            second = threading.Thread(target=target.stop, name="second")
+            second.start()
+            second.join(0.5)
+            self.assertEqual(entered, ["first"])  # the second stop waits while the first one runs
+            release.set()
+            first.join(10)
+            second.join(10)
+        self.assertEqual(entered, ["first", "second"])
+        self.assertFalse((folder / "user.js").exists())
+
     def test_disposable_workspace_is_deleted(self):
         ws = Workspace("ag-2", disposable=True, engine=mock.Mock(path=Path("/x")))
         self.assertTrue(ws.dir.exists())
         ws.stop()
         self.assertFalse(ws.dir.exists())
+
+    def _engine_popen(self, started: list):
+        """A Popen that stands for the engine: it writes the port file and the Shell's check into the profile its
+        command names, as the engine does, and records each launch."""
+        from nulavio_launcher.ai import workspace
+
+        def popen(command, **_kwargs):
+            folder = Path(command[command.index("--profile") + 1])
+            (folder / "WebDriverBiDiServer.json").write_text(json.dumps({"ws_port": 1000 + len(started)}))
+            (folder / workspace.GUARD_READY).write_text("1")
+            started.append(folder)
+            return mock.Mock(**{"poll.return_value": None, "wait.return_value": 0, "pid": 0})
+
+        return popen
+
+    def test_a_second_session_of_the_agent_is_refused_its_ai_workspace_and_leaves_the_first_ones_alone(self):
+        # #705: two clients with one agent's key are two Bridge sessions, each with its own Workspace of the same
+        # folder. The second is refused before it writes or removes anything there: the first session's user.js, port
+        # file and Shell's check stay, and no second engine is started on the profile the first one's engine uses.
+        from nulavio_launcher.ai import workspace
+
+        engine = mock.Mock(path=Path("/opt/engine/nulavio"), vendor="Nulavio")
+        started: list = []
+        first = Workspace("ag-1", engine=engine, headless=True)
+        second = Workspace("ag-1", engine=engine, headless=True)
+        second.CLAIM_WAIT = 0.1
+        with mock.patch.object(workspace.subprocess, "Popen", side_effect=self._engine_popen(started)), \
+                mock.patch.object(workspace, "Bidi"):  # fmt: skip
+            first.start()
+            files = {name: (first.profile_dir / name).read_bytes()
+                     for name in ("user.js", "WebDriverBiDiServer.json", workspace.GUARD_READY)}  # fmt: skip
+            (first.profile_dir / workspace.OLD_RAW_MARKER).write_text("{}")  # a start removes it: this one must not
+            with self.assertRaises(workspace.WorkspaceError) as refused:
+                second.start()
+            self.assertEqual(len(started), 1)
+            self.assertIsNone(second.process)
+            for name, data in files.items():
+                self.assertEqual((first.profile_dir / name).read_bytes(), data, name)
+            self.assertTrue((first.profile_dir / workspace.OLD_RAW_MARKER).exists())
+            self.assertIsInstance(refused.exception, workspace.WorkspaceInUse)
+            self.assertNotIn(str(self.home), str(refused.exception))
+            self.assertTrue(first.claimed)
+            self.assertFalse(second.claimed)
+            self.assertFalse(os.get_inheritable(first._session_fd))  # the engine and other children never get it
+            self.assertTrue(workspace.held_elsewhere("ag-1"))
+            # The hold lasts the Workspace's life: an engine that ended and is started again (#640) keeps it.
+            first.stop_engine()
+            self.assertTrue(first.claimed)
+            with self.assertRaises(workspace.WorkspaceInUse):
+                second.start()
+            self.assertEqual(len(started), 1)
+            # Once the first session's workspace stops (its engine exited), the next session may use it.
+            first.stop()
+            self.assertFalse(first.claimed)
+            self.assertFalse(workspace.held_elsewhere("ag-1"))
+            second.start()
+            self.assertEqual(len(started), 2)
+            self.assertTrue(second.claimed)
+            second.stop()
+        lock = first.dir / workspace.SESSION_LOCK
+        self.assertTrue(lock.exists())  # never removed: a session that waited would hold a lock nobody else opens
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+
+    def test_the_ai_workspace_hold_is_let_go_when_its_process_dies(self):
+        # #705: the kernel lets the flock go with the process that held it (a bridge killed, SIGKILL): the next session
+        # is not refused by a session that is gone.
+        from nulavio_launcher.ai import workspace
+
+        ws = Workspace("ag-1", engine=mock.Mock(path=Path("/x")), headless=True)
+        lock = ws.dir / workspace.SESSION_LOCK
+        script = (
+            "import fcntl, os, sys, time\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "print('held', flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        holder = subprocess.Popen([sys.executable, "-I", "-c", script, str(lock)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        ws.CLAIM_WAIT = 0.1
+        with self.assertRaises(workspace.WorkspaceInUse):
+            ws.claim()
+        holder.kill()
+        holder.wait()
+        holder.stdout.close()
+        ws.claim()
+        self.assertTrue(ws.claimed)
+        ws.stop()
+
+    def test_the_ai_workspace_lock_file_is_refused_when_it_is_not_a_private_file(self):
+        # #705, I9: a link or a FIFO at the lock's name is not followed, opened for long or used.
+        from nulavio_launcher.ai import workspace
+
+        for kind in ("link", "fifo"):
+            with self.subTest(kind=kind):
+                ws = Workspace(f"ag-{kind}", engine=mock.Mock(path=Path("/x")), headless=True)
+                lock = ws.dir / workspace.SESSION_LOCK
+                if kind == "link":
+                    elsewhere = self.home / "elsewhere"
+                    elsewhere.write_text("")
+                    lock.symlink_to(elsewhere)
+                else:
+                    os.mkfifo(lock, 0o600)
+                with mock.patch.object(workspace.subprocess, "Popen") as popen, self.assertRaises(workspace.WorkspaceError):
+                    ws.start()
+                popen.assert_not_called()
+                self.assertFalse(ws.claimed)
+                self.assertFalse((ws.profile_dir / "user.js").exists())  # refused before anything is written
+                self.assertFalse(workspace.held_elsewhere(f"ag-{kind}"))  # the look neither waits nor follows it
+
+    def test_disposable_workspaces_and_the_users_profiles_take_no_ai_workspace_lock(self):
+        # #705: a disposable workspace is a folder of its own; one of the user's profiles is kept by its engine's own
+        # lock, and no file of the Bridge's goes into it.
+        from nulavio_launcher.ai import workspace
+
+        disposable = [Workspace("ag-1", disposable=True, engine=mock.Mock()) for _ in range(2)]
+        for ws in disposable:
+            ws.claim()
+            self.assertFalse(ws.claimed)
+            self.assertFalse((ws.dir / workspace.SESSION_LOCK).exists())
+            ws.stop()
+        (self.home / "p").mkdir()
+        target = workspace.ProfileTarget("ag-1", "Trabalho", self.home / "p", downloads_dir=self.home)
+        target.claim()
+        self.assertFalse(target.claimed)
+        self.assertEqual(list((self.home / "p").iterdir()), [])
+
+    def test_a_second_session_is_told_in_the_agents_words_before_any_question(self):
+        # #705: the second session's call that would use the AI Workspace is refused at once, naming the agent and no
+        # path, before its question (a question would only end in that refusal), and starts nothing.
+        from nulavio_launcher.ai import workspace
+
+        agent, _ = registry.add("Pesquisa", "other", "restricted")
+        registry.grant(agent["id"], "read_pages", "ask")
+        engine = mock.Mock(path=Path("/opt/engine/nulavio"), vendor="Nulavio")
+        holder = Workspace(agent["id"], engine=engine, headless=True)  # the first session's, its engine running
+        first: list = []
+        with mock.patch.object(workspace.subprocess, "Popen", side_effect=self._engine_popen(first)), \
+                mock.patch.object(workspace, "Bidi"):  # fmt: skip
+            holder.start()
+        self.addCleanup(holder.stop)
+        user_js = (holder.profile_dir / "user.js").read_bytes()
+
+        def factory(_agent):
+            ws = Workspace(agent["id"], engine=engine, headless=True)
+            ws.CLAIM_WAIT = 0.1
+            return ws
+
+        approver = Approve("once")
+        bridge = tools.Bridge(agent["id"], "s-2", approver=approver, workspace_factory=factory)
+        self.addCleanup(bridge.close)
+        with mock.patch.object(workspace.subprocess, "Popen") as popen:
+            result = bridge.call("tabs_list", {})
+            self.assertTrue(result["isError"])
+            text = result["content"][0]["text"]
+            self.assertIn("Pesquisa", text)
+            self.assertIn("in use by another session of this agent", text)
+            self.assertNotIn(str(self.home), text)
+            self.assertEqual(approver.asked, [])
+            # A look that missed it (the first session took it just after): the engine's start is refused the same
+            # way, after the question, and still starts nothing.
+            with mock.patch.object(tools, "held_elsewhere", return_value=False):
+                result = bridge.call("tabs_list", {})
+            self.assertTrue(result["isError"])
+            self.assertEqual(result["content"][0]["text"], text)
+            self.assertEqual(approver.asked, [("read_pages", None)])
+            popen.assert_not_called()
+        self.assertEqual((holder.profile_dir / "user.js").read_bytes(), user_js)
+        self.assertTrue((holder.profile_dir / "WebDriverBiDiServer.json").exists())
+        # Tools that never use the AI Workspace still answer, and once the first session ends the second one may use it.
+        self.assertFalse(bridge.call("profiles_list", {})["isError"])
+        holder.stop()
+        started: list = []
+        with mock.patch.object(workspace.subprocess, "Popen", side_effect=self._engine_popen(started)), \
+                mock.patch.object(workspace, "Bidi") as bidi:  # fmt: skip
+            bidi.return_value.command.return_value = {"contexts": []}
+            bidi.return_value.disconnected = False
+            result = bridge.call("tabs_list", {})
+        self.assertFalse(result["isError"], result)
+        self.assertEqual(len(started), 1)
+        self.assertTrue(bridge.workspace.claimed)
+
+    def test_an_idle_session_keeps_the_ai_workspace_after_a_new_key_until_its_next_call(self):
+        # #705: a new key (as the emergency stop and a revocation) applies to the session's next call; nothing watches
+        # an idle one. The session that holds the AI Workspace keeps it until it calls again: that call is refused and
+        # closes its workspace, which lets the hold go, and the client given the new key may then use it.
+        from nulavio_launcher.ai import workspace
+
+        agent, _ = registry.add("Pesquisa", "other", "restricted")
+        registry.grant(agent["id"], "read_pages", "allow")
+        engine = mock.Mock(path=Path("/opt/engine/nulavio"), vendor="Nulavio")
+
+        def factory(_agent):
+            ws = Workspace(agent["id"], engine=engine, headless=True)
+            ws.CLAIM_WAIT = 0.1
+            return ws
+
+        started: list = []
+        with mock.patch.object(workspace.subprocess, "Popen", side_effect=self._engine_popen(started)), \
+                mock.patch.object(workspace, "Bidi") as bidi:  # fmt: skip
+            bidi.return_value.command.return_value = {"contexts": []}
+            bidi.return_value.disconnected = False
+            old = tools.Bridge(agent["id"], "s-1", approver=Approve("once"), workspace_factory=factory,
+                               key_sha256=agent["token_sha256"])  # fmt: skip
+            self.addCleanup(old.close)
+            self.assertFalse(old.call("tabs_list", {})["isError"])
+            self.assertTrue(old.workspace.claimed)
+            registry.rotate_token(agent["id"])
+            new_key = registry.load()["agents"][agent["id"]]["token_sha256"]
+            new = tools.Bridge(agent["id"], "s-2", approver=Approve("once"), workspace_factory=factory,
+                               key_sha256=new_key)  # fmt: skip
+            self.addCleanup(new.close)
+            # The old session made no call since: it still holds the AI Workspace, and the new one is refused it.
+            self.assertTrue(workspace.held_elsewhere(agent["id"]))
+            result = new.call("tabs_list", {})
+            self.assertTrue(result["isError"])
+            self.assertIn("in use by another session of this agent", result["content"][0]["text"])
+            self.assertEqual(len(started), 1)
+            # Its next call is refused for the new key and closes its workspace: the hold goes with it.
+            self.assertTrue(old.call("tabs_list", {})["isError"])
+            self.assertFalse(workspace.held_elsewhere(agent["id"]))
+            self.assertFalse(new.call("tabs_list", {})["isError"])
+            self.assertEqual(len(started), 2)
+            self.assertTrue(new.workspace.claimed)
 
 
 class BidiEventsTest(unittest.TestCase):
@@ -5094,6 +8941,548 @@ class BidiEventsTest(unittest.TestCase):
         self.assertTrue(done.wait(5))
         self.assertEqual(seen, [0, 1, 2])
         self.assertEqual([e["method"] for _, e in connection.events], ["browsingContext.userPromptOpened"])
+
+    class Socket:
+        """A connection that answers session.new with `session`, and whose other sends fail with `send_error`."""
+
+        made: ClassVar[list] = []
+        session: ClassVar[dict] = {"type": "success", "result": {}}
+        send_error: ClassVar[OSError | None] = None
+
+        def __init__(self, *_a, **_k):
+            self.queue: queue.SimpleQueue[str | None] = queue.SimpleQueue()
+            self.closed = False
+            self.made.append(self)
+
+        def send_text(self, text):
+            sent = json.loads(text)
+            if sent["method"] == "session.new":
+                self.queue.put(json.dumps({**self.session, "id": sent["id"]}))
+            elif self.send_error is not None:
+                raise self.send_error
+
+        def recv_text(self):
+            text = self.queue.get()
+            if text is None:
+                raise bidi_mod.ConnectionClosed("closed")
+            return text
+
+        def close(self):
+            self.closed = True
+            self.queue.put(None)
+
+    def test_a_command_that_cannot_be_sent_ends_the_connection(self):
+        """#640: a send that fails (the engine closed its end) is a disconnection, which the Bridge reaps, not an error
+        that leaves the connection looking open."""
+        socket_class = type("Socket", (self.Socket,), {"made": [], "send_error": BrokenPipeError(32, "Broken pipe")})
+        with mock.patch.object(bidi_mod, "WebSocket", socket_class):
+            connection = bidi_mod.Bidi(9)
+        self.addCleanup(connection.ws.close)
+        self.assertFalse(connection.disconnected)
+        with self.assertRaises(bidi_mod.BidiError) as caught:
+            connection.command("browsingContext.getTree", {"maxDepth": 0})
+        self.assertEqual(caught.exception.error, "disconnected")
+        self.assertTrue(connection.disconnected)
+        self.assertFalse(connection.refused)  # the engine's end closed: not a frame the reader refused (#1350)
+
+    def test_a_refusal_stays_the_reason_the_connection_dropped(self):
+        """#1350: the reader refuses a message over the limit and closes the socket itself, so a send racing it can fail
+        as if the engine had closed its end. The refusal stays the reason, in either order."""
+        for first, then in ((True, False), (False, True)):
+            with self.subTest(refused_first=first):
+                socket_class = type("Socket", (self.Socket,), {"made": []})
+                with mock.patch.object(bidi_mod, "WebSocket", socket_class):
+                    connection = bidi_mod.Bidi(9)
+                self.addCleanup(connection.ws.close)
+                connection._disconnect(WebSocketError("message too large") if first else OSError(9, "Bad file"), first)
+                connection._disconnect(WebSocketError("message too large") if then else OSError(9, "Bad file"), then)
+                self.assertTrue(connection.disconnected)
+                self.assertTrue(connection.refused)
+
+    def test_a_session_the_engine_refuses_closes_its_connection(self):
+        """#640: session.new refused (an engine still shutting down): the connection made for it is closed."""
+        refused = {"type": "error", "error": "session not created", "message": "Maximum number of active sessions"}
+        socket_class = type("Socket", (self.Socket,), {"made": [], "session": refused})
+        with mock.patch.object(bidi_mod, "WebSocket", socket_class), self.assertRaises(bidi_mod.BidiError) as caught:
+            bidi_mod.Bidi(9)
+        self.assertEqual(caught.exception.error, "session not created")
+        self.assertEqual([s.closed for s in socket_class.made], [True])
+
+
+class EngineStateTest(Home):
+    """#679: an open dialog and a download are kept apart from the 500 events an engine keeps, so the events of other
+    tabs (a busy page, a cross-site frame) cannot push them out. A closed tab's dialog goes, and the downloads an engine
+    keeps are capped, so that state stays bounded too. #1400: so are the waits for an event, which see it however many
+    events came after it before they looked."""
+
+    CHURN = 600  # more than the 500 events a connection keeps
+
+    def connection(self, **attributes) -> bidi_mod.Bidi:
+        socket_class = type("Socket", (BidiEventsTest.Socket,), {"made": [], **attributes})
+        with mock.patch.object(bidi_mod, "WebSocket", socket_class):
+            connection = bidi_mod.Bidi(9)
+        self.addCleanup(connection.ws.close)
+        return connection
+
+    def push(self, connection: bidi_mod.Bidi, events: list[tuple[str, object]], churn: int = 0) -> None:
+        """Send `events`, then `churn` navigation events from other tabs, and wait until the reader has read them all."""
+        mark = connection.mark()
+        frames = [{"type": "event", "method": method, "params": params} for method, params in events]
+        frames += [{"type": "event", "method": "browsingContext.navigationStarted", "params": {"context": f"o{n}"}}
+                   for n in range(churn)]  # fmt: skip
+        frames.append({"type": "event", "method": "browsingContext.load", "params": {"context": "last"}})
+        for frame in frames:
+            connection.ws.queue.put(json.dumps(frame))
+        self.assertIsNotNone(connection.wait_event("browsingContext.load", "last", mark, 5.0), "the reader read them all")
+        self.assertFalse(connection.disconnected)
+
+    def bridge(self, connection: bidi_mod.Bidi) -> tools.Bridge:
+        """A Bridge whose one engine, the AI Workspace, is `connection`; its agent may download files."""
+        agent, _ = registry.add(f"state-{len(registry.load()['agents'])}", "other", "assisted")
+        registry.grant(agent["id"], "files", "allow")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+        target = mock.Mock(bidi=connection, process=None, downloads_dir=self.home / "downloads")
+        target.start.return_value = connection
+        bridge.workspace = target
+        for name, how in (
+            ("bidi", {"return_value": connection}),
+            ("_engines", {"return_value": [("", target)]}),
+            ("_workspace", {"return_value": target}),
+            ("_sync_profiles", {"return_value": None}),
+            ("_sync_downloads", {"return_value": None}),
+            ("_sync_forms", {"return_value": None}),
+            ("_sync_network", {"return_value": None}),
+            ("_write_local", {"return_value": None}),
+        ):
+            self.enterContext(mock.patch.object(tools.Bridge, name, **how))
+        return bridge
+
+    def downloads(self, bridge: tools.Bridge) -> list[dict]:
+        listed = bridge.call("downloads_list", {})
+        self.assertFalse(listed["isError"], listed)
+        return listed["structuredContent"]["downloads"]
+
+    def test_an_open_dialog_is_still_seen_after_many_events_of_other_tabs(self):
+        connection = self.connection()
+        bridge = self.bridge(connection)
+        opened = {"context": "t1", "type": "confirm", "message": "Send the form?"}
+        self.push(connection, [("browsingContext.userPromptOpened", opened)], churn=self.CHURN)
+        self.assertEqual(bridge._open_dialog("t1"), {"type": "confirm", "message": "Send the form?"})
+        self.assertIsNone(bridge._open_dialog("o1"))  # another tab has none
+        # A dialog of another tab, opened and closed, does not touch this one.
+        self.push(connection, [("browsingContext.userPromptOpened", {"context": "t2", "type": "alert", "message": "x"}),
+                               ("browsingContext.userPromptClosed", {"context": "t2", "accepted": True})],
+                  churn=self.CHURN)  # fmt: skip
+        self.assertIsNone(bridge._open_dialog("t2"))
+        self.assertEqual(bridge._open_dialog("t1"), {"type": "confirm", "message": "Send the form?"})
+        self.push(connection, [("browsingContext.userPromptClosed", {"context": "t1", "accepted": False})])
+        self.assertIsNone(bridge._open_dialog("t1"))
+        # A dialog's message is kept at its first 500 characters, as it is shown.
+        self.push(connection, [("browsingContext.userPromptOpened", {"context": "t1", "type": "alert", "message": "m" * 900})])
+        self.assertEqual(bridge._open_dialog("t1"), {"type": "alert", "message": "m" * 500})
+
+    def test_a_download_is_still_listed_after_many_events_of_other_tabs(self):
+        connection = self.connection()
+        bridge = self.bridge(connection)
+        begun = {"context": "t1", "navigation": "n1", "url": "https://example.org/f/report.pdf",
+                 "suggestedFilename": "report.pdf"}  # fmt: skip
+        self.push(connection, [("browsingContext.downloadWillBegin", begun)], churn=self.CHURN)
+        self.assertEqual(self.downloads(bridge), [
+            {"file": "report.pdf", "from": "https://example.org", "status": "in progress", "path": None}])  # fmt: skip
+        ended = {"context": "t1", "navigation": "n1", "status": "complete", "filepath": "/d/report.pdf"}
+        self.push(connection, [("browsingContext.downloadEnd", ended)], churn=self.CHURN)
+        self.assertEqual(self.downloads(bridge), [
+            {"file": "report.pdf", "from": "https://example.org", "status": "complete", "path": "/d/report.pdf"}])  # fmt: skip
+
+    def test_downloads_with_no_navigation_are_each_listed(self):
+        """A download's navigation may be null: each such download is its own entry, and an end with no navigation is
+        the end of the oldest one still in progress."""
+        connection = self.connection()
+        bridge = self.bridge(connection)
+        self.push(connection, [
+            ("browsingContext.downloadWillBegin", {"context": "t1", "navigation": None, "url": "https://a.example/1",
+                                                   "suggestedFilename": "one.bin"}),
+            ("browsingContext.downloadWillBegin", {"context": "t1", "navigation": None, "url": "https://a.example/2",
+                                                   "suggestedFilename": "two.bin"}),
+            ("browsingContext.downloadEnd", {"context": "t1", "navigation": None, "status": "canceled"}),
+        ])  # fmt: skip
+        self.assertEqual([(d["file"], d["status"]) for d in self.downloads(bridge)],
+                         [("one.bin", "canceled"), ("two.bin", "in progress")])  # fmt: skip
+
+    def test_a_closed_tabs_dialog_is_dropped(self):
+        """A tab closed with its dialog open, or with one open in a frame of it, keeps nothing (contextDestroyed)."""
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        connection = self.connection()
+        bridge = self.bridge(connection)
+        self.push(connection, [
+            ("browsingContext.userPromptOpened", {"context": "t1", "type": "alert", "message": "a"}),
+            ("browsingContext.userPromptOpened", {"context": "f1", "type": "alert", "message": "b"}),
+            ("browsingContext.userPromptOpened", {"context": "t2", "type": "alert", "message": "c"}),
+            ("browsingContext.contextDestroyed", {"context": "t1", "children": [{"context": "f1", "children": []}]}),
+        ])  # fmt: skip
+        self.assertIsNone(bridge._open_dialog("t1"))
+        self.assertIsNone(bridge._open_dialog("f1"))
+        self.assertEqual(bridge._open_dialog("t2"), {"type": "alert", "message": "c"})
+        self.assertIn("browsingContext.contextDestroyed", workspace_mod.EVENTS)  # the engines send it
+
+    def test_the_state_an_engine_keeps_is_bounded(self):
+        connection = self.connection()
+        self.push(connection, [
+            ("browsingContext.downloadWillBegin", {"context": "t1", "navigation": f"n{n}", "suggestedFilename": f"{n}.bin"})
+            for n in range(bidi_mod.Bidi.DOWNLOADS + 10)
+        ] + [
+            ("browsingContext.userPromptOpened", {"context": f"t{n}", "type": "alert", "message": "m"})
+            for n in range(bidi_mod.Bidi.DIALOGS + 10)
+        ])  # fmt: skip
+        downloads = connection.downloads()
+        self.assertEqual(len(downloads), bidi_mod.Bidi.DOWNLOADS)
+        self.assertEqual(downloads[-1][0]["suggestedFilename"], f"{bidi_mod.Bidi.DOWNLOADS + 9}.bin")  # the newest kept
+        self.assertIsNone(connection.open_dialog("t0"))  # the oldest dropped
+        self.assertIsNotNone(connection.open_dialog(f"t{bidi_mod.Bidi.DIALOGS + 9}"))
+
+    def test_an_event_of_another_shape_does_not_stop_the_reader(self):
+        """#1358's class: an event whose fields are not what the state expects is left out of it, and the reader goes
+        on (a TypeError there would end it with the connection not marked dropped). Params that are not an object are
+        refused by the reader since #1384 (BidiRepliesTest, BidiDropTest)."""
+        connection = self.connection()
+        self.push(connection, [
+            ("browsingContext.userPromptOpened", {"context": ["t1"], "type": "alert", "message": "m"}),
+            ("browsingContext.userPromptOpened", {"context": "t1", "type": "alert", "message": {"x": 1}}),
+            ("browsingContext.userPromptClosed", {"context": {"t1": 1}}),
+            ("browsingContext.contextDestroyed", {"context": "t9", "children": "none"}),
+            ("browsingContext.contextDestroyed", {"context": "t9", "children": [["x"], {"context": ["y"]}]}),
+            ("browsingContext.downloadWillBegin", {"context": "t1", "navigation": ["n1"]}),
+            ("browsingContext.downloadEnd", {"context": "t1", "navigation": {"n": 1}, "status": "complete"}),
+        ])  # fmt: skip
+        self.assertEqual(connection.open_dialog("t1"), {"type": "alert", "message": "{'x': 1}"})
+        self.assertEqual(len(connection.downloads()), 0)
+
+    def churn(self, n: int = CHURN) -> list[tuple[str, object]]:
+        """`n` events of three other tabs (a busy page): more than the 500 a connection keeps, of few tabs."""
+        return [("browsingContext.load", {"context": f"o{i % 3}"}) for i in range(n)]
+
+    def test_a_wait_sees_its_event_after_more_than_500_others(self):
+        """#1400: the event a wait is for, followed by more than 500 others before the wait looks, is still seen."""
+        connection = self.connection()
+        bridge = self.bridge(connection)
+        mark = connection.mark()
+        self.push(connection, [("browsingContext.navigationStarted", {"context": "t1", "url": "https://a.example/"}),
+                               ("browsingContext.load", {"context": "t1"}), *self.churn()])  # fmt: skip
+        started = connection.wait_event("browsingContext.navigationStarted", "t1", mark, 1.0)
+        self.assertEqual(started, {"type": "event", "method": "browsingContext.navigationStarted",
+                                   "params": {"context": "t1"}})  # only what a wait needs is kept past the 500  # fmt: skip
+        self.assertTrue(bridge._settle("t1", mark, expected=False, cancel=None), "the click's navigation, and its load")
+        # Only an event after the mark counts, as before: none for another tab, nor before a mark taken since.
+        self.assertIsNone(connection.wait_event("browsingContext.navigationStarted", "t2", mark, 0.05))
+        self.assertIsNone(connection.wait_event("browsingContext.navigationStarted", "t1", connection.mark(), 0.05))
+        self.assertFalse(bridge._settle("t1", connection.mark(), expected=False, cancel=None))
+
+    def test_a_call_stopped_by_a_dialog_sees_it_after_more_than_500_others(self):
+        """#1400, `until`: a script that opens a dialog, followed by more than 500 events of other tabs before the call
+        looks, is reported as stopped by that dialog (_in_sandbox, as the forms' sending runs it), not as a timeout."""
+        test = self
+
+        def send_text(socket, text):
+            sent = json.loads(text)
+            if sent["method"] == "session.new":
+                socket.queue.put(json.dumps({**socket.session, "id": sent["id"]}))
+                return
+            # The engine opens the dialog and the other tabs go on, all before the command looks (it waits outside the
+            # lock while it sends): the reader has read them all when the send returns.
+            test.push(socket.connection, [("browsingContext.userPromptOpened", {"context": "t1", "type": "confirm",
+                                                                                "message": "Send?"}), *test.churn()])  # fmt: skip
+
+        connection = self.connection(send_text=send_text)
+        connection.ws.connection = connection
+        bridge = self.bridge(connection)
+        mark = connection.mark()
+        until = ("browsingContext.userPromptOpened", "t1", mark)
+        self.assertEqual(bridge._in_sandbox("t1", {"realm": "r1"}, "() => 1", None, timeout=2.0, until=until),
+                         (tools.DIALOG, ""))  # fmt: skip
+        self.assertEqual(connection._waiting, set())
+
+    def test_the_waits_view_is_bounded(self):
+        """What the waits read past the 500 events is the seq of the newest event per tab and method: a closed tab's
+        goes, with its frames', and at most WAIT_TABS tabs (or frames) with WAIT_METHODS methods each are kept, those
+        whose last event is the oldest going first."""
+        connection = self.connection()
+        mark = connection.mark()
+        self.push(connection, [
+            ("browsingContext.load", {"context": "t1"}),
+            ("browsingContext.load", {"context": "f1"}),
+            ("browsingContext.navigationStarted", {"context": "t2"}),
+            ("browsingContext.contextDestroyed", {"context": "t1", "children": [{"context": "f1", "children": []}]}),
+            *self.churn(),
+        ])  # fmt: skip
+        self.assertNotIn("t1", connection._latest)
+        self.assertNotIn("f1", connection._latest)
+        self.assertIsNone(connection.wait_event("browsingContext.load", "t1", mark, 0.05))  # its tab is closed
+        self.assertIsNotNone(connection.wait_event("browsingContext.navigationStarted", "t2", mark, 0.05))
+        self.assertEqual(connection._latest["o0"], {"browsingContext.load": connection.mark() - 3})  # its newest only
+        cap = bidi_mod.Bidi.WAIT_TABS
+        self.push(connection, [("browsingContext.load", {"context": f"n{i}"}) for i in range(cap + 10)])
+        self.assertEqual(len(connection._latest), cap)
+        self.assertNotIn("t2", connection._latest)  # the oldest dropped
+        self.assertIn(f"n{cap + 9}", connection._latest)
+        methods = bidi_mod.Bidi.WAIT_METHODS
+        self.push(connection, [(f"test.m{i}", {"context": "t4"}) for i in range(methods + 5)])
+        self.assertEqual(list(connection._latest["t4"]), [f"test.m{i}" for i in range(5, methods + 5)])
+        # An event whose context is not a string is left out, and the reader goes on (#1358's class); params that are
+        # not an object are refused by the reader since #1384.
+        self.push(connection, [("browsingContext.load", {"context": ["t3"]})])
+        self.assertFalse(connection.disconnected)
+
+
+class RepliesSocket:
+    """A connection that answers session.new, records every other command, and answers a method in `answers` with
+    that result. `on_send(connection, sent)` runs after a recorded send: what happens while the command waits."""
+
+    answers: ClassVar[dict] = {}
+    on_send: ClassVar[Callable | None] = None
+
+    def __init__(self, *_a, **_k):
+        self.queue: queue.SimpleQueue[str | None] = queue.SimpleQueue()
+        self.sent: list[dict] = []
+
+    def send_text(self, text):
+        sent = json.loads(text)
+        if sent["method"] == "session.new":
+            self.queue.put(json.dumps({"type": "success", "id": sent["id"], "result": {}}))
+            return
+        self.sent.append(sent)
+        if sent["method"] in self.answers:
+            self.queue.put(json.dumps({"type": "success", "id": sent["id"], "result": self.answers[sent["method"]]}))
+        if self.on_send is not None:
+            type(self).on_send(self, sent)
+
+    def recv_text(self):
+        text = self.queue.get()
+        if text is None:
+            raise bidi_mod.ConnectionClosed("closed")
+        return text
+
+    def close(self):
+        self.queue.put(None)
+
+
+class BidiRepliesTest(unittest.TestCase):
+    """#765: a reply that comes after its command stopped waiting (a timeout, a cancel, `until`) is not kept.
+    #831: a command for a call already cancelled is never sent."""
+
+    def connect(self, **attributes) -> bidi_mod.Bidi:
+        socket_class = type("Socket", (RepliesSocket,), attributes)
+        with mock.patch.object(bidi_mod, "WebSocket", socket_class):
+            connection = bidi_mod.Bidi(9)
+        self.addCleanup(connection.ws.close)
+        return connection
+
+    def read_through(self, connection: bidi_mod.Bidi) -> None:
+        """Wait until the reader has handled everything queued so far: an event queued after it, and then seen."""
+        mark = connection.mark()
+        connection.ws.queue.put(json.dumps({"type": "event", "method": "test.flush", "params": {"context": "x"}}))
+        self.assertIsNotNone(connection.wait_event("test.flush", "x", mark, 5))
+
+    def answer_late(self, connection: bidi_mod.Bidi, command_id: int) -> None:
+        connection.ws.queue.put(json.dumps({"type": "success", "id": command_id, "result": {"late": True}}))
+        self.read_through(connection)
+
+    def test_a_reply_after_the_timeout_is_not_kept(self):
+        connection = self.connect()
+        with self.assertRaises(bidi_mod.BidiError) as caught:
+            connection.command("script.evaluate", {}, timeout=0.05)
+        self.assertEqual(caught.exception.error, "timeout")
+        self.answer_late(connection, connection.ws.sent[-1]["id"])
+        self.assertEqual(connection._results, {})
+        self.assertEqual(connection._waiting, set())
+
+    def test_a_reply_after_the_cancel_is_not_kept(self):
+        cancel = threading.Event()
+        connection = self.connect(on_send=lambda _socket, _sent: cancel.set())  # cancelled while it waits
+        with self.assertRaises(bidi_mod.Cancelled):
+            connection.command("script.evaluate", {}, cancel=cancel)
+        self.assertEqual(len(connection.ws.sent), 1)  # not cancelled yet when it was sent
+        self.answer_late(connection, connection.ws.sent[-1]["id"])
+        self.assertEqual(connection._results, {})
+        self.assertEqual(connection._waiting, set())
+
+    def test_a_reply_after_until_is_not_kept(self):
+        prompt = {"type": "event", "method": "browsingContext.userPromptOpened", "params": {"context": "t1"}}
+        connection = self.connect(on_send=lambda socket, _sent: socket.queue.put(json.dumps(prompt)))
+        mark = connection.mark()
+        self.assertIsNone(connection.command("input.performActions", {}, until=(prompt["method"], "t1", mark)))
+        self.answer_late(connection, connection.ws.sent[-1]["id"])
+        self.assertEqual(connection._results, {})
+        self.assertEqual(connection._waiting, set())
+
+    def test_a_reply_in_time_is_returned_and_not_kept(self):
+        connection = self.connect(answers={"script.evaluate": {"ok": 1}})
+        self.assertEqual(connection.command("script.evaluate", {}), {"ok": 1})
+        self.assertEqual(connection._results, {})
+        self.assertEqual(connection._waiting, set())
+        # A reply to no command it sent (an id it never used, or one answered already) is not kept either.
+        self.answer_late(connection, connection.ws.sent[-1]["id"])
+        self.answer_late(connection, 10_000)
+        self.assertEqual(connection._results, {})
+
+    def test_a_command_for_a_call_already_cancelled_is_not_sent(self):
+        cancel = threading.Event()
+        cancel.set()
+        connection = self.connect(answers={"input.setFiles": {}})
+        with self.assertRaises(bidi_mod.Cancelled):
+            connection.command("input.setFiles", {"context": "t1"}, cancel=cancel)
+        self.assertEqual(connection.ws.sent, [])
+        self.assertEqual(connection._waiting, set())
+        # Without the cancel the same connection still sends and answers.
+        self.assertEqual(connection.command("input.setFiles", {"context": "t1"}), {})
+        self.assertEqual([s["method"] for s in connection.ws.sent], ["input.setFiles"])
+
+    # #1384: a reply or an event of a shape the waits cannot use is refused by the reader, as #1358's are, so the
+    # command waiting on it fails with BidiError("disconnected") and the connection is marked refused (#1350). Before,
+    # it was kept and failed later in the caller's thread, outside BidiError, or was returned as is.
+
+    def assert_refused(self, connection: bidi_mod.Bidi, caught: BaseException) -> None:
+        self.assertIsInstance(caught, bidi_mod.BidiError)
+        self.assertEqual(caught.error, "disconnected")
+        self.assertTrue(connection.disconnected)
+        self.assertIs(connection.refused, True)
+
+    def test_an_event_whose_params_are_not_an_object_is_refused(self):
+        prompt = "browsingContext.userPromptOpened"
+        for params in ([], None, "x"):
+            event = {"type": "event", "method": prompt, "params": params}
+            with self.subTest(params=params, wait="until"):
+                connection = self.connect(on_send=lambda socket, _sent, event=event: socket.queue.put(json.dumps(event)))
+                mark = connection.mark()
+                with self.assertRaises(Exception) as caught:
+                    connection.command("input.performActions", {}, timeout=1, until=(prompt, "t1", mark))
+                self.assert_refused(connection, caught.exception)
+            with self.subTest(params=params, wait="wait_event"):
+                connection = self.connect()
+                mark = connection.mark()
+                connection.ws.queue.put(json.dumps(event))
+                self.assertIsNone(connection.wait_event(prompt, "t1", mark, 1))
+                with self.assertRaises(Exception) as caught:
+                    connection.command("script.evaluate", {}, timeout=1)
+                self.assert_refused(connection, caught.exception)
+
+    def test_an_error_reply_whose_error_or_message_is_not_a_string_is_refused(self):
+        # Before: an int or null message raised TypeError, an object KeyError, and a list became the BidiError's text.
+        for fields in ({"message": 1}, {"message": None}, {"message": {}}, {"message": ["x"]}, {"error": 1}, {"error": None}):
+            reply = {"type": "error", "error": "unknown error", "message": "", **fields}
+
+            def answer(socket, sent, reply=reply):
+                socket.queue.put(json.dumps({**reply, "id": sent["id"]}))
+
+            with self.subTest(fields):
+                connection = self.connect(on_send=answer)
+                with self.assertRaises(Exception) as caught:
+                    connection.command("script.evaluate", {}, timeout=1)
+                self.assert_refused(connection, caught.exception)
+
+    def test_a_success_reply_whose_result_is_not_an_object_is_refused(self):
+        for result in ([], "x", 1, True):
+            with self.subTest(result=result):
+                connection = self.connect(answers={"script.evaluate": result})
+                with self.assertRaises(Exception) as caught:  # before: returned as is, to callers that call .get on it
+                    connection.command("script.evaluate", {}, timeout=1)
+                self.assert_refused(connection, caught.exception)
+
+    def test_a_null_result_is_not_taken_for_the_until_event(self):
+        # Before: `"result": null` came back as None, what `command` returns when the `until` event came first, so a
+        # click with `until` read it as a dialog that opened. No such event comes here.
+        connection = self.connect(answers={"input.performActions": None})
+        mark = connection.mark()
+        with self.assertRaises(Exception) as caught:
+            connection.command("input.performActions", {}, timeout=1, until=("browsingContext.userPromptOpened", "t1", mark))
+        self.assert_refused(connection, caught.exception)
+        # A result that is absent stays an empty one, as before.
+        bare = {"type": "success"}
+        connection = self.connect(on_send=lambda socket, sent: socket.queue.put(json.dumps({**bare, "id": sent["id"]})))
+        self.assertEqual(connection.command("script.evaluate", {}, timeout=1), {})
+        self.assertIs(connection.refused, False)
+
+
+class FormsDropWhenCancelledTest(Home):
+    """#831: the drop of the forms a call was refused for still goes out when the refusal came from a cancel (the
+    question answered as the call was cancelled), while an ordinary command for that call is no longer sent."""
+
+    CART = "https://example.org/cart"
+
+    def test_the_drop_goes_out_and_an_ordinary_command_does_not(self):
+        cancel = threading.Event()
+        dropped = {"type": "success", "result": {"type": "number", "value": 1}, "realm": "realm-1"}
+        socket_class = type("Socket", (RepliesSocket,), {"answers": {"script.callFunction": dropped}})
+        with mock.patch.object(bidi_mod, "WebSocket", socket_class):
+            connection = bidi_mod.Bidi(9)
+        self.addCleanup(connection.ws.close)
+        agent, _ = registry.add("forms-cancel", "other", "assisted")
+        approver = Approve("once", meanwhile=cancel.set)  # the call is cancelled while the person answers
+        bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
+        bridge._cancel = cancel
+        bridge._forms_ever = True
+        bridge.owner["t1"] = ""  # what the tab's lookup (bidi(tab), _owner) records: the stand-in for bidi does not
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        for name, how in (
+            ("bidi", {"return_value": connection}),
+            ("_url_of", {"return_value": self.CART}),
+            ("_forms_where", {"return_value": ["realm-1"]}),
+        ):
+            stack.enter_context(mock.patch.object(tools.Bridge, name, **how))
+        with self.assertRaises(tools.Denied) as caught:
+            bridge._forms_settle("t1", self.CART, "The click", [], cancel)
+        self.assertEqual(caught.exception.decision.reason, "cancelled")
+        self.assertEqual(caught.exception.detail, "The click was done; the form the page then tried to send was not sent.")
+        self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+        self.assertEqual(
+            [(s["method"], s["params"]["functionDeclaration"], s["params"]["target"]) for s in connection.ws.sent],
+            [("script.callFunction", tools.FORMS_DROP_FN, {"realm": "realm-1"})],
+        )
+        # What the call would send on its own behalf now stops at the cancel, before it is sent.
+        with self.assertRaises(bidi_mod.Cancelled):
+            bridge._in_realms("t1", ["realm-1"], tools.FORMS_SEND_FN, cancel)
+        self.assertEqual(len(connection.ws.sent), 1)
+
+
+class FormsDropOfATabGoneTest(Home):
+    """#1414, left by #1367: a form refused after an action (a navigation, a click) is dropped in the tab, and that drop
+    looked the tab up again (bidi(tab), _owner). When the AI Workspace's engine ended while the person was asked, the
+    tab is no longer in the owner's list, and that lookup started a new engine, only to find no tab in it. The drop
+    is skipped then: no engine starts, and the refusal says what it said."""
+
+    CART = "https://example.org/cart"
+
+    def test_the_drop_starts_no_engine_and_the_refusal_is_the_same(self):
+        for what, let_go in (("The navigation", False), ("The navigation", True), ("The click", False)):
+            with self.subTest(what=what, let_go=let_go):
+                agent, _ = registry.add(f"forms-gone-{len(registry.load()['agents'])}", "other", "assisted")
+                bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+                bridge._forms_ever = True
+                bridge.owner["t1"] = ""  # what the tab's lookup recorded before the question
+                bridge.workspace = mock.Mock()  # its engine runs
+                bridge.workspace_factory = factory = mock.Mock()
+                factory.return_value.start.return_value.command.return_value = {"contexts": []}
+
+                def engine_ends(bridge=bridge):  # while the person is asked (close() after a stop that was turned off again)
+                    bridge.owner.clear()
+                    bridge.elements.clear()
+                    bridge.workspace = None  # a lookup would make another AI Workspace and start its engine
+
+                approver = Approve("deny", meanwhile=engine_ends)
+                bridge.approver = approver
+                with (
+                    mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+                    mock.patch.object(tools.Bridge, "_forms_where", return_value=["realm-1"]),
+                    self.assertRaises(tools.Denied) as caught,
+                ):
+                    bridge._forms_settle("t1", self.CART, what, [], threading.Event(), let_go=let_go)
+                factory.assert_not_called()
+                factory.return_value.start.assert_not_called()
+                self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+                page = "the page it led to" if let_go else "the page"
+                self.assertEqual(caught.exception.detail,
+                                 f"{tools._done(what, let_go)}; the form {page} then tried to send was not sent.")  # fmt: skip
 
 
 class WebSocketTest(unittest.TestCase):
@@ -5173,6 +9562,108 @@ class WebSocketTest(unittest.TestCase):
             WebSocket("192.0.2.1", 9)
 
 
+class BidiDropTest(unittest.TestCase):
+    """#1350: why the engine's connection dropped, with the real reader and framing against a tiny local server. The
+    engine closed it (a close frame, or its end of the socket), or the reader refused what it read (a message over the
+    64 MiB limit, a masked frame, an unknown opcode, text that is not JSON or not UTF-8) while the engine may still run.
+    Only the first is an engine quitting by itself, which the Bridge then gives the time a clean shutdown takes. A text
+    that is JSON but not an object, an event whose method is not a string, or JSON nested deeper than the parser goes
+    (RecursionError, not a ValueError) is refused the same way (#1358), and so is an event whose params are not an
+    object, an error reply whose error or message is not a string, and a success reply whose result is not an object
+    (#1384)."""
+
+    # Balanced, so only its depth is wrong; a million levels, far past the limit of any Python the tests run on.
+    DEEP = b"[" * 1_000_000 + b"]" * 1_000_000
+
+    def test_the_deep_text_is_past_the_parser_s_limit(self):
+        # The refusal it stands for is a RecursionError: a depth this Python parses, or one that ends as a ValueError,
+        # would test something else.
+        with self.assertRaises(RecursionError):
+            json.loads(self.DEEP)
+
+    def connect(self, frames: list[bytes], *, close: bool) -> bidi_mod.Bidi:
+        """A Bidi to a server that answers session.new, then sends `frames`, then closes its end (`close`) or keeps it
+        open until the client closes."""
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+
+        def run():
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(10)
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    data += conn.recv(4096)
+                key = next(
+                    line.split(":", 1)[1].strip()
+                    for line in data.decode().split("\r\n")
+                    if line.lower().startswith("sec-websocket-key")
+                )
+                accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()  # noqa: S324
+                conn.sendall(
+                    (
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                    ).encode()
+                )
+                conn.recv(4096)  # session.new, the connection's first command (id 1)
+                answer = json.dumps({"type": "success", "id": 1, "result": {}}).encode()
+                conn.sendall(WebSocketTest.frame(0x1, answer) + b"".join(frames))
+                if not close:
+                    with contextlib.suppress(OSError):
+                        while conn.recv(65536):
+                            pass
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        connection = bidi_mod.Bidi(listener.getsockname()[1])
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(connection.ws.close)
+        return connection
+
+    def test_the_reader_tells_an_engine_that_closed_from_a_frame_it_refused(self):
+        frame = WebSocketTest.frame
+        for case, frames, close, refused in (
+            ("close frame", [frame(0x8, struct.pack(">H", 1000))], True, False),
+            ("end of the socket", [], True, False),
+            ("over 64 MiB", [bytes([0x81, 127]) + struct.pack(">Q", 64 * 1024 * 1024 + 1)], False, True),
+            ("masked", [bytes([0x81, 0x82]) + b"\x00\x00\x00\x00{}"], False, True),
+            ("unknown opcode", [frame(0x3, b"x")], False, True),
+            ("not JSON", [frame(0x1, b"not json")], False, True),
+            ("not UTF-8", [frame(0x1, b'"\xff"')], False, True),
+            # JSON that is not an object (#1358): before, the reader ended on a TypeError or an AttributeError without
+            # marking the connection dropped, and a command waited for its own timeout.
+            ("a list", [frame(0x1, b"[]")], False, True),
+            ("a number", [frame(0x1, b"1")], False, True),
+            ("a string", [frame(0x1, b'"x"')], False, True),
+            ("null", [frame(0x1, b"null")], False, True),
+            ("an event whose method is not a string", [frame(0x1, b'{"type": "event", "method": []}')], False, True),
+            ("nested past the parser's limit", [frame(0x1, self.DEEP)], False, True),
+            # A reply or an event of a shape the waits cannot use (#1384): before, it was kept, and failed later in the
+            # caller's thread outside BidiError, or was returned as is. Refused whether a command waits for it or not.
+            ("an event whose params are a list", [frame(0x1, b'{"type": "event", "method": "m", "params": []}')], False, True),
+            ("an event whose params are null", [frame(0x1, b'{"type": "event", "method": "m", "params": null}')], False, True),
+            ("an error reply whose error is not a string", [frame(0x1, b'{"type": "error", "id": 2, "error": 1}')], False, True),
+            ("an error reply whose message is a number", [frame(0x1, b'{"type": "error", "id": 2, "message": 1}')], False, True),
+            ("an error reply whose message is null", [frame(0x1, b'{"type": "error", "id": 2, "message": null}')], False, True),
+            ("an error reply whose message is a dict", [frame(0x1, b'{"type": "error", "id": 2, "message": {}}')], False, True),
+            ("a success reply whose result is a list", [frame(0x1, b'{"type": "success", "id": 2, "result": []}')], False, True),
+            ("a success reply whose result is null", [frame(0x1, b'{"type": "success", "id": 2, "result": null}')], False, True),
+        ):
+            with self.subTest(case):
+                connection = self.connect(frames, close=close)
+                deadline = time.monotonic() + 5
+                while not connection.disconnected and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(connection.disconnected)
+                self.assertIs(connection.refused, refused)
+                with self.assertRaises(bidi_mod.BidiError) as caught:  # nothing more is sent on it
+                    connection.command("browser.close", {}, timeout=1)
+                self.assertEqual(caught.exception.error, "disconnected")
+
+
 class CliTest(Home):
     def test_printed_configs_are_valid_and_nothing_else_is_written(self):
         before = set(Path.home().glob(".codex/*")) | set(Path.home().glob(".claude.json"))
@@ -5212,6 +9703,50 @@ class CliTest(Home):
         self.assertNotIn("debugging", registry.get(agent["id"])["grants"])
 
 
+class AssistantForgetKeyringTest(Home):
+    """#1375: removing the assistant stops when the system keyring cannot confirm its key is gone (#1324). The answer
+    of `nulavio ai assistant` keeps the keyring's code and says, beside it, what happened and what the person can do.
+    The refusal itself is unchanged: the provider stays configured and its agent is not revoked."""
+
+    NO_SERVICE = "The name org.freedesktop.secrets was not provided by any .service files"
+
+    def forget(self, secret_tool: Path) -> dict:
+        request = io.StringIO(json.dumps({"op": "forget", "profile": "/home/u/profile"}) + "\n")
+        out = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"NULAVIO_SECRET_TOOL": str(secret_tool)}),
+            mock.patch.object(sys, "stdin", request),
+            contextlib.redirect_stdout(out),
+        ):
+            self.assertEqual(ai_cli._assistant(None), 0)
+        return json.loads(out.getvalue())
+
+    def test_a_forget_the_keyring_refuses_says_what_happened_and_what_to_do(self):
+        # A local model saved without a key: no keyring is used until the removal.
+        state = assistant.configure("openai", "http://127.0.0.1:9/v1", "modelo-de-teste", "", None)
+        no_service = self.home / "secret-tool-no-service"
+        no_service.write_text(
+            f"#!{sys.executable} -I\nimport sys\nsys.stderr.write({self.NO_SERVICE + chr(10)!r})\nsys.exit(1)\n"
+        )
+        no_service.chmod(0o700)
+        for tool, code, words in (
+            (no_service, "keyring-clear-failed", "Unlock or start the system keyring, then try again"),
+            (self.home / "no-secret-tool-here", "keyring-unavailable", "then try again"),
+        ):
+            with self.subTest(code=code):
+                answer = self.forget(tool)
+                self.assertEqual(answer["error"], code)  # the code the Shell words, unchanged
+                detail = answer["detail"]
+                self.assertTrue(detail.startswith("the assistant was not removed"), detail)
+                self.assertIn("system keyring", detail)
+                self.assertIn(words, detail)
+                self.assertNotIn("\n", detail)
+                self.assertTrue(assistant.state()["configured"])
+                self.assertFalse(registry.get(state["agent"]["id"]).get("revoked"))
+        # What secret-tool wrote goes with the words, so the person can tell which keyring problem it is.
+        self.assertIn(self.NO_SERVICE, self.forget(no_service)["detail"])
+
+
 class AutonomyControlsTest(Home):
     """S7: pause, new key, client evidence, approvals in the browser, activity retention, the Settings API."""
 
@@ -5243,7 +9778,11 @@ class AutonomyControlsTest(Home):
         other, _ = registry.add("o", "other", "assisted")
         self.assertTrue(registry.record_client(other["id"], "anything"))
 
-    def answer_when_seen(self, answer, delay=0.1):
+    @staticmethod
+    def answer_when_seen(answer, delay=0.1, said=None):
+        """Plays a Nulavio window: it takes the request, then the person answers; `said` gets what the page is told
+        ("answered", or the error it shows)."""
+
         def run():
             folder = registry.requests_dir()
             for _ in range(100):
@@ -5252,7 +9791,14 @@ class AutonomyControlsTest(Home):
                     request = pending[0]
                     request.with_suffix(".seen").touch()
                     time.sleep(delay)
-                    registry.answer_request(request.stem, answer)
+                    try:
+                        registry.answer_request(request.stem, answer)
+                    except registry.RegistryError as exc:
+                        result = str(exc)
+                    else:
+                        result = "answered"
+                    if said is not None:
+                        said.append(result)
                     return
                 time.sleep(0.05)
 
@@ -5261,13 +9807,17 @@ class AutonomyControlsTest(Home):
         return thread
 
     def test_browser_approver(self):
+        """#1328: the approver acknowledges the answer it uses (`<id>.taken`), and only then is the page told it was
+        answered; the acknowledgement goes with the request's other files."""
         agent, _ = registry.add("b", "other", "restricted")
         for answer in ("once", "session", "deny"):
-            thread = self.answer_when_seen(answer)
+            said: list[str] = []
+            thread = self.answer_when_seen(answer, said=said)
             approver = registry.BrowserApprover(fallback=Approve("deny"), notice=3, timeout=5, poll=0.05)
             self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", "https://example.org"), answer)
             thread.join()
-        self.assertEqual(list(registry.requests_dir().iterdir()), [])  # nothing left behind
+            self.assertEqual(said, ["answered"], answer)
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])  # nothing left behind, the acknowledgement neither
 
     def test_request_file_has_risk_place_and_expiry(self):
         """SB-01: the request page shows the risk tier, where the agent acts and when silence means no."""
@@ -5366,11 +9916,13 @@ class AutonomyControlsTest(Home):
             ("cancel", lambda a: cancel.set()),
             ("stop", lambda a: registry.set_stopped(True)),
             ("pause", lambda a: registry.pause(a, True)),
+            ("rotate", registry.rotate_token),  # #817: the key the calling session holds was replaced
         )
         real_write = registry.paths.write_private_file
         for name, act in cases:
             with self.subTest(name):
                 agent, _ = registry.add("o", "other", "restricted")
+                key = agent["token_sha256"]
                 cancel.clear()
                 act(agent["id"])
                 written: list[str] = []
@@ -5383,7 +9935,8 @@ class AutonomyControlsTest(Home):
                 approver = registry.BrowserApprover(fallback=Approve("once"), notice=3, timeout=30, poll=0.05,
                                                     on_request=shown.append)  # fmt: skip
                 with mock.patch.object(registry.paths, "write_private_file", write):
-                    self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None, cancel=cancel), "deny")
+                    self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None, cancel=cancel,
+                                                  key_sha256=key), "deny")  # fmt: skip
                 self.assertEqual((written, shown), ([], []))
                 registry.set_stopped(False)
 
@@ -5454,6 +10007,122 @@ class AutonomyControlsTest(Home):
                 self.assertEqual(shown, [])
                 self.assertEqual(len(written), 0 if when == "read" else 1)  # a stop during the read writes nothing
                 self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_a_request_called_off_while_it_is_written_is_never_published(self):
+        """#838: a pause, a revocation, a new key, a cancel or the stop while the request is written. It is written
+        under a name the window's watcher does not pick up (`<id>.tmp`) and published (`<id>.json`) only after a last
+        check, so no window can take it meanwhile, the assistant's stream is not told of it, and it is removed."""
+        self.addCleanup(registry.set_stopped, False)
+        cancel = threading.Event()
+        real_write = registry.paths.write_private_file
+        cases = (
+            ("pause", lambda a: registry.pause(a, True)),
+            ("revoke", registry.revoke),
+            ("rotate", registry.rotate_token),
+            ("cancel", lambda a: cancel.set()),
+            ("stop", lambda a: registry.set_stopped(True)),
+        )
+        for name, act in cases:
+            with self.subTest(name):
+                registry.set_stopped(False)
+                cancel.clear()
+                agent, _ = registry.add(f"w {name}", "other", "restricted")
+                calling, key = registry.get(agent["id"]), agent["token_sha256"]
+                published: list[list[str]] = []
+
+                def write(path, *args, act=act, agent_id=agent["id"], published=published, **kwargs):
+                    real_write(path, *args, **kwargs)
+                    if Path(path).parent == registry.requests_dir():
+                        published.append(sorted(p.name for p in registry.requests_dir().glob("*.json")))
+                        act(agent_id)  # while the request was written
+
+                shown: list[dict] = []
+                approver = registry.BrowserApprover(fallback=Approve("once"), notice=3, timeout=30, poll=0.05,
+                                                    on_request=shown.append)  # fmt: skip
+                with mock.patch.object(registry.paths, "write_private_file", write):
+                    self.assertEqual(approver.ask(calling, "interact", None, cancel=cancel, key_sha256=key), "deny")
+                self.assertEqual(published, [[]])  # written once, and never where a window looks
+                self.assertEqual(shown, [])
+                self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_a_request_cancelled_during_the_last_check_is_never_published(self):
+        """#838: a cancel that comes while the last check before publishing reads the registry (after it looked at the
+        cancel) is still seen before the request is renamed into place: nothing is published and no one is told."""
+        agent, _ = registry.add("l", "other", "restricted")
+        calling = registry.get(agent["id"])
+        cancel = threading.Event()
+        real_load, real_write = registry.load, registry.paths.write_private_file
+        written: list[str] = []
+        published: list[list[str]] = []
+
+        def load(*args, **kwargs):
+            if written:
+                cancel.set()  # only during a registry read after the request was written
+            return real_load(*args, **kwargs)
+
+        def write(path, *args, **kwargs):
+            real_write(path, *args, **kwargs)
+            if Path(path).parent == registry.requests_dir():
+                written.append(Path(path).name)
+
+        def told(body):
+            published.append(sorted(p.name for p in registry.requests_dir().iterdir()))
+
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=3, timeout=30, poll=0.05, on_request=told)
+        with mock.patch.object(registry, "load", load), mock.patch.object(registry.paths, "write_private_file", write):
+            self.assertEqual(approver.ask(calling, "interact", None, cancel=cancel), "deny")
+        self.assertEqual(len(written), 1)
+        self.assertEqual(published, [])
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_a_request_is_published_whole_and_only_then_told(self):
+        """#838: the request is written as `<id>.tmp`, which no window and no overview picks up, and renamed to
+        `<id>.json` before the assistant's stream is told of it; a request no window takes still goes to the next
+        approver, and its files go."""
+        agent, _ = registry.add("p", "other", "restricted")
+        real_write = registry.paths.write_private_file
+        at_write: list[list[str]] = []
+        at_told: list[list[str]] = []
+
+        def write(path, *args, **kwargs):
+            real_write(path, *args, **kwargs)
+            if Path(path).parent == registry.requests_dir():
+                at_write.append(sorted(p.suffix for p in registry.requests_dir().iterdir()))
+                self.assertEqual(registry.pending_requests(), [])  # not listed by Settings' overview yet
+
+        def told(body):
+            at_told.append(sorted(p.name for p in registry.requests_dir().iterdir()))
+            self.assertEqual([r["id"] for r in registry.pending_requests()], [body["id"]])
+
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=0.1, timeout=30, poll=0.02, on_request=told)
+        with mock.patch.object(registry.paths, "write_private_file", write):
+            self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None), "once")
+        self.assertEqual(at_write, [[".tmp"]])
+        self.assertEqual(len(at_told), 1)
+        self.assertEqual([Path(name).suffix for name in at_told[0]], [".json"])
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_a_published_request_is_as_young_as_its_publication(self):
+        """#838 review: the window's watcher leaves a request younger than PLACE_GRACE_MS (2 s) to the task's own
+        event, by the file's time. A last check that took a while must not publish a request that already looks old,
+        or a window could open it before the task's own panel."""
+        agent, _ = registry.add("p", "other", "restricted")
+        real_called_off = registry._called_off
+        ages: list[float] = []
+
+        def slow_check(*args, **kwargs):
+            for staged in registry.requests_dir().glob("*.tmp"):
+                os.utime(staged, (time.time() - 30, time.time() - 30))  # written 30 s before the last check ended
+            return real_called_off(*args, **kwargs)
+
+        def told(body):
+            ages.append(time.time() - (registry.requests_dir() / f"{body['id']}.json").stat().st_mtime)
+
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=0.1, timeout=30, poll=0.02, on_request=told)
+        with mock.patch.object(registry, "_called_off", slow_check):
+            self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None), "once")
+        self.assertEqual(len(ages), 1)
+        self.assertLess(ages[0], 2)
 
     def test_a_session_marker_says_who_is_connected_only_while_it_runs(self):
         """UX5-I2: the bridge writes <state>/ai/sessions/<id>.json (0600) with its pid, removed at the end."""
@@ -5635,6 +10304,236 @@ class DisconnectTest(Home):
             registry.answer_request(base.name, "once")
         self.assertEqual(list(registry.requests_dir().iterdir()), [])
 
+    def test_an_answer_read_as_the_call_is_cancelled_is_not_reported_as_answered(self):
+        """#1328 (#863, case 1): the person's answer and the cancel arrive together. The call is denied, and the page
+        is told the request is no longer waiting, not that it was answered."""
+        agent, _ = registry.add("c", "other", "restricted")
+        cancel = threading.Event()
+        real_write, real_sleep = registry.paths.write_private_file, time.sleep
+        # Together for the approver (#1404): it looks only while it holds `looking`, which it lets go of only while it
+        # sleeps between two looks, and the cancel and the answer arrive within one hold of it. A look sees neither or
+        # both, so it never takes an answer whose cancel is not set yet, nor sees a cancel with no answer.
+        looking, approver_thread = threading.Lock(), threading.current_thread()
+
+        def write(path, *args, **kwargs):
+            if Path(path).suffix != ".answer":
+                return real_write(path, *args, **kwargs)
+            with looking:
+                cancel.set()  # the agent's client goes away as the answer lands
+                return real_write(path, *args, **kwargs)
+
+        def sleep(seconds):
+            if threading.current_thread() is not approver_thread:
+                return real_sleep(seconds)
+            looking.release()
+            try:
+                real_sleep(seconds)
+            finally:
+                looking.acquire()
+
+        said: list[str] = []
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=5, timeout=30, poll=0.05)
+        with mock.patch.object(registry.paths, "write_private_file", write):
+            thread = AutonomyControlsTest.answer_when_seen("once", said=said)
+            with looking, mock.patch.object(registry.time, "sleep", sleep):
+                self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None, cancel=cancel), "deny")
+            thread.join(10)
+        self.assertEqual(said, ["no such request (expired?)"])
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_an_answer_removed_by_the_clean_up_before_it_was_taken_is_not_reported_as_answered(self):
+        """#1328: the call ended (its approver's clean-up ran) between the answer's writing and the look at its
+        request: no acknowledgement came, so the page is told the request is no longer waiting."""
+        base = registry.requests_dir() / "fedcba9876543210"
+        base.with_suffix(".json").write_text("{}")
+        real_write = registry.paths.write_private_file
+
+        def write(path, *args, **kwargs):
+            real_write(path, *args, **kwargs)
+            for suffix in (".tmp", ".answer", ".json", ".seen", ".answer", ".taken"):  # BrowserApprover.ask's finally
+                base.with_suffix(suffix).unlink(missing_ok=True)
+
+        with mock.patch.object(registry.paths, "write_private_file", write), self.assertRaises(registry.RegistryError):
+            registry.answer_request(base.name, "once")
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_an_answer_no_bridge_took_in_time_is_withdrawn_and_never_used(self):
+        """#1328: an answer the approver did not take within answer_request()'s wait is withdrawn before the page is
+        told the request is no longer waiting, so an approver that looks later finds no answer and the call is not
+        allowed by it."""
+        agent, _ = registry.add("s", "other", "restricted")
+        said: list[str] = []
+        self.enterContext(mock.patch.object(registry, "ANSWER_WAIT", 0.3))
+        # The approver is held until the page's answer_request() is over, whenever it first sees the answer: that is
+        # the slow look, so the order does not depend on timing (#1340 review).
+        answered = threading.Event()
+        real_answer, real_take = registry.answer_request, registry._take
+
+        def answer_request(*args, **kwargs):
+            try:
+                return real_answer(*args, **kwargs)
+            finally:
+                answered.set()
+
+        def take(base):
+            answered.wait(10)
+            return real_take(base)
+
+        self.enterContext(mock.patch.object(registry, "answer_request", answer_request))
+        self.enterContext(mock.patch.object(registry, "_take", take))
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=5, timeout=1.5, poll=0.05)
+        thread = AutonomyControlsTest.answer_when_seen("once", delay=0.0, said=said)
+        self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None), "deny")
+        thread.join(10)
+        self.assertTrue(answered.is_set())
+        self.assertEqual(said, ["no such request (expired?)"])
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_an_answer_acknowledged_at_once_is_still_the_one_used(self):
+        """#1340 review: answer_request() may remove the acknowledgement the moment the rename makes it, before the
+        approver reads the answer; the approver reads through the file it opened before the rename, so the call
+        uses the answer the page was told was taken. If another answer replaced the file in between, nothing is
+        acknowledged and the call is denied."""
+        real_rename = os.rename
+        for case in ("acknowledged at once", "replaced before the rename"):
+            with self.subTest(case):
+                base = registry.requests_dir() / "0123456789abcdef"
+                registry.paths.write_private_file(base.with_suffix(".answer"), "once")
+
+                def rename(src, dst, case=case, base=base):
+                    if case == "replaced before the rename":
+                        registry.paths.write_private_file(base.with_suffix(".answer"), "session")
+                    real_rename(src, dst)
+                    if case == "acknowledged at once":
+                        Path(dst).unlink()  # answer_request() saw it and removed it
+
+                with mock.patch.object(registry.os, "rename", rename):
+                    value = registry._take(base)
+                self.assertEqual(value, "once" if case == "acknowledged at once" else "deny")
+                self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_an_answer_that_cannot_be_opened_is_not_taken(self):
+        """#1340 recheck: an answer the approver cannot open (a link, too many open files) is denied without the
+        rename, so no acknowledgement is made and answer_request() withdraws it: the page says expired, not answered."""
+        base = registry.requests_dir() / "0123456789abcdee"
+        target = registry.requests_dir() / "elsewhere"
+        for case in ("a link", "too many open files"):
+            with self.subTest(case):
+                if case == "a link":
+                    target.write_text("session")
+                    base.with_suffix(".answer").symlink_to(target)
+                    opened = contextlib.nullcontext()
+                else:
+                    registry.paths.write_private_file(base.with_suffix(".answer"), "once")
+                    opened = mock.patch.object(registry.os, "open", side_effect=OSError(errno.EMFILE, "too many"))
+                with opened:
+                    self.assertEqual(registry._take(base), "deny")
+                self.assertTrue(base.with_suffix(".answer").is_symlink() or base.with_suffix(".answer").exists())
+                self.assertFalse(base.with_suffix(".taken").exists())
+                base.with_suffix(".answer").unlink()
+                target.unlink(missing_ok=True)
+
+    def test_a_killed_bridges_requests_are_not_listed_and_are_removed(self):
+        """#850: a bridge killed before its clean-up leaves its request files. Settings' overview does not list a
+        request whose time has passed, or one that cannot be read, and removes their files; one still waiting is
+        listed and kept. An expired one is removed only after a margin, while its bridge may still read an answer."""
+        folder = registry.requests_dir()
+
+        def write(request_id: str, expires: str | None, *extra: str, body: str | None = None) -> None:
+            data = {"id": request_id, "agent": "Codex", "capability": "interact"}
+            if expires is not None:
+                data["expires"] = expires
+            (folder / f"{request_id}.json").write_text(body if body is not None else json.dumps(data))
+            for suffix in extra:
+                (folder / f"{request_id}{suffix}").write_text("once" if suffix == ".answer" else "")
+
+        at = registry.now()
+
+        def stamp(seconds: int) -> str:
+            return (at + _dt.timedelta(seconds=seconds)).isoformat(timespec="seconds")
+
+        write("1111111111111111", stamp(-600), ".seen", ".answer", ".taken")  # long gone: a killed bridge's, answered
+        write("2222222222222222", stamp(-1))  # just ended: its bridge may still be reading an answer
+        write("3333333333333333", stamp(110), ".seen")  # waiting for the person
+        write("4444444444444444", None, body="{not json")
+        write("5555555555555555", None)  # no time
+        write("6666666666666666", "soon")
+        write("7777777777777777", "2026-01-01T00:00:00")  # no zone: not one the bridge writes
+        (folder / "notes.json").write_text("{}")  # not a request's name
+        with mock.patch.object(registry, "now", return_value=at):
+            listed = registry.pending_requests()
+        self.assertEqual([request.get("id") for request in listed], ["3333333333333333"])
+        self.assertEqual(
+            sorted(path.name for path in folder.iterdir()),
+            ["2222222222222222.json", "3333333333333333.json", "3333333333333333.seen", "notes.json"],
+        )
+        self.assertEqual([r["id"] for r in ai_cli.api_request({"op": "overview"})["requests"]], ["3333333333333333"])
+
+    def test_a_request_a_killed_bridge_never_published_is_not_listed_and_is_removed(self):
+        """#838: a bridge killed between writing its request (`<id>.tmp`) and publishing it leaves that file. Settings'
+        overview never lists it, and removes it as it does a published one: one that cannot be read or says no time at
+        once, one whose time has passed 30 s after it; one still in its time stays for its bridge to publish."""
+        folder = registry.requests_dir()
+        at = registry.now()
+
+        def write(request_id: str, seconds: int | None, body: str | None = None) -> None:
+            data = {"id": request_id, "agent": "Codex", "capability": "interact"}
+            if seconds is not None:
+                data["expires"] = (at + _dt.timedelta(seconds=seconds)).isoformat(timespec="seconds")
+            (folder / f"{request_id}.tmp").write_text(body if body is not None else json.dumps(data))
+
+        write("1111111111111111", -600)  # long gone
+        write("2222222222222222", -1)  # just ended
+        write("3333333333333333", 110)  # its bridge is about to publish it or remove it
+        write("4444444444444444", None, body="{not json")
+        write("5555555555555555", None)
+        (folder / "notes.tmp").write_text("{}")  # not a request's name
+        with mock.patch.object(registry, "now", return_value=at):
+            self.assertEqual(registry.pending_requests(), [])
+        self.assertEqual(
+            sorted(path.name for path in folder.iterdir()), ["2222222222222222.tmp", "3333333333333333.tmp", "notes.tmp"]
+        )
+
+    def test_a_requests_clean_up_removes_an_unpublished_request(self):
+        """#838: the request's clean-up (BrowserApprover.ask's, and the overview's) removes `<id>.tmp` too."""
+        base = registry.requests_dir() / "0123456789abcdef"
+        for suffix in (".tmp", ".json", ".seen", ".answer", ".taken"):
+            base.with_suffix(suffix).write_text("")
+        registry._remove_request(base)
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_a_page_open_when_its_bridge_is_killed_is_not_told_answered_and_nothing_is_granted(self):
+        """#850, #1328: a bridge killed while its request's page was open leaves the request taken and still on disk.
+        An answer there finds no bridge to take it: after a short wait it is withdrawn and the page is told the request
+        is no longer waiting (shown as expired), not that it was answered. It grants nothing, and Settings' overview
+        removes the files 30 s after the request's time, not before."""
+        folder = registry.requests_dir()
+        at = registry.now()
+        request_id = "8888888888888888"
+        agent, _ = registry.add("Codex", "codex", "restricted")  # the body names a registered agent, as the bridge writes it
+        body = {"id": request_id, "agent_id": agent["id"], "agent": agent["name"], "capability": "interact",
+                "target": "example.org", "place": {"kind": "workspace"},
+                "expires": (at + _dt.timedelta(seconds=110)).isoformat(timespec="seconds")}  # fmt: skip
+        (folder / f"{request_id}.json").write_text(json.dumps(body))
+        (folder / f"{request_id}.seen").touch()  # the page was open when the bridge died
+        before = json.dumps(registry.load(), sort_keys=True)
+        self.enterContext(mock.patch.object(registry, "ANSWER_WAIT", 0.3))
+        asked = json.dumps({"op": "answer", "id": request_id, "answer": "session"})
+        out = io.StringIO()
+        with mock.patch.object(registry, "grant_session", wraps=registry.grant_session) as grant, \
+                mock.patch.object(sys, "stdin", io.StringIO(asked)), contextlib.redirect_stdout(out):  # fmt: skip
+            self.assertEqual(ai_cli._api(None), 0)
+        # The tools' error the request page shows as expired (browser/shell/ai/request.js), never "answered".
+        self.assertEqual(json.loads(out.getvalue())["error"], "invalid")
+        grant.assert_not_called()
+        self.assertEqual(json.dumps(registry.load(), sort_keys=True), before)  # no grant for that agent, by any path
+        self.assertFalse(registry.get(agent["id"]).get("session_grants"))
+        names = [f"{request_id}.json", f"{request_id}.seen"]  # the answer was withdrawn
+        for seconds, listed, left in ((60, [request_id], names), (139, [], names), (141, [], [])):
+            with mock.patch.object(registry, "now", return_value=at + _dt.timedelta(seconds=seconds)):
+                self.assertEqual([r.get("id") for r in registry.pending_requests()], listed, seconds)
+            self.assertEqual(sorted(path.name for path in folder.iterdir()), left, seconds)
+
     def test_the_desktop_dialog_closes_when_the_call_is_cancelled(self):
         fake = self.home / "kdialog"
         pid_file = self.home / "kdialog.pid"
@@ -5650,6 +10549,35 @@ class DisconnectTest(Home):
         self.assertLess(time.monotonic() - started, 5)
         pid = int(pid_file.read_text())
         self.assertFalse(Path(f"/proc/{pid}").exists() and "zombie" not in Path(f"/proc/{pid}/status").read_text().lower())
+
+    def test_the_desktop_dialog_is_not_started_for_a_call_cancelled_during_its_first_check(self):
+        """#838 (OpenCodeReview on #853): a cancel, or the stop, that comes while the first check reads the registry
+        (after it looked at the cancel and the stop) is seen right before the dialog would start: no dialog starts."""
+        self.addCleanup(registry.set_stopped, False)
+        fake = self.home / "kdialog"
+        fake.write_text("#!/bin/sh\nexec sleep 30\n")
+        fake.chmod(0o700)
+        real_load, real_popen = registry.load, subprocess.Popen
+        for name in ("cancel", "stop"):
+            with self.subTest(name):
+                registry.set_stopped(False)
+                agent, _ = registry.add(f"k {name}", "other", "restricted")
+                calling = registry.get(agent["id"])
+                cancel = threading.Event()
+                started: list[str] = []
+
+                def load(*args, name=name, cancel=cancel, **kwargs):
+                    cancel.set() if name == "cancel" else registry.set_stopped(True)
+                    return real_load(*args, **kwargs)
+
+                def popen(argv, *args, started=started, **kwargs):
+                    started.append(argv[0])
+                    return real_popen(argv, *args, **kwargs)
+
+                with mock.patch.dict(os.environ, {"DISPLAY": ":0"}), mock.patch.object(registry, "load", load), \
+                        mock.patch.object(registry.subprocess, "Popen", popen):  # fmt: skip
+                    answer = registry.KDialogApprover(str(fake)).ask(calling, "interact", None, cancel=cancel)
+                self.assertEqual((answer, started), ("deny", []))
 
     def ended_bridge(self, agent_id: str, made: list, *, end_while_made: bool = False) -> tools.Bridge:
         bridge: tools.Bridge
@@ -5773,7 +10701,7 @@ class DisconnectTest(Home):
         agent, _ = registry.add("o", "other", "autonomous")
         registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": "/home/u/.nulavio/p1"}])
         bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
-        bridge.workspace = mock.Mock(bidi=mock.Mock(), downloads_dir=self.home / "downloads")
+        bridge.workspace = mock.Mock(bidi=mock.Mock(), process=None, downloads_dir=self.home / "downloads")
         bridge._cancel = threading.Event()
         bridge._cancel.set()  # cancelled once its permissions were checked, before the profile's engine started
         target = mock.Mock(bidi=None)
@@ -5808,18 +10736,53 @@ class DisconnectTest(Home):
                 self.assertEqual((decision.allowed, decision.reason), (False, "cancelled"))
         self.assertNotIn("interact", registry.get(agent["id"]).get("session_grants", {}))
 
-    def test_an_answer_the_approver_took_is_not_reported_as_expired(self):
-        base = registry.requests_dir() / "fedcba9876543210"
-        base.with_suffix(".json").write_text("{}")
-        real_write = registry.paths.write_private_file
+    def test_an_answer_the_approver_took_is_reported_as_answered(self):
+        """#1328: the approver takes the answer at its first look (`<id>.taken`) and removes the request's files right
+        after: the page is still told it was answered, since the approver waits a moment for that to be seen."""
+        agent, _ = registry.add("t", "other", "restricted")
+        renamed: list[tuple[str, str]] = []
+        real_rename = os.rename
 
-        def write(path, *args, **kwargs):
-            real_write(path, *args, **kwargs)
-            for suffix in (".answer", ".json", ".seen", ".answer"):  # the approver read it at once (ask's finally)
-                base.with_suffix(suffix).unlink(missing_ok=True)
+        def rename(src, dst, *args, **kwargs):
+            if Path(src).parent == registry.requests_dir():
+                renamed.append((Path(src).suffix, Path(dst).suffix))
+            return real_rename(src, dst, *args, **kwargs)
 
-        with mock.patch.object(registry.paths, "write_private_file", write):
-            registry.answer_request(base.name, "once")  # the call went on with it: the page says it was answered
+        self.enterContext(mock.patch.object(registry.os, "rename", rename))
+        for answer in ("once", "session", "deny"):
+            with self.subTest(answer):
+                said: list[str] = []
+                renamed.clear()
+                thread = AutonomyControlsTest.answer_when_seen(answer, delay=0.0, said=said)
+                approver = registry.BrowserApprover(fallback=Approve("deny"), notice=5, timeout=30, poll=0.01)
+                self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None), answer)
+                thread.join(10)
+                self.assertEqual(renamed, [(".answer", ".taken")])  # the answer taken and acknowledged, once
+                self.assertEqual(said, ["answered"])
+                self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_an_acknowledgement_no_one_sees_does_not_hold_the_call_long_or_stay(self):
+        """#1328: an answer the approver took whose acknowledgement nobody removes (the helper that wrote it was killed)
+        holds the call only for a moment, and the acknowledgement goes with the request's other files."""
+        agent, _ = registry.add("k", "other", "restricted")
+        self.enterContext(mock.patch.object(registry, "TAKEN_WAIT", 0.3))
+
+        def answer_alone():
+            for _ in range(200):
+                request = next(registry.requests_dir().glob("*.json"), None)
+                if request is not None:
+                    request.with_suffix(".seen").touch()
+                    registry.paths.write_private_file(request.with_suffix(".answer"), "once")  # no answer_request() waits
+                    return
+                time.sleep(0.02)
+
+        thread = threading.Thread(target=answer_alone, daemon=True)
+        thread.start()
+        approver = registry.BrowserApprover(fallback=Approve("deny"), notice=5, timeout=30, poll=0.05)
+        started = time.monotonic()
+        self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None), "once")
+        self.assertLess(time.monotonic() - started, 3)
+        thread.join(5)
         self.assertEqual(list(registry.requests_dir().iterdir()), [])
 
     def test_a_question_closed_by_a_stop_a_pause_or_a_revocation_says_why(self):
@@ -6085,7 +11048,7 @@ class DisconnectTest(Home):
         server = mcp.Server(FakeBridge(), io.BytesIO(b""), out)
         cancel = threading.Event()
         written = server._result(1, {"content": [], "isError": False}, False, cancel)  # behind an answer not yet read
-        cancel.set()  # notifications/cancelled, read while the result waited for the writer
+        cancel.set()  # its cancel, set while the result waited for the writer (#887: not by a notifications/cancelled)
         self.drain(server)
         self.assertEqual(out.getvalue(), b"")
         self.assertTrue(written.is_set())  # the worker's wait still ends
@@ -6325,6 +11288,79 @@ class DisconnectTest(Home):
         self.assertFalse(thread.is_alive(), "the session did not end at the end of stdin")
         self.assertEqual(bridge.calls, [1, 2, 3])
 
+    # #887: the id was freed only after the writer had written the result, so a client that read its answer and at once
+    # sent a new call with the same id could meet "a request with this id is still in progress" (-32600).
+
+    def id_reused_while_written(self, bridge):
+        """A server whose writer is held in the write of call 1's result, which has reached the client: the client sends
+        a new call with the same id, and the reader has taken it in. Returns the server, its thread, the client's end of
+        stdin, stdout and the event that lets the writer go on."""
+        entered, release = threading.Event(), threading.Event()
+
+        class Reading(io.BytesIO):
+            def write(self, data):
+                if b'"result"' in data and b'"id":1,' in data and not entered.is_set():
+                    super().write(data)
+                    entered.set()
+                    release.wait(5)
+                    return len(data)
+                return super().write(data)
+
+        server_in_r, server_in_w = os.pipe()
+        out = Reading()
+        server = mcp.Server(bridge, os.fdopen(server_in_r, "rb"), out)
+        thread = threading.Thread(target=server.serve, daemon=True)
+        writer = os.fdopen(server_in_w, "wb")
+        self.addCleanup(thread.join, 10)
+        self.addCleanup(writer.close)
+        self.addCleanup(release.set)
+        thread.start()
+        self.send(writer, INIT, req(1, "tools/call", {"name": "session_state", "arguments": {"n": 1}}))
+        self.assertTrue(entered.wait(5), "the first result was never written")
+        self.send(writer, req(1, "tools/call", {"name": "session_state", "arguments": {"n": 2}}))
+        # Taken in: a refusal is an answer queued behind the one being written, a call a job the worker has not taken.
+        self.assertTrue(wait_for(lambda: server._jobs or server._backlog), "the reader did not take the second call")
+        return server, thread, writer, out, release
+
+    def test_an_id_is_free_once_its_result_reaches_the_client(self):
+        bridge = FakeBridge()
+        _server, thread, writer, out, release = self.id_reused_while_written(bridge)
+        release.set()
+        self.assertTrue(wait_for(lambda: len(out.getvalue().splitlines()) == 3), out.getvalue())
+        writer.close()
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the session did not end at the end of stdin")
+        ones = [message for message in map(json.loads, out.getvalue().splitlines()) if message.get("id") == 1]
+        self.assertEqual([message.get("error") for message in ones], [None, None])
+        self.assertTrue(all("result" in message for message in ones), ones)
+        self.assertEqual([arguments["n"] for _, arguments in bridge.calls], [1, 2])
+
+    def test_the_end_of_a_call_leaves_the_cancel_of_the_next_call_with_its_id(self):
+        # The call that freed its id must not remove it again once its result is written: by then the id may be the new
+        # call's, which would no longer hear notifications/cancelled, nor the end of stdin (#646).
+        cancelled = threading.Event()
+
+        class Waiting(FakeBridge):
+            def call(self, name, arguments, cancel):
+                if arguments.get("n") == 2:
+                    self.started.set()
+                    if cancel.wait(5):
+                        cancelled.set()
+                self.calls.append((name, arguments))
+                return {"content": [{"type": "text", "text": "ok"}], "isError": False}
+
+        bridge = Waiting()
+        server, thread, writer, out, release = self.id_reused_while_written(bridge)
+        release.set()
+        self.assertTrue(bridge.started.wait(5), "the second call never started")
+        self.send(writer, {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})
+        self.assertTrue(cancelled.wait(3), "the cancel did not reach the call that took the id")
+        self.assertTrue(wait_for(lambda: 1 not in server._cancels))
+        writer.close()
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the session did not end at the end of stdin")
+        self.assertEqual([message.get("id") for message in map(json.loads, out.getvalue().splitlines())], [0, 1])
+
     def test_a_ping_answer_that_meets_a_closed_stdout_ends_the_session_without_more_input(self):
         class Closed(io.BytesIO):
             def write(self, data):
@@ -6471,7 +11507,7 @@ class DisconnectTest(Home):
         agent, _ = registry.add("t", "other", "autonomous")
         registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": "/home/u/.nulavio/p1"}])
         bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
-        bridge.workspace = mock.Mock(bidi=mock.Mock(), downloads_dir=self.home / "downloads")
+        bridge.workspace = mock.Mock(bidi=mock.Mock(), process=None, downloads_dir=self.home / "downloads")
         target = mock.Mock(bidi=None)
 
         def start(*_a, **_k):
@@ -6498,7 +11534,7 @@ class DisconnectTest(Home):
         before the launch. Then another bridge opens the same profile if this engine was stopped (its lines and
         GUARD_READY), and the start returns an engine."""
         bridge = tools.Bridge(agent_id, "s-1", approver=registry.Approver())
-        bridge.workspace = mock.Mock(bidi=mock.Mock(), downloads_dir=self.home / "downloads")
+        bridge.workspace = mock.Mock(bidi=mock.Mock(), process=None, downloads_dir=self.home / "downloads")
         stops: list[int] = []
 
         class Counted(ProfileTarget):
@@ -6601,6 +11637,519 @@ class DisconnectTest(Home):
         self.assertIsNone(bridge.workspace)
         self.assertEqual(list((paths.state_home() / "ai" / "local").glob("*.json")), [])  # nor its local-places file
 
+    # #864: an engine start still in progress when the session ends.
+
+    class FakeEngine:
+        """A launched engine that runs until it is asked to close (`close()`) or its process group gets a signal (the
+        test's os.killpg). wait() never sleeps: a wait the engine would outlast raises TimeoutExpired at once, as when
+        its time ran out. Each wait's timeout and each signal are kept."""
+
+        def __init__(self, pid: int):
+            self.pid = pid
+            self.returncode: int | None = None
+            self.waits: list[float | None] = []
+            self.signals: list[int] = []
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.waits.append(timeout)
+            if self.returncode is None:
+                raise subprocess.TimeoutExpired("nulavio", timeout)
+            return self.returncode
+
+        def close(self) -> None:
+            self.returncode = 0
+
+    def engine_that_never_comes_up(
+        self, *, pause_in: str | None = None, connects: bool = False
+    ) -> tuple[list[FakeEngine], threading.Event, threading.Event]:
+        """The real Workspace.start, with a fake Nulavio engine (FakeEngine) whose automation endpoint never comes up:
+        each engine the start launches goes in the list returned. With `connects`, the endpoint and the Shell's check
+        of local addresses come up instead, for a connection the test gives (workspace.Bidi). With `pause_in` (a
+        function of the engine module the start calls), the start waits there until the release event is set; the
+        other event says it got there. No engine is run, and no signal is sent."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        launched: list[mock.Mock] = []
+        paused, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        fake = engine.Engine(path=Path("/fake/nulavio"), version="161.0", vendor="Nulavio")
+        stubs = {"find_engine": lambda: fake, "check_supported": lambda _e: None, "require_nulavio": lambda *_a, **_k: None}
+
+        def pausing(real):
+            def run(*args, **kwargs):
+                paused.set()
+                release.wait(10)
+                return real(*args, **kwargs)
+
+            return run
+
+        for name in ("find_engine", "check_supported", "require_nulavio", "launch_env"):
+            real = stubs.get(name) or getattr(engine, name)
+            self.enterContext(mock.patch.object(engine, name, pausing(real) if name == pause_in else real))
+
+        def popen(command, *_args, **_kwargs):
+            process = self.FakeEngine(4_000_000 + len(launched))
+            launched.append(process)
+            if connects:
+                profile_dir = Path(command[command.index("--profile") + 1])
+                (profile_dir / "WebDriverBiDiServer.json").write_text('{"ws_port": 9}')
+                (profile_dir / GUARD_READY).touch()
+            return process
+
+        def killpg(pid, sig):
+            process = next(p for p in launched if p.pid == pid)
+            process.signals.append(sig)
+            process.returncode = -sig
+
+        self.enterContext(mock.patch.object(workspace_mod.subprocess, "Popen", side_effect=popen))
+        self.enterContext(mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg))
+        return launched, paused, release
+
+    @staticmethod
+    def call_aside(bridge: tools.Bridge, name: str, arguments: dict, cancel=None) -> tuple[threading.Thread, list]:
+        """The call on a thread of its own, as the server's worker runs it: its result, or what it raised."""
+        results: list = []
+
+        def run():
+            try:
+                results.append(bridge.call(name, arguments, cancel))
+            except BaseException as exc:
+                results.append(exc)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, results
+
+    def test_an_engine_start_still_waiting_when_the_bridge_ends_is_stopped_and_its_folder_removed(self):
+        """end() runs once the server's wait for the call is over, while the AI Workspace's engine is launched and its
+        start still waits for it to come up. That engine is stopped once, and the start gives up instead of waiting out
+        its 60 s on an engine that is gone (before, it read self.process, which close() had emptied, and failed). The
+        disposable workspace's folder goes."""
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        launched, _, _ = self.engine_that_never_comes_up()
+        worker, results = self.call_aside(bridge, "tab_new", {})
+        self.assertTrue(wait_for(lambda: launched), "the engine was never launched")
+        workspace = bridge.workspace
+        ender = threading.Thread(target=bridge.end, daemon=True)  # the server's thread, after its wait
+        ender.start()
+        ender.join(5)
+        self.assertFalse(ender.is_alive())
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "the start still waits for an engine the bridge stopped")
+        self.assertIsInstance(results[0], dict, results)
+        self.assertTrue(results[0]["isError"], results)
+        self.assertEqual(len(launched), 1)
+        # Stopped once, and at once: nothing asked it to close, so it gets no 10 s to (review of #864).
+        self.assertEqual((launched[0].signals, launched[0].waits), ([signal.SIGTERM], [0, 5]))
+        self.assertIsNone(workspace.process)
+        self.assertIsNone(workspace.bidi)
+        self.assertFalse(workspace.dir.exists())
+        self.assertIsNone(bridge.workspace)
+
+    def test_an_engine_start_the_bridge_ends_before_its_launch_writes_and_launches_nothing(self):
+        """end()'s close() comes before the start writes the profile and launches the engine: close() found no engine
+        to stop and removed the disposable folder. The start launches none and writes nothing there (before, it wrote
+        the profile into a folder made again and launched an engine nothing stopped, for up to 60 s)."""
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        launched, paused, release = self.engine_that_never_comes_up(pause_in="require_nulavio")
+        worker, results = self.call_aside(bridge, "tab_new", {})
+        self.assertTrue(paused.wait(5), "the start never began")
+        workspace = bridge.workspace
+        bridge.end()
+        self.assertFalse(workspace.dir.exists())
+        release.set()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "the start went on after the bridge ended")
+        self.assertEqual(launched, [])
+        self.assertFalse(workspace.dir.exists(), "the start wrote into the folder close() removed")
+        self.assertTrue(results[0]["isError"], results)
+
+    def test_a_call_cancelled_while_its_engine_starts_stops_that_engine_and_keeps_the_workspace(self):
+        """The call's cancel (the client's, or the end of stdin, which comes before the server's wait) while the engine
+        starts: the start stops the engine it launched at once instead of waiting for it to come up. The workspace and
+        its folder stay the agent's until the session ends, as after a start that failed (#640)."""
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        launched, _, _ = self.engine_that_never_comes_up()
+        cancel = threading.Event()
+        worker, results = self.call_aside(bridge, "tab_new", {}, cancel)
+        self.assertTrue(wait_for(lambda: launched), "the engine was never launched")
+        cancel.set()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "the start still waits for the engine of a cancelled call")
+        self.assertTrue(results[0]["isError"], results)
+        self.assertEqual((launched[0].signals, launched[0].waits), ([signal.SIGTERM], [0, 5]))
+        workspace = bridge.workspace
+        self.assertIsNotNone(workspace)
+        self.assertIsNone(workspace.process)
+        self.assertTrue(workspace.dir.exists())
+        bridge.end()
+        self.assertFalse(workspace.dir.exists())
+
+    def test_the_end_of_stdin_while_an_engine_starts_stops_it_before_serve_returns(self):
+        """The client closes stdin while the call's engine starts: the start gives up at the cancel, the engine it
+        launched is stopped and the disposable folder removed before serve() returns, without the 30 s wait."""
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        launched, _, _ = self.engine_that_never_comes_up()
+        server_in_r, server_in_w = os.pipe()
+        out = io.BytesIO()
+        server = mcp.Server(bridge, os.fdopen(server_in_r, "rb"), out)
+        thread = threading.Thread(target=server.serve, daemon=True)
+        thread.start()
+        writer = os.fdopen(server_in_w, "wb")
+        for message in (INIT, req(1, "tools/call", {"name": "tab_new", "arguments": {}})):
+            writer.write(json.dumps(message).encode() + b"\n")
+        writer.flush()
+        self.assertTrue(wait_for(lambda: launched), "the engine was never launched")
+        workspace = bridge.workspace
+        started = time.monotonic()
+        writer.close()  # the agent's client exits
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the server still waits for the engine start")
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertFalse(server._worker.is_alive())
+        self.assertEqual((launched[0].signals, launched[0].waits), ([signal.SIGTERM], [0, 5]))
+        self.assertIsNone(workspace.process)
+        self.assertFalse(workspace.dir.exists())
+        self.assertEqual([json.loads(line).get("id") for line in out.getvalue().splitlines()], [0])
+
+    def test_a_call_cancelled_once_its_engine_answers_asks_that_engine_to_close(self):
+        """The call is cancelled after the start made its connection and before it published it: the engine is asked to
+        close through that connection and gets the time to, as a stop does with a published one, and the connection
+        closes (review of #864)."""
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        launched, _, _ = self.engine_that_never_comes_up(connects=True)
+        cancel = threading.Event()
+        connections: list[mock.Mock] = []
+
+        def connect(_port):
+            def command(method, _params, **_kwargs):
+                if method == "session.subscribe":
+                    cancel.set()  # the client's cancel comes while the start subscribes
+                elif method == "browser.close":
+                    launched[-1].close()
+                return {}
+
+            connection = mock.Mock(**{"command.side_effect": command})
+            connections.append(connection)
+            return connection
+
+        self.enterContext(mock.patch.object(workspace_mod, "Bidi", side_effect=connect))
+        worker, results = self.call_aside(bridge, "tab_new", {}, cancel)
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(results[0]["isError"], results)
+        self.assertEqual(len(connections), 1)
+        self.assertEqual([c.args[0] for c in connections[0].command.call_args_list], ["session.subscribe", "browser.close"])
+        connections[0].ws.close.assert_called_once_with()
+        self.assertEqual((launched[0].signals, launched[0].waits), ([], [10]))
+        self.assertIsNone(bridge.workspace.process)
+        self.assertIsNone(bridge.workspace.bidi)
+        bridge.end()
+
+    def test_stopping_an_engine_gives_time_only_to_one_it_was_connected_to(self):
+        """stop_engine(): an engine with a connection is asked to close and gets 10 s; one without (still coming up) is
+        sent SIGTERM at once, and one that already ended is sent nothing (review of #864). One whose connection closed
+        already, which `browser.close` cannot reach, still gets the 10 s: an engine that quits by itself (its last
+        window closed, #640) drops its connection first and may still be writing the profile (review 2 of #864)."""
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        for case, connection, returncode, expected in (
+            ("asked", "open", None, ([], [10])),
+            ("coming-up", None, None, ([signal.SIGTERM], [0, 5])),
+            ("ended", None, 1, ([], [0])),
+            ("disconnected", "closed", None, ([signal.SIGTERM], [10, 5])),
+        ):
+            with self.subTest(case):
+                ws = Workspace(f"ag-{case}", disposable=True, engine=mock.Mock())
+                self.addCleanup(shutil.rmtree, ws.dir, True)
+                engine = ws.process = self.FakeEngine(4_000_000)
+                engine.returncode = returncode
+                if connection == "open":
+                    ws.bidi = mock.Mock(**{"command.side_effect": lambda *_a, engine=engine, **_k: engine.close()})
+                elif connection == "closed":  # as Bidi.command does then: it raises before it sends anything
+                    ws.bidi = mock.Mock(disconnected=True, **{"command.side_effect": bidi_mod.BidiError("disconnected")})
+
+                def killpg(pid, sig, engine=engine):
+                    self.assertEqual(pid, engine.pid)
+                    engine.signals.append(sig)
+                    engine.returncode = -sig
+
+                connected = ws.bidi
+                with mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg):
+                    ws.stop_engine()
+                self.assertEqual((engine.signals, engine.waits), expected)
+                self.assertIsNone(ws.process)
+                if connected is not None:
+                    connected.ws.close.assert_called_once_with()
+
+    def test_an_engine_of_the_users_profile_that_quits_by_itself_gets_the_time_a_clean_shutdown_takes(self):
+        """stop_engine() in one of the user's profiles: an engine whose connection closed before the stop (it quits by
+        itself, its last window closed, #640) gets 70 s, Gecko's own bound on a shutdown phase, before SIGTERM; before,
+        it got 10 s and SIGKILL 5 s later, while it may still have been writing the profile (#1343). The other stops keep
+        their bounds: an engine asked to close gets 10 s, one still coming up is sent SIGTERM at once, and one that
+        already ended is sent nothing."""
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        for case, connection, returncode, expected in (
+            ("quitting", "closed", None, ([signal.SIGTERM], [70, 5])),
+            ("asked", "open", None, ([], [10])),
+            ("coming-up", None, None, ([signal.SIGTERM], [0, 5])),
+            ("ended", None, 1, ([], [0])),
+            ("quit", "closed", 0, ([], [70])),
+        ):
+            with self.subTest(case):
+                folder = self.home / "profiles" / case
+                folder.mkdir(parents=True)
+                target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl", engine=mock.Mock())
+                engine = target.process = self.FakeEngine(4_000_000)
+                engine.returncode = returncode
+                if connection == "open":
+                    target.bidi = mock.Mock(**{"command.side_effect": lambda *_a, engine=engine, **_k: engine.close()})
+                elif connection == "closed":  # as Bidi.command does then: it raises before it sends anything
+                    target.bidi = mock.Mock(disconnected=True, **{"command.side_effect": bidi_mod.BidiError("disconnected")})
+
+                def killpg(pid, sig, engine=engine):
+                    self.assertEqual(pid, engine.pid)
+                    engine.signals.append(sig)
+                    engine.returncode = -sig
+
+                with mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg):
+                    target.stop_engine()
+                self.assertEqual((engine.signals, engine.waits), expected)
+                self.assertIsNone(target.process)
+
+    def test_an_engine_whose_connection_the_reader_refused_is_asked_to_quit_and_given_the_time(self):
+        """#1350: the Bridge's reader refused a frame (over 64 MiB, masked, an unknown opcode, not JSON) and dropped the
+        connection of an engine that still runs. It is not quitting by itself: before, one of the user's profiles waited
+        the 70 s for nothing, then the SIGTERM, which starts a clean quit, got 5 s before SIGKILL. Now SIGTERM comes at
+        once, and the engine of one of the user's profiles gets 70 s after it to finish that quit (here 40 s), the time
+        Gecko gives a clean shutdown; the AI Workspace keeps 5 s. An engine whose own end closed (not refused) still
+        gets the 70 s before any signal."""
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        for case, profile, refused, expected in (
+            ("profile, refused", True, True, ([signal.SIGTERM], [0, 70], 0)),
+            ("workspace, refused", False, True, ([signal.SIGTERM, signal.SIGKILL], [0, 5, None], -signal.SIGKILL)),
+            ("profile, closed by the engine", True, False, ([], [70], 0)),
+        ):
+            with self.subTest(case):
+                if profile:
+                    folder = self.home / "profiles" / case
+                    folder.mkdir(parents=True)
+                    target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl", engine=mock.Mock())
+                else:
+                    target = Workspace("ag-1", engine=mock.Mock(), headless=True)
+                target.bidi = mock.Mock(disconnected=True, refused=refused,
+                                        **{"command.side_effect": bidi_mod.BidiError("disconnected")})  # fmt: skip
+                engine = target.process = self.FakeEngine(4_000_000)
+                # The engine takes 40 s to quit, by itself when its own end closed, or from the SIGTERM; SIGKILL ends it.
+                quits = not refused
+
+                def wait(timeout=None, engine=engine):
+                    engine.waits.append(timeout)
+                    if engine.returncode is None and quits_now() and (timeout is None or timeout >= 40):
+                        engine.returncode = 0
+                    if engine.returncode is None:
+                        raise subprocess.TimeoutExpired("nulavio", timeout)
+                    return engine.returncode
+
+                def quits_now(engine=engine, quits=quits):
+                    return quits or signal.SIGTERM in engine.signals
+
+                def killpg(pid, sig, engine=engine):
+                    self.assertEqual(pid, engine.pid)
+                    engine.signals.append(sig)
+                    if sig == signal.SIGKILL:
+                        engine.returncode = -sig
+
+                engine.wait = wait
+                with mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg):
+                    target.stop_engine()
+                self.assertEqual((engine.signals, engine.waits, engine.returncode), expected)
+                self.assertIsNone(target.process)
+
+    def test_serve_waits_for_a_call_that_cleans_up_after_the_end(self):
+        """A call still running after the server's wait sees the end (Bridge.end) and cleans up what it started: serve()
+        waits for it a little longer (mcp.AFTER_END) before it returns and the process may exit."""
+
+        class Cleaning(FakeBridge):
+            def __init__(self):
+                super().__init__()
+                self.ended = threading.Event()
+                self.cleaned = threading.Event()
+
+            def call(self, name, arguments, cancel):
+                self.started.set()
+                self.ended.wait(10)  # a start that sees only the end, as one in a wait that does not watch the cancel
+                time.sleep(0.3)  # stops its engine and removes what it wrote
+                self.cleaned.set()
+                return {"content": [{"type": "text", "text": "ok"}], "isError": False}
+
+            def end(self):
+                super().end()
+                self.ended.set()
+
+        bridge = Cleaning()
+
+        class Leaving(io.BytesIO):
+            """The client closes stdin once the call is running, without waiting for its result."""
+
+            def readline(self, *args):
+                line = super().readline(*args)
+                if not line:
+                    bridge.started.wait(5)
+                return line
+
+        stdin = Leaving(b"".join(json.dumps(m).encode() + b"\n" for m in (INIT, req(1, "tools/call", {
+            "name": "session_state", "arguments": {}}))))  # fmt: skip
+        server = mcp.Server(bridge, stdin, io.BytesIO())
+        with mock.patch.object(mcp, "CALL_WAIT", 0.2):
+            server.serve()
+        self.assertTrue(bridge.closed)
+        self.assertTrue(bridge.cleaned.is_set(), "serve() returned while the call still cleaned up")
+        self.assertFalse(server._worker.is_alive())
+
+    def test_a_profile_whose_engine_start_the_bridge_ends_before_its_launch_keeps_no_lines(self):
+        """end()'s close() stops one of the user's profiles whose start has written its temporary lines and not yet
+        launched the engine: close() takes the lines out, and the start launches nothing (before, it launched an engine
+        in the profile and waited up to 60 s for it)."""
+        agent, _ = registry.add("t", "other", "autonomous")
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+        bridge.workspace = mock.Mock(bidi=mock.Mock(), process=None, downloads_dir=self.home / "downloads")
+        launched, paused, release = self.engine_that_never_comes_up(pause_in="launch_env")
+        self.enterContext(mock.patch.object(tools.Bridge, "require"))
+        results: list = []
+
+        def run():
+            try:
+                results.append(bridge._open_profile(registry.get(agent["id"]), "Trabalho", None, []))
+            except BaseException as exc:
+                results.append(exc)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        self.assertTrue(paused.wait(5), "the start never wrote the profile")
+        self.assertEqual((folder / "user.js").read_text().count(TEMPORARY), 4)
+        bridge.end()
+        release.set()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "the start went on after the bridge ended")
+        self.assertIsInstance(results[0], tools.Cancelled, results)
+        self.assertEqual(launched, [])
+        self.assertFalse((folder / "user.js").exists())
+        self.assertEqual(bridge.profiles, {})
+
+    def slow_to_close(self, cancel: threading.Event, launched: list, while_closing: Callable[[], None]) -> None:
+        """Connections (workspace.Bidi) to an engine that comes up: the call's cancel comes while the start subscribes,
+        after its connection is made and before it is published, and the engine asked to close (`browser.close`) runs
+        `while_closing` on the start's thread before it exits."""
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        def connect(_port):
+            def command(method, _params, **_kwargs):
+                if method == "session.subscribe":
+                    cancel.set()
+                elif method == "browser.close":
+                    while_closing()
+                    launched[-1].close()
+                return {}
+
+            return mock.Mock(**{"command.side_effect": command})
+
+        self.enterContext(mock.patch.object(workspace_mod, "Bidi", side_effect=connect))
+
+    def test_the_end_waits_for_the_engine_a_start_that_gave_up_is_stopping(self):
+        """A call cancelled once its start made the engine's connection: the start asks that engine to close and waits
+        for it, with the engine its own, while end() closes the workspace on the server's thread. end() returns only
+        once that engine has exited (before, it found no engine to stop and returned at once, and serve() could return
+        5 s later while the engine still ran; review 2 of #864)."""
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        launched, _, _ = self.engine_that_never_comes_up(connects=True)
+        cancel = threading.Event()
+        exited_at_end: list = []
+
+        def end():
+            bridge.end()
+            exited_at_end.append(launched[0].returncode)
+
+        ender = threading.Thread(target=end, daemon=True)
+
+        def while_closing():
+            ender.start()  # the session ends while the engine closes
+            ender.join(0.5)
+
+        self.slow_to_close(cancel, launched, while_closing)
+        worker, results = self.call_aside(bridge, "tab_new", {}, cancel)
+        worker.join(5)
+        ender.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(ender.is_alive())
+        self.assertTrue(results[0]["isError"], results)
+        self.assertEqual(exited_at_end, [0], "end() returned while the engine was still being stopped")
+        self.assertEqual((launched[0].signals, launched[0].waits), ([], [10]))
+        self.assertIsNone(bridge.workspace)
+
+    def test_the_end_takes_out_a_profiles_lines_once_the_engine_a_start_that_gave_up_stops_has_exited(self):
+        """The same in one of the user's profiles: end()'s stop of the target waits for the engine the start is
+        stopping, then takes the temporary lines out (before, it found the engine still running, left the lines to it
+        and marked them taken out, so the start's own clean-up skipped them: they stayed in user.js and `nulavio run`
+        refused the profile until the next agent session there; review 2 of #864)."""
+        from nulavio_launcher import profile as profile_mod
+
+        agent, _ = registry.add("t", "other", "autonomous")
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+        bridge.workspace = mock.Mock(bidi=mock.Mock(), process=None, downloads_dir=self.home / "downloads")
+        launched, _, _ = self.engine_that_never_comes_up(connects=True)
+        self.enterContext(mock.patch.object(tools.Bridge, "require"))
+        # The profile is in use while an engine the start launched runs.
+        self.enterContext(mock.patch.object(profile_mod.Profile, "running_pid", lambda _self, strict=False: next(
+            (p.pid for p in launched if p.returncode is None), None)))  # fmt: skip
+        cancel = bridge._cancel = threading.Event()
+        ender = threading.Thread(target=bridge.end, daemon=True)
+
+        def while_closing():
+            self.assertEqual((folder / "user.js").read_text().count(TEMPORARY), 4)
+            ender.start()
+            ender.join(0.5)
+
+        self.slow_to_close(cancel, launched, while_closing)
+        results: list = []
+
+        def run():
+            try:
+                results.append(bridge._open_profile(registry.get(agent["id"]), "Trabalho", None, []))
+            except BaseException as exc:
+                results.append(exc)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(5)
+        ender.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(ender.is_alive())
+        self.assertIsInstance(results[0], tools.Cancelled, results)
+        self.assertEqual((launched[0].signals, launched[0].waits), ([], [10]))
+        self.assertFalse((folder / "user.js").exists(), "the temporary lines stayed in the profile")
+        self.assertEqual(bridge.profiles, {})
+
     # #1035: logs to a stderr pipe the client never reads.
 
     def full_stderr(self) -> tuple[int, int]:
@@ -6636,19 +12185,28 @@ class DisconnectTest(Home):
             os.set_blocking(read_fd, True)
 
     def fresh_log(self, dropped: int = 0):
-        """The log's state for this test alone: lines lost, a line left open, the encoder of a stream."""
+        """The log's state for this test alone (#1057: one per stream), with `dropped` lines lost on sys.stderr."""
         from nulavio_launcher.ai import log
 
-        for name, value in (("_dropped", dropped), ("_open", False), ("_tail", b""), ("_sink", None)):
-            self.enterContext(mock.patch.object(log, name, value))
+        self.enterContext(mock.patch.object(log, "_streams", {}))
+        if dropped:
+            log._state(sys.stderr).dropped = dropped
         return log
 
-    def stderr_on(self, read_fd: int, write_fd: int, encoding: str = "utf-8"):
+    @staticmethod
+    def lost(stream=None) -> int:
+        """The lines lost on that stream (sys.stderr by default) that no line has reported yet."""
+        from nulavio_launcher.ai import log
+
+        return log._state(sys.stderr if stream is None else stream).dropped
+
+    def stderr_on(self, read_fd: int, write_fd: int, encoding: str = "utf-8", errors: str = "backslashreplace"):
         """sys.stderr on that pipe, line-buffered as the interpreter's own: a print of a line writes it at once."""
-        stderr = os.fdopen(write_fd, "w", buffering=1, encoding=encoding, errors="backslashreplace")
+        stderr = os.fdopen(write_fd, "w", buffering=1, encoding=encoding, errors=errors)
         self.addCleanup(stderr.close)
         self.addCleanup(self.read_all, read_fd)  # so the stream can close
         self.enterContext(mock.patch.object(sys, "stderr", stderr))
+        return stderr
 
     def test_a_log_to_a_full_stderr_is_dropped_and_counted(self):
         from nulavio_launcher.ai import log
@@ -6662,11 +12220,11 @@ class DisconnectTest(Home):
         self.assertFalse(thread.is_alive(), "a log waited for a stderr nobody reads")
         os.read(read_fd, 100)  # less than a page read: still no room for a line
         log.log("line 3")
-        self.assertEqual(log._dropped, 4)
+        self.assertEqual(self.lost(), 4)
         self.read_all(read_fd)  # the client reads it all
         log.log("after")
         self.assertEqual(self.read_now(read_fd), b"nulavio-ai: 4 log lines dropped: stderr was not read\nafter\n")
-        self.assertEqual(log._dropped, 0)
+        self.assertEqual(self.lost(), 0)
         log.log("y" * 10 * log.LINE)  # a line longer than one atomic write is cut
         self.assertEqual(len(self.read_now(read_fd)), log.LINE)
         log.log("ç" * log.LINE)  # two bytes each in UTF-8: never cut in two
@@ -6684,7 +12242,7 @@ class DisconnectTest(Home):
         self.assertEqual(self.read_now(read_fd), b"nulavio: /home/jo\xe3o/.local is not safe \\u2192 refused\n")
         log.log("ã" * 2 * log.LINE)  # cut whole characters, at most one atomic write
         self.assertEqual(self.read_now(read_fd), b"\xe3" * (log.LINE - 1) + b"\n")
-        self.assertEqual(log._dropped, 0)
+        self.assertEqual(self.lost(), 0)
 
     def test_a_log_writes_a_byte_order_mark_once_as_the_stream_would(self):
         read_fd, write_fd = os.pipe()
@@ -6720,10 +12278,11 @@ class DisconnectTest(Home):
                 raise RuntimeError("no encoding")
 
         log = self.fresh_log()
-        with mock.patch.object(sys, "stderr", Odd()):
+        odd = Odd()
+        with mock.patch.object(sys, "stderr", odd):
             log.log("joão \udc80")  # no exception out of the log, which the end of a session relies on
         self.assertEqual(self.read_now(read_fd), b"jo\xc3\xa3o \\udc80\n")
-        self.assertEqual(log._dropped, 0)
+        self.assertEqual(self.lost(odd), 0)
 
     def test_a_log_to_a_unix_socket_with_little_room_does_not_wait(self):
         """A socket's POLLOUT does not promise room for a whole line: with the smallest send buffer and one short
@@ -6755,8 +12314,8 @@ class DisconnectTest(Home):
             while chunk := peer.recv(65536):
                 got += chunk
         line = b"z" * (log.LINE - 1) + b"\n"
-        self.assertIn((got, log._dropped), [(b"x" + line, 0), (got, 1)])  # whole, or cut short and counted
-        if log._dropped:  # the next line, its note first, starts on a line of its own
+        self.assertIn((got, self.lost()), [(b"x" + line, 0), (got, 1)])  # whole, or cut short and counted
+        if self.lost():  # the next line, its note first, starts on a line of its own
             log.log("after")
             peer.setblocking(True)
             peer.settimeout(10)
@@ -6774,7 +12333,7 @@ class DisconnectTest(Home):
         cut = SimpleNamespace(write=lambda fd, data: os.write(fd, data[:10]), fstat=os.fstat)
         with mock.patch.object(log, "os", cut):
             log.log("cut short")  # a file at its size limit takes only the first bytes
-        self.assertEqual(log._dropped, 3)
+        self.assertEqual(self.lost(), 3)
         log.log("after")  # on a line of its own: a reader of lines still finds the note
         note = b"nulavio-ai: 3 log lines dropped: stderr was not read\n"
         self.assertEqual(self.read_now(read_fd), b"nulavio-ai\n" + note + b"after\n")
@@ -6801,7 +12360,7 @@ class DisconnectTest(Home):
                         log.log("lost")
                 log.log("after")
                 self.assertEqual(self.read_now(read_fd).decode(encoding), want)
-                self.assertEqual((log._dropped, log._tail), (0, b""))
+                self.assertEqual((self.lost(), log._state(sys.stderr).tail), (0, b""))
 
     def test_a_log_owed_bytes_fit_in_one_write_and_stay_with_their_stream(self):
         read_fd, write_fd = os.pipe()
@@ -6811,18 +12370,23 @@ class DisconnectTest(Home):
         cut = SimpleNamespace(write=lambda fd, data: os.write(fd, data[:1]), fstat=os.fstat)
         with mock.patch.object(log, "os", cut):
             log.log("ç")  # one byte of "ç" went out: one is owed
-        self.assertEqual(log._tail, b"\xa7")
+        self.assertEqual(log._state(sys.stderr).tail, b"\xa7")
         log.log("ç" * log.LINE)  # what is owed counts in the one atomic write
         line = self.read_now(read_fd)
         self.assertLessEqual(len(line), log.LINE)
         self.assertTrue(line.decode().startswith("ç\nnulavio-ai: 1 log line dropped"), line[:80])
         with mock.patch.object(log, "os", cut):
             log.log("ç")
+        first = sys.stderr
         read2, write2 = os.pipe()
         self.addCleanup(os.close, read2)
-        self.stderr_on(read2, write2)  # another stream: the byte owed to the first never goes to it
+        self.stderr_on(read2, write2)  # another stream (#1057): neither the byte owed to the first nor its count
         log.log("other")
-        self.assertEqual(self.read_now(read2), b"\nnulavio-ai: 1 log line dropped: stderr was not read\nother\n")
+        self.assertEqual(self.read_now(read2), b"other\n")
+        with mock.patch.object(sys, "stderr", first):
+            log.log("back")  # the first stream gets them back: the byte that finishes "ç", then a line of its own
+        note = b"nulavio-ai: 1 log line dropped: stderr was not read\n"
+        self.assertEqual(self.read_now(read_fd), b"\xc3\xa7\n" + note + b"back\n")
 
     def test_a_log_to_a_stream_without_a_descriptor_never_raises(self):
         from nulavio_launcher.ai import log
@@ -6840,11 +12404,316 @@ class DisconnectTest(Home):
         with mock.patch.object(sys, "stderr", closed):
             log.log("lost")  # a stream closed by its caller: the line is lost and counted
             log.log("lost too")
-        self.assertEqual(log._dropped, 2)
+        self.assertEqual(self.lost(closed), 2)
         with mock.patch.object(sys, "stderr", Stub()) as stub:
-            log.log("back")  # a stream that takes it again says what was lost first
-        self.assertEqual(stub.getvalue(), "nulavio-ai: 2 log lines dropped: stderr was not read\nback\n")
-        self.assertEqual(log._dropped, 0)
+            log.log("other")  # another stream (#1057): the losses are the closed stream's, not its own
+        self.assertEqual((stub.getvalue(), self.lost(closed)), ("other\n", 2))
+        stub.write = mock.Mock(side_effect=OSError("full"))
+        with mock.patch.object(sys, "stderr", stub):
+            log.log("lost")
+            del stub.write  # a stream that takes it again says what was lost first
+            log.log("back")
+        self.assertEqual(stub.getvalue(), "other\nnulavio-ai: 1 log line dropped: stderr was not read\nback\n")
+        self.assertEqual(self.lost(stub), 0)
+        with mock.patch.object(sys, "stderr", None):
+            log.log("nowhere")  # no stderr at all (pythonw, a closed descriptor 2 at start): nothing raised
+
+    # #1057: the log's state belongs to the stream it was written for.
+
+    def test_a_log_reports_lost_lines_once_when_a_stream_goes_both_ways(self):
+        """Case 1: one stream written by both paths at once (its descriptor, then its own write() while that write is
+        under way): the note of the lines lost goes out once, and the count never goes below zero."""
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+
+        class Both(io.StringIO):
+            descriptor = True
+
+            def fileno(self):
+                if self.descriptor:
+                    return write_fd
+                raise OSError("no descriptor now")
+
+        both = Both()
+        self.enterContext(mock.patch.object(sys, "stderr", both))
+        log = self.fresh_log(dropped=2)
+
+        def write(fd, data):
+            both.descriptor = False
+            log.log("inner")  # the other path, while this write is under way
+            return os.write(fd, data)
+
+        with mock.patch.object(log, "os", SimpleNamespace(write=write, fstat=os.fstat)):
+            log.log("outer")
+        note = b"nulavio-ai: 2 log lines dropped: stderr was not read\n"
+        self.assertEqual((self.read_now(read_fd), both.getvalue()), (note + b"outer\n", "inner\n"))
+        self.assertEqual(self.lost(both), 0)
+
+    def test_a_log_keeps_each_streams_mark_open_line_and_owed_bytes(self):
+        """Case 2: lines go to stream A (UTF-8 with a byte-order mark), one cut inside a character, then to stream B,
+        then to A again. A gets one mark, its cut line ended by the bytes owed to it and its own note; B gets none of
+        A's: no newline, no note, no half character."""
+        read_a, write_a = os.pipe()
+        self.addCleanup(os.close, read_a)
+        a = self.stderr_on(read_a, write_a, encoding="utf-8-sig")
+        log = self.fresh_log()
+        log.log("one")
+        cut = SimpleNamespace(write=lambda fd, data: os.write(fd, data[:1]), fstat=os.fstat)
+        with mock.patch.object(log, "os", cut):
+            log.log("ç")  # one byte of "ç" went out: one is owed to A
+        read_b, write_b = os.pipe()
+        self.addCleanup(os.close, read_b)
+        self.stderr_on(read_b, write_b, encoding="utf-8-sig")
+        log.log("two")
+        self.assertEqual(self.read_now(read_b), b"\xef\xbb\xbftwo\n")
+        self.assertEqual(self.lost(), 0)
+        with mock.patch.object(sys, "stderr", a):
+            log.log("three")
+        note = b"nulavio-ai: 1 log line dropped: stderr was not read\n"
+        self.assertEqual(self.read_now(read_a), b"\xef\xbb\xbfone\n" + "ç".encode() + b"\n" + note + b"three\n")
+
+    def test_a_log_does_not_keep_a_retired_stream_alive(self):
+        """Case 3: a host logs to a pipe-backed stderr, puts the old one back and drops the pipe's stream without
+        closing it. Nothing in the log holds that stream, so its write end closes and the reader sees the end."""
+        import gc
+        import weakref
+
+        log = self.fresh_log()
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        stream = os.fdopen(write_fd, "w", buffering=1, encoding="utf-8", errors="backslashreplace")
+        with mock.patch.object(sys, "stderr", stream):
+            log.log("while it is stderr")
+        self.assertEqual(self.read_now(read_fd), b"while it is stderr\n")
+        retired = weakref.ref(stream)
+        del stream
+        gc.collect()
+        if retired() is not None:  # without the fix: close it here, or the test's pipe stays open
+            retired().close()
+            self.fail("the log keeps a stream that is no longer stderr")
+        self.assertEqual(self.read_now(read_fd), b"")  # the end of the pipe: no writer left
+        self.assertEqual(log._streams, {})  # its state went with it
+
+    def test_a_log_to_a_text_stream_that_takes_part_of_a_line_counts_it(self):
+        """Case 4: a stream with no descriptor whose write() takes only part of the text (it returns how much): the
+        line counts as lost with the earlier ones, and the next line starts on a line of its own with the note."""
+
+        class Part(io.StringIO):
+            room = 10
+
+            def fileno(self):
+                raise OSError("no descriptor")
+
+            def write(self, text):
+                taken = text[: self.room]
+                super().write(taken)
+                return len(taken)
+
+        part = Part()
+        self.enterContext(mock.patch.object(sys, "stderr", part))
+        log = self.fresh_log(dropped=2)
+        log.log("cut short")
+        self.assertEqual((part.getvalue(), self.lost()), ("nulavio-ai", 3))
+        part.room = 1000
+        log.log("after")
+        note = "nulavio-ai: 3 log lines dropped: stderr was not read\n"
+        self.assertEqual((part.getvalue(), self.lost()), ("nulavio-ai\n" + note + "after\n", 0))
+
+    def test_a_log_a_strict_stream_cannot_encode_is_lost_not_written_in_utf8(self):
+        """Case 5: a Latin-1 stderr with the strict handler raises on "→", as print did on main: that line is lost and
+        counted, never written in UTF-8 between Latin-1 lines. Only a codec Python does not know gets UTF-8."""
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.stderr_on(read_fd, write_fd, encoding="latin-1", errors="strict")
+        log = self.fresh_log()
+        log.log("joão")
+        log.log("joão \u2192 refused")
+        self.assertEqual(self.lost(), 1)
+        log.log("after")
+        note = b"nulavio-ai: 1 log line dropped: stderr was not read\n"
+        self.assertEqual(self.read_now(read_fd), b"jo\xe3o\n" + note + b"after\n")
+        unknown = SimpleNamespace(fileno=lambda: write_fd, encoding="x-no-such-codec", errors="strict")
+        with mock.patch.object(sys, "stderr", unknown):
+            log.log("joão \u2192 x")
+        self.assertEqual(self.read_now(read_fd), "joão \u2192 x\n".encode())
+
+    # #1049: a terminal whose other side nobody reads.
+
+    def unread_terminal(self) -> tuple[int, int]:
+        """A raw pseudo-terminal filled until a write would wait, then read 64 bytes at a time until poll() first
+        calls it writable: a blocking write of a whole line now waits for the rest. Its master and slave."""
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        tty.setraw(slave)  # bytes as written: no CR added, no echo
+        filler = os.open(os.ttyname(slave), os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)  # the slave's stays blocking
+        try:
+            with contextlib.suppress(BlockingIOError):
+                while True:
+                    os.write(filler, b"x" * 64)
+        finally:
+            os.close(filler)
+        poller = select.poll()
+        poller.register(slave, select.POLLOUT)
+        while not poller.poll(0):
+            os.read(master, 64)
+        return master, slave
+
+    @staticmethod
+    def drain_terminal(master: int) -> bytes:
+        """All a terminal's master can read now."""
+        got = b""
+        os.set_blocking(master, False)
+        try:
+            with contextlib.suppress(BlockingIOError, OSError):
+                while chunk := os.read(master, 65536):
+                    got += chunk
+        finally:
+            os.set_blocking(master, True)
+        return got
+
+    def stderr_on_terminal(self, slave: int):
+        stderr = os.fdopen(os.dup(slave), "w", buffering=1, encoding="utf-8", errors="backslashreplace")
+        self.addCleanup(stderr.close)
+        self.enterContext(mock.patch.object(sys, "stderr", stderr))
+        return stderr
+
+    def test_a_log_to_a_terminal_nobody_reads_does_not_wait(self):
+        """poll() calls the terminal writable, yet it has room for less than a line: the log writes what fits and
+        returns, and the description the client shares stays as it was (blocking)."""
+        master, slave = self.unread_terminal()
+        flags = fcntl.fcntl(slave, fcntl.F_GETFL)
+        self.stderr_on_terminal(slave)
+        log = self.fresh_log()
+        thread = threading.Thread(target=log.log, args=("z" * (log.LINE - 1),), daemon=True)
+        thread.start()
+        thread.join(5)
+        if thread.is_alive():  # without the fix: read the terminal, so the thread lets go of the log's lock
+            self.drain_terminal(master)
+            thread.join(5)
+            self.fail("a log waited for a terminal nobody reads")
+        self.assertEqual(fcntl.fcntl(slave, fcntl.F_GETFL), flags)  # O_NONBLOCK not set on the client's description
+        got = self.drain_terminal(master).lstrip(b"x")
+        line = b"z" * (log.LINE - 1) + b"\n"
+        cut = self.lost()
+        self.assertIn((got == line, cut), [(True, 0), (False, 1)])  # whole, or cut short and counted
+        self.assertTrue(line.startswith(got))
+        log.log("after")  # a terminal that is read gets the whole line, on a line of its own after a cut
+        start = b"\n" if cut and got else b""
+        note = b"nulavio-ai: 1 log line dropped: stderr was not read\n" if cut else b""
+        self.assertEqual(self.read_now(master), start + note + b"after\n")
+        self.assertEqual(self.lost(), 0)
+
+    def test_a_log_to_a_terminal_it_cannot_open_again_is_dropped(self):
+        """The log writes to a terminal through a description of its own; one it cannot open (no /proc, a terminal
+        of another user) loses the line, counted, rather than risk a write that waits."""
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        tty.setraw(slave)
+        self.stderr_on_terminal(slave)
+        log = self.fresh_log()
+        with mock.patch.object(log.os, "open", side_effect=PermissionError(errno.EACCES, "denied")):
+            log.log("lost")
+        self.assertEqual(self.lost(), 1)
+        log.log("after")
+        self.assertEqual(self.read_now(master), b"nulavio-ai: 1 log line dropped: stderr was not read\nafter\n")
+
+    # #1045: what Python itself writes to stderr (a traceback nothing caught, a warning) in `nulavio ai serve`.
+
+    def hooked(self, body: str, stderr_fd: int) -> int:
+        """`body` run in a process of its own after `log.capture_uncaught()`, with that stderr: its exit status,
+        within 10 s."""
+        code = (
+            "import os, sys, threading, warnings; sys.path.insert(0, sys.argv[1])\n"
+            "from nulavio_launcher.ai import log\n"
+            "log.capture_uncaught()\n"
+            f"{body}"
+        )
+        launcher = str(Path(mcp.__file__).resolve().parents[2])
+        process = subprocess.Popen([sys.executable, "-I", "-c", code, launcher], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=stderr_fd)  # fmt: skip
+
+        def reap():
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+        self.addCleanup(reap)
+        try:
+            return process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail("the process still runs with its stderr not read")
+
+    UNCAUGHT = (
+        ("thread = threading.Thread(target=lambda: 1 / 0, name='mcp-tools', daemon=True)\n"
+         "thread.start()\nthread.join(5)\n", 0),
+        ("raise RuntimeError('boom')\n", 1),
+        ("warnings.warn('careful', UserWarning)\n", 0),
+        ("class Odd:\n    def __del__(self): raise RuntimeError('in __del__')\nOdd()\n", 0),
+    )  # fmt: skip
+
+    def test_an_error_nothing_catches_does_not_wait_for_a_full_stderr(self):
+        for body, status in self.UNCAUGHT:
+            with self.subTest(body=body):
+                _read_fd, write_fd = self.full_stderr()
+                self.addCleanup(os.close, write_fd)
+                self.assertEqual(self.hooked(body, write_fd), status)  # the exit status Python gives it
+
+    def test_an_error_nothing_catches_does_not_wait_for_a_terminal_nobody_reads(self):
+        master, slave = self.unread_terminal()
+        self.addCleanup(self.drain_terminal, master)  # without the fix: so the process can end once killed
+        body = self.UNCAUGHT[0][0] + self.UNCAUGHT[1][0]
+        self.assertEqual(self.hooked(body, slave), 1)
+        got = self.drain_terminal(master).lstrip(b"x")
+        self.assertTrue(got.startswith(b"nulavio-ai: an error nothing caught in thread mcp-tools: ZeroDivisionError\n"), got)
+
+    def test_an_error_nothing_catches_is_written_to_a_stderr_that_is_read(self):
+        """The traceback still goes out, after a short line that says what failed, in the stream's encoding: with a
+        byte-order mark, one mark for the whole stream (the comment on #1045)."""
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        with contextlib.ExitStack() as ends:
+            ends.callback(os.close, write_fd)
+            body = (
+                "sys.stderr = open(2, 'w', encoding='utf-8-sig', buffering=1, closefd=False)\n"
+                "log.log('first')\n" + self.UNCAUGHT[2][0] + self.UNCAUGHT[0][0] + self.UNCAUGHT[1][0]
+            )
+            self.assertEqual(self.hooked(body, write_fd), 1)
+        out = b""
+        while chunk := os.read(read_fd, 65536):
+            out += chunk
+        self.assertEqual((out[:3], out.count(b"\xef\xbb\xbf")), (b"\xef\xbb\xbf", 1))
+        lines = out[3:].decode().splitlines()
+        self.assertEqual(lines[0], "first")
+        self.assertIn("UserWarning: careful", lines[1])
+        thread = lines.index("nulavio-ai: an error nothing caught in thread mcp-tools: ZeroDivisionError")
+        self.assertEqual(lines[thread + 1], "Traceback (most recent call last):")
+        main = lines.index("nulavio-ai: an error nothing caught: RuntimeError")
+        self.assertIn("ZeroDivisionError: division by zero", lines[thread:main])
+        self.assertEqual((lines[main + 1], lines[-1]), ("Traceback (most recent call last):", "RuntimeError: boom"))
+
+    def test_a_hook_that_runs_inside_a_log_does_not_wait_for_it(self):
+        """A warning (or a collection) while this thread writes a line: the hook's line is dropped at once, not left
+        waiting on the log's lock this thread holds."""
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.stderr_on(read_fd, write_fd)
+        log = self.fresh_log()
+        log.capture_uncaught()
+        encoder = log._encoder
+
+        def warns(stream, state):
+            warnings.warn("inside", UserWarning, stacklevel=2)
+            return encoder(stream, state)
+
+        with warnings.catch_warnings(), mock.patch.object(log, "_encoder", warns):
+            warnings.simplefilter("always")
+            started = time.monotonic()
+            log.log("outer")
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual((self.read_now(read_fd), self.lost()), (b"outer\n", 0))
 
     def serve_process(self, bridge: str):
         """`mcp.Server(Bridge()).serve()` in a process of its own, its stderr a full pipe nobody reads. It writes
@@ -6864,7 +12733,7 @@ class DisconnectTest(Home):
             "    def end(self): os.write(mark, b'ended\\n')\n"
             "mcp.DRAIN = 0.5\n"
             "mcp.Server(Bridge()).serve()\n"
-            "os.write(mark, f'returned {log._dropped}\\n'.encode())\n"
+            "os.write(mark, f'returned {log._state(sys.stderr).dropped}\\n'.encode())\n"
         )
         launcher = str(Path(mcp.__file__).resolve().parents[2])
         with contextlib.ExitStack() as child_ends:  # each end has one owner from the moment it opens, also on failure
@@ -6968,19 +12837,21 @@ class DisconnectTest(Home):
             return results[0]
 
         self.assertEqual(returns(["ai", "serve", "--headless"]), 0)
-        self.assertEqual(log._dropped, 1)  # the line naming the session
+        self.assertEqual(self.lost(), 1)  # the line naming the session
+        hooks = (log._excepthook, log._unraisablehook, log._thread_excepthook, log._showwarning)
+        self.assertEqual(tuple(getattr(owner, name) for owner, name in HOOKS), hooks)  # #1045; Home puts them back
         with mock.patch.dict(os.environ, {"NULAVIO_AGENT_TOKEN": "nope"}):
             self.assertEqual(returns(["ai", "serve"]), 2)
-        self.assertEqual(log._dropped, 2)
+        self.assertEqual(self.lost(), 2)
         # An error closing the session, which serve() raises again: main's line goes through the log too.
         server.return_value.serve.side_effect = PermissionError("the local-address file could not be removed")
         self.assertEqual(returns(["ai", "serve"]), 1)
-        self.assertEqual(log._dropped, 4)  # the session's line and the error
+        self.assertEqual(self.lost(), 4)  # the session's line and the error
         handlers = {"agents": mock.Mock(side_effect=PermissionError("denied"))}
         with mock.patch.dict(ai_cli.HANDLERS, handlers), mock.patch.object(sys, "stderr", io.StringIO()) as err:
             self.assertEqual(main(["ai", "agents"]), 1)  # any other command prints it as before
         self.assertEqual(err.getvalue(), "nulavio: PermissionError: denied\n")
-        self.assertEqual(log._dropped, 4)
+        self.assertEqual(self.lost(), 4)
 
 
 class ProfilesAndKeysTest(Home):

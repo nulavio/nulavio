@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -51,7 +52,7 @@ class ReleaseMetadataTest(unittest.TestCase):
     def git(self, *args):
         return subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, text=True, check=True).stdout
 
-    def run_metadata(self):
+    def run_metadata(self, timeout=None):
         event = self.repo / "event.json"
         event.write_text(json.dumps({"release": self.release}))
         manifest = self.repo / "manifest.json"
@@ -72,6 +73,7 @@ class ReleaseMetadataTest(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            timeout=timeout,
         )
 
     def test_published_release_updates_only_version_and_records_notes_once(self):
@@ -186,6 +188,37 @@ class ReleaseMetadataTest(unittest.TestCase):
         self.assertIn("symbolic link", result.stderr)
         self.assertEqual(target.read_text(), self.readmes["README.md"])
         self.assertEqual((self.metadata.read_bytes(), (self.repo / "CHANGELOG.md").read_bytes()), before)
+
+    def test_a_linked_output_is_refused_before_its_first_read(self):
+        # #907: the refusal ran after the first read, so a dangling link failed with "No such file" and a link to a
+        # named pipe with no writer blocked the CLI. Each output is now refused before it is read, and nothing written.
+        outputs = ("packaging/release.json", "CHANGELOG.md", "README.md", "README.pt-BR.md")
+        originals = {name: (self.repo / name).read_bytes() for name in outputs}
+        os.mkfifo(self.repo / "pipe")
+        for name in outputs:
+            for kind, target in (("dangling", self.repo / "missing"), ("pipe", self.repo / "pipe")):
+                with self.subTest(output=name, link=kind):
+                    path = self.repo / name
+                    path.unlink()
+                    path.symlink_to(target)
+                    try:
+                        result = self.run_metadata(timeout=30)
+                    finally:
+                        path.unlink()
+                        path.write_bytes(originals[name])
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(f"{name} is a symbolic link", result.stderr)
+                    self.assertEqual({n: (self.repo / n).read_bytes() for n in outputs}, originals)
+                    self.assertFalse((self.repo / "missing").exists())
+
+    def test_an_older_release_returns_before_the_readmes_are_looked_at(self):
+        # #907: the older-release return stays ahead of the README step, so a linked README does not fail it.
+        self.metadata.write_text(json.dumps({"version": "160.0-0.10", "channel": "alpha"}))
+        (self.repo / "README.md").unlink()
+        (self.repo / "README.md").symlink_to(self.repo / "missing")
+        result = self.run_metadata()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Older release", result.stdout)
 
     def test_an_interrupted_write_leaves_the_readme_whole_and_keeps_its_mode(self):
         # OCR round 2 on #878: each file is written beside itself and renamed over, so a failed write leaves the old
@@ -316,6 +349,31 @@ class ReleaseMetadataTest(unittest.TestCase):
         self.assertIn(self.release["body"], (self.repo / "CHANGELOG.md").read_text())
         self.assertFalse((self.repo / "NEVER").exists())
         self.assertFalse((self.repo / "docs/security/changelog.md").exists())
+
+
+class ReplaceTest(unittest.TestCase):
+    def test_an_interrupt_just_after_the_rename_propagates_as_itself(self):
+        # #907: a KeyboardInterrupt landing after os.replace returned, before the try ended, made the clean-up's unlink
+        # raise FileNotFoundError, which main() printed as an error for a file that was in fact replaced.
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
+        import release_metadata
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "README.md"
+        path.write_bytes(b"old\n")
+        real_replace = release_metadata.os.replace
+
+        def interrupted_after_the_rename(src, dst):
+            real_replace(src, dst)
+            raise KeyboardInterrupt
+
+        patched = mock.patch.object(release_metadata.os, "replace", side_effect=interrupted_after_the_rename)
+        with patched, self.assertRaises(KeyboardInterrupt):
+            release_metadata.replace(path, b"new\n")
+        self.assertEqual(path.read_bytes(), b"new\n")
+        self.assertEqual([p.name for p in Path(tmp.name).iterdir()], ["README.md"])
 
 
 if __name__ == "__main__":

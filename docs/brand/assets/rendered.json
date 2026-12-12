@@ -1,0 +1,162 @@
+{
+  "docs/brand/assets/icons/hicolor/128x128/apps/nulavio.png": {
+    "sha256": "51fcd71ff894cd9ab9517d5e1f5c17eab000074f6f5b9657dd6dc84161c31766",
+    "sources": {
+      "docs/brand/assets/icons/hicolor/scalable/apps/nulavio.svg": "c3815f767c01bd1de042abc49e901f65de88baaf3cfcf4a9a3c6a24afceb02a3"
+    }
+  },
+  "docs/brand/assets/icons/hicolor/16x16/apps/nulavio.png": {
+    "sha256": "eaa4c9adc16c51df7238687b856e54a68072b8dd3ffd3bbee1a37b2dc9e94f73",
+    "sources": {
+      "docs/brand/assets/icons/masters/nulavio-16.svg": "b9b9921687d7eaba23ab109ed233525099676894b7b05c8b04e12e62e5bb7d18"
+    }
+  },
+  "docs/brand/assets/icons/hicolor/24x24/apps/nulavio.png": {
+    "sha256": "057f96883bdd57204ed476e7d49613a39907dde4f4444d1658a95ba2834bd8b9",
+    "sources": {
+      "docs/brand/assets/icons/masters/nulavio-24.svg": "8c7735236aa7cea41802c16860c80a631bf5ee22bd96de8cf6cab262002e3569"
+    }
+  },
+  "docs/brand/assets/icons/hicolor/256x256/apps/nulavio.png": {
+    "sha256": "20f22776c5ef2f96dcc1d5c11460ee205aadc077ef1c94e87e78a37ab86c5e96",
+    "sources": {
+      "docs/brand/assets/icons/hicolor/scalable/apps/nulavio.svg": "c3815f767c01bd1de042abc49e901f65de88baaf3cfcf4a9a3c6a24afceb02a3"
+    }
+  },
+  "docs/brand/assets/icons/hicolor/32x32/apps/nulavio.png": {
+    "sha256": "cdf570cecde4a6aecdece10d73e1b97f85c7d930a835bfc75cdb1d052c2fe77d",
+    "sources": {
+      "docs/brand/assets/icons/hicolor/scalable/apps/nulavio.svg": "c3815f767c01bd1de042abc49e901f65de88baaf3cfcf4a9a3c6a24afceb02a3"
+    }
+  },
+  "docs/brand/assets/icons/hicolor/48x48/apps/nulavio.png": {
+    "sha256": "05b4d77352f53c0acbf64f1d0b6edd330fbfa5a65735706ddd746b673a379cc9",
+    "sources": {
+      "docs/brand/assets/icons/hicolor/scalable/apps/nulavio.svg": "c3815f767c01bd1de042abc49e901f65de88baaf3cfcf4a9a3c6a24afceb02a3"
+    }
+  },
+  "docs/brand/assets/icons/hicolor/512x512/apps/nulavio.png": {
+    "sha256": "21fdc749b3c6925d6fae964e830d4ebc0a9a0918c6950d541c854128d3150344",
+    "sources": {
+      "docs/brand/assets/icons/hicolor/scalable/apps/nulavio.svg": "c3815f767c01bd1de042abc49e901f65de88baaf3cfcf4a9a3c6a24afceb02a3"
+    }
+  },
+  "docs/brand/assets/icons/hicolor/64x64/apps/nulavio.png": {
+    "sha256": "3f978d91dac4c46ca52515e3d296abe67a9d57e564595134d29d2889cfc08dba",
+    "sources": {
+      "docs/brand/assets/icons/hicolor/scalable/apps/nulavio.svg": "c3815f767c01bd1de042abc49e901f65de88baaf3cfcf4a9a3c6a24afceb02a3"
+    }
+  },
+  "docs/brand/assets/review/lockups.png": {
+    "sha256": "7c063f4e0ce7b7c59890e3b644ca870b5a069221711181e5830ceb8717e8952a",
+    "sources": {
+      "docs/brand/assets/logo/nulavio-lockup-horizontal-mono-black.svg": "69498cd6d0281653abbcd2e08cbafdd906c6492bea6c986b60e69e21c4698c62",
+      "docs/brand/assets/logo/nulavio-lockup-horizontal-on-dark.svg": "076f596c5df3f92cc4f49bf731699a4c1a568977eebb2be22628cef4621dac89",
+      "docs/brand/assets/logo/nulavio-lockup-horizontal.svg": "e61554b16564802d49d3db1f76ed6e0bca450ca9a22056c6cdae90733bee861e"
+    }
+  },
+  "docs/brand/assets/review/logo-studies.png": {
+    "sha256": "e5c17a7123c82f0e08e87430047a88014b6e4538bd62941049be89fa2fa07c52",
+    "sources": {
+      "docs/brand/assets/logo/studies/study-a-null-course.svg": "f45b0b9fbfc9da32edf34e6be15aa32df0e6db1531866da3ee1144dd5730c795",
+      "docs/brand/assets/logo/studies/study-b-vanishing-route.svg": "20c703baa5189817f4adbf18629ae7638da74e3777e88b12c6606e976a793ecb",
+      "docs/brand/assets/logo/studies/study-c-null-disc.svg": "6c874e754b2716ffdd15b60ca5e0632bb341870fedafc390c7b08d6b99e31e51"
+    }
+  },
+  "docs/brand/assets/review/small-size-review.png": {
+    "sha256": "1b97725fe71f0a7753b285c87091cec76e197052ba5be5b32c850e5be9178da3",
+    "sources": {
+      "docs/brand/assets/icons/hicolor/16x16/apps/nulavio.png": "eaa4c9adc16c51df7238687b856e54a68072b8dd3ffd3bbee1a37b2dc9e94f73",
+      "docs/brand/assets/icons/hicolor/24x24/apps/nulavio.png": "057f96883bdd57204ed476e7d49613a39907dde4f4444d1658a95ba2834bd8b9",
+      "docs/brand/assets/icons/hicolor/32x32/apps/nulavio.png": "cdf570cecde4a6aecdece10d73e1b97f85c7d930a835bfc75cdb1d052c2fe77d",
+      "docs/brand/assets/icons/hicolor/48x48/apps/nulavio.png": "05b4d77352f53c0acbf64f1d0b6edd330fbfa5a65735706ddd746b673a379cc9"
+    }
+  },
+  "docs/brand/assets/social/crop-check.png": {
+    "sha256": "4c6e286a983c5c2586d385972cfd11120bc4b55e0255ce85d316c966983000b9",
+    "sources": {
+      "docs/brand/assets/social/profile/avatar.png": "22fcc53ae32536b6801ed99538611db58a02d119d2ddfd346573d92db555ab50",
+      "docs/brand/assets/social/profile/header-en.png": "79a93b720c9e6483e76308574271bf7ed44929cf145308d01dcca82d85ba83c8"
+    }
+  },
+  "docs/brand/assets/social/github/social-preview.png": {
+    "sha256": "fbf9b4e310f1a560995583b3d7513290d4dd67a905d69439c28bd97701a31f94",
+    "sources": {
+      "docs/brand/assets/social/github/social-preview.svg": "5d41a99a4888bab1ccc8dc59856cdf11e676dcb3e733d2f515a08a79bd251141"
+    }
+  },
+  "docs/brand/assets/social/link-previews.png": {
+    "sha256": "ce177ee69fc08a306abc00ca318bc16a1b09f625bf26874680b6643b33e4e66a",
+    "sources": {
+      "docs/brand/assets/social/github/social-preview.png": "fbf9b4e310f1a560995583b3d7513290d4dd67a905d69439c28bd97701a31f94",
+      "site/assets/og-en.png": "9e1c5e7eecd949a7f77fb66e8ca587332950d479f01d9f9e4b618fe8f38dca39",
+      "site/assets/og-pt.png": "6c6cb78a05ae778bfb947a269a5ba306ae7b39abf9ce6ec3ac2e6c8b1ce40bed"
+    }
+  },
+  "docs/brand/assets/social/posts/16x9-en.png": {
+    "sha256": "97e080d8185200f3b112e3cad046fbc65b502c0e16f4f5794e2103f9048204e2",
+    "sources": {
+      "docs/brand/assets/social/posts/16x9-en.svg": "77a2ead745a4f6fe23e40178575d0c6960b714a1c514a86dcf83e4d0d29817f6"
+    }
+  },
+  "docs/brand/assets/social/posts/16x9-pt-BR.png": {
+    "sha256": "57e50a82d10f3f6754c86b2b2e81ae0197b3ab75dcc3ae46c57a016262bbe443",
+    "sources": {
+      "docs/brand/assets/social/posts/16x9-pt-BR.svg": "20e43d642a93e6eb50e5c14464f7d51b6a13b383a253ec181630da510c44c6ab"
+    }
+  },
+  "docs/brand/assets/social/posts/1x1-en.png": {
+    "sha256": "9e0e12faf553461a082f1726f6cd6d7b71a2dddf03470cdb16ade5c0665979d7",
+    "sources": {
+      "docs/brand/assets/social/posts/1x1-en.svg": "88e5eb176e70e906e178ca66e8d85b0821deb2fc905482255d829a162bf8a9af"
+    }
+  },
+  "docs/brand/assets/social/posts/1x1-pt-BR.png": {
+    "sha256": "805a3d4d1722cbc68453552cbb8d65abb6f79dda96d6766f3951a0e7c6ca6dc1",
+    "sources": {
+      "docs/brand/assets/social/posts/1x1-pt-BR.svg": "099afa59bbb2b73a58b5f25ab9d57f686b0938ae18f4a3c852f8cc40a2442e53"
+    }
+  },
+  "docs/brand/assets/social/posts/4x5-en.png": {
+    "sha256": "1ae64b02ae6431856a311e478cd327546954116af7d5c736da20d5c679853745",
+    "sources": {
+      "docs/brand/assets/social/posts/4x5-en.svg": "98f3f330d05373c3c603513c02247ce62852668bcd3fc4bf46f0e4e3b2831543"
+    }
+  },
+  "docs/brand/assets/social/posts/4x5-pt-BR.png": {
+    "sha256": "adc85da10508691e06bc0b11abec281e4ff7a7af1796342a789238f2e2502a49",
+    "sources": {
+      "docs/brand/assets/social/posts/4x5-pt-BR.svg": "3c26279000ac016cbbba650e527e2cb42b8b4503ce4810a31a19b346ca8a3a5a"
+    }
+  },
+  "docs/brand/assets/social/posts/9x16-en.png": {
+    "sha256": "444586ba404153a8b004e4359df7ccfd7154dc122d3152b8bdf9d3b45cdb92a3",
+    "sources": {
+      "docs/brand/assets/social/posts/9x16-en.svg": "ec8171571a09890728805e3d37fbac19de431f5475fd826f040cc0696a9ad02a"
+    }
+  },
+  "docs/brand/assets/social/posts/9x16-pt-BR.png": {
+    "sha256": "b63b5cd7753aab4cb78a8af276148770f85a63d7a2f0c99f079e39cde45028bf",
+    "sources": {
+      "docs/brand/assets/social/posts/9x16-pt-BR.svg": "1c107e08780d16e582eb887a8acc2f826cdc0fa46d8236b8ff06f4ee1ec00f2d"
+    }
+  },
+  "docs/brand/assets/social/profile/avatar.png": {
+    "sha256": "22fcc53ae32536b6801ed99538611db58a02d119d2ddfd346573d92db555ab50",
+    "sources": {
+      "docs/brand/assets/social/profile/avatar.svg": "0eabb72d3ec4d0b665ff1832fde0974a129f012a923b19afeaa5f11bbdb4c568"
+    }
+  },
+  "docs/brand/assets/social/profile/header-en.png": {
+    "sha256": "79a93b720c9e6483e76308574271bf7ed44929cf145308d01dcca82d85ba83c8",
+    "sources": {
+      "docs/brand/assets/social/profile/header-en.svg": "7eeee82dabf10b1c28bbf608dfbc0e5f51e86cdb6d1d53d59f119bf6a4741ccb"
+    }
+  },
+  "docs/brand/assets/social/profile/header-pt-BR.png": {
+    "sha256": "6a6f0b2601d281bd2b6eb6b07e4b5d396dd07d898e21d2f64ddd365ad6af5005",
+    "sources": {
+      "docs/brand/assets/social/profile/header-pt-BR.svg": "93b7d50df99a9ea3bdf5e4a7845bfe170771b30c3a87ee83db55e1ef94bd6cdc"
+    }
+  }
+}

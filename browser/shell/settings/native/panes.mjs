@@ -486,7 +486,7 @@
     const extension = WebExtensionPolicy.getByID(SHELL)?.extension;
     const msg = (key, ...subs) => extension?.localizeMessage(key, subs) ?? "";
     const pageOf = path => WebExtensionPolicy.getByID(SHELL)?.getURL(path);
-    const { engineInSentence, freeName, TEMPLATE_NAMES, templateHintKey } = ChromeUtils.importESModule(
+    const { engineHost, engineInSentence, freeName, inSentence, TEMPLATE_NAMES, templateHintKey } = ChromeUtils.importESModule(
       "resource://builtin-addons/nulavio-shell/lib/names.js",
       here
     );
@@ -1483,11 +1483,14 @@
     }));
     const searchBench = workbench({ fresh: { searxng: "", opensearch: "" } }, search);
     const enginesNow = () => (search.state.ready ? (search.state.value?.engines ?? []) : []);
+    const suggestionsOn = host => msg(search.state.value?.suggestionsPrivate ? "engineSuggestOn" : "engineSuggestOnNormalOnly", host);
+    // #1256: the chooser's rows, before a choice, say the same of private windows as the sentence after it.
+    const suggestionsTicked = host => msg(search.state.value?.suggestionsPrivate ? "chooseSuggestTo" : "chooseSuggestToNormalOnly", host);
     // #828: an engine in a sentence, isolated (#796) and, when it is not one of Nulavio's curated providers, with the
     // host its searches go to: an engine names itself, and two of them may have names that read the same.
     const curatedKeys = () => new Set((search.state.value?.providers ?? []).map(provider => provider.key));
-    const named = (engine, quoted = false) =>
-      engineInSentence(engine, { curated: curatedKeys(), withHost: (name, host) => msg("engineNamedHost", name, host), quoted });
+    const named = engine =>
+      engineInSentence(engine, { curated: curatedKeys(), withHost: (name, host) => msg("engineNamedHost", name, host) });
     const searchSetup = (emitChange, stops) => {
       stops.push(search.listen(emitChange));
       searchBench.watch(emitChange, stops);
@@ -1528,32 +1531,38 @@
         ...config,
         options: enginesNow()
           .filter(engine => engine.canSuggest)
-          .flatMap(engine => stacked({
-            key: `suggest-${engine.id}`,
-            control: "moz-box-item",
-            controlAttrs: {
-              label: engine.name,
-              // What happens to what is typed, in words: where it goes when on, that nothing goes when off and where it
-              // would go once switched on (the engine's own host, whatever its name). Allowed here and off in the
-              // engine's own "Show search suggestions": nothing goes (#142).
-              description: !engine.suggestOptIn
-                ? msg("engineSuggestOff", engine.suggestHost)
-                : search.state.value?.suggestions
-                  ? msg("engineSuggestOn", engine.suggestHost)
-                  : msg("engineSuggestPaused"),
-              class: "nulavio-engine",
-              "data-engine": engine.id,
-            },
-            items: [
-              {
-                id: suggestSwitch(engine),
-                control: "moz-toggle",
-                slot: "actions",
-                below: msg("engineSuggestLabel"),
-                controlAttrs: { "aria-label": `${msg("engineSuggestLabel")}: ${named(engine)}`, "data-engine": engine.id },
-              },
-            ],
-          })),
+          .flatMap(engine => {
+            // What happens to what is typed, in words: where it goes when on, that nothing goes when off and where it
+            // would go once switched on (the engine's own host, whatever its name). Allowed here and off in the
+            // engine's own "Show search suggestions": nothing goes (#142).
+            const says = !engine.suggestOptIn
+              ? msg("engineSuggestOff", engine.suggestHost)
+              : search.state.value?.suggestions
+                ? suggestionsOn(engine.suggestHost)
+                : msg("engineSuggestPaused");
+            return stacked({
+              key: `suggest-${engine.id}`,
+              control: "moz-box-item",
+              controlAttrs: { label: engine.name, description: says, class: "nulavio-engine", "data-engine": engine.id },
+              items: [
+                {
+                  id: suggestSwitch(engine),
+                  control: "moz-toggle",
+                  slot: "actions",
+                  below: msg("engineSuggestLabel"),
+                  // #934: the switch says the same as its row, as its accessible description: before it is switched on,
+                  // the host that would then receive what is typed (the suggestion host, which can be another than the
+                  // search host its name carries). The row's words are not tied to the switch, and in a narrow page the
+                  // switch is in a row of its own.
+                  controlAttrs: {
+                    "aria-label": `${msg("engineSuggestLabel")}: ${named(engine)}`,
+                    "aria-description": says,
+                    "data-engine": engine.id,
+                  },
+                },
+              ],
+            });
+          }),
       }),
     });
     // A curated provider that is not in the profile while another engine has its name: it cannot be added.
@@ -1638,7 +1647,7 @@
     const choiceSaid = () => {
       const said = chooseBench.state.said;
       const suggesting = Boolean(lastChoice?.suggestHost && chosenNow()?.suggestOptIn && search.state.value?.suggestions);
-      return suggesting ? `${said} ${msg("engineSuggestOn", lastChoice.suggestHost)}` : said;
+      return suggesting ? `${said} ${suggestionsOn(lastChoice.suggestHost)}` : said;
     };
     const chooseSetup = (emitChange, stops) => {
       stops.push(search.listen(emitChange));
@@ -1699,7 +1708,7 @@
       }
       // With the box ticked, the host that would receive what is typed, before anything is chosen.
       if (chooseBench.state.suggest && row.suggests && row.suggestHost) {
-        words.push(msg("chooseSuggestTo", row.suggestHost));
+        words.push(suggestionsTicked(row.suggestHost));
       }
       if (row.needsAccount) {
         // #152: said before the provider is chosen, with the providers that need no account, by name.
@@ -1873,15 +1882,38 @@
       }),
     ];
     // #663: an engine given "@ia" in the engine's own dialogs (or before) lost it; said under the engine's Search Shortcuts.
-    // Each name quoted: a name may hold ", " itself (review of #772); isolated, as it may hold direction controls (#796);
-    // and followed by the engine's host when it is not a curated provider (#828).
+    // #934: the warning names no engine; the engines are a list under it, one engine per item, so no name can read as
+    // another entry or as the end of the list (a name may hold ", ", quotes of any kind and "(host)" itself). Each item
+    // is the name, isolated (#796), and, for an engine that is not a curated provider, the host its searches go to as
+    // the item's own description, apart from the name (#828).
     const releasedNow = () => (search.state.ready ? (search.state.value?.releasedAliases ?? []) : []);
     const searchAliasBar = searchBench.bar(
       "nulavio-search-alias-reserved",
       "warning",
-      () => msg("searchAliasReserved", releasedNow().map(engine => named(engine, true)).join(", ")),
+      () => msg("searchAliasReserved"),
       () => releasedNow().length > 0
     );
+    setting({
+      id: "nulavio-search-alias-engines",
+      setup: searchSetup,
+      visible: () => releasedNow().length > 0,
+      getControlConfig: config => ({
+        ...config,
+        options: releasedNow().map(engine => {
+          const host = engineHost(engine, curatedKeys());
+          return {
+            key: `alias-${engine.id}`,
+            control: "moz-box-item",
+            controlAttrs: {
+              label: inSentence(engine.name),
+              ...(host ? { description: msg("chooseEngineHost", host) } : {}),
+              class: "nulavio-alias-engine",
+              "data-engine": engine.id,
+            },
+          };
+        }),
+      }),
+    });
     const searchBars = [
       searchBench.bar("nulavio-search-error", "error", () => searchBench.state.error, () => Boolean(searchBench.state.error)),
       searchBench.bar("nulavio-search-said", "success", () => searchBench.state.said, () => Boolean(searchBench.state.said)),
@@ -2670,7 +2702,7 @@
       );
     }
 
-    for (const id of ["nulavio-layout-moved", "nulavio-profiles-box", "nulavio-protections-box"]) {
+    for (const id of ["nulavio-layout-moved", "nulavio-profiles-box", "nulavio-google-sign-in", "nulavio-protections-box"]) {
       setting({ id });
     }
 
@@ -2775,6 +2807,7 @@
         l10nId: "nulavio-routing-group",
         headingLevel: 2,
         items: [
+          { id: "nulavio-google-sign-in", l10nId: "nulavio-google-sign-in", control: "moz-box-item" },
           failureNote("nulavio-routing-failed", routes),
           ...routingBars.slice(0, 1),
           ...routingBars.slice(2),
@@ -2848,7 +2881,13 @@
         l10nId: "nulavio-search-add-group",
         headingLevel: 2,
         // First, right under the engine's Search Shortcuts list, where the alias it names is given (#663).
-        items: [searchAliasBar, ...searchBars, { id: "nulavio-search-providers", control: "moz-box-group" }, ...searchForms],
+        items: [
+          searchAliasBar,
+          { id: "nulavio-search-alias-engines", control: "moz-box-group", controlAttrs: { type: "list" } },
+          ...searchBars,
+          { id: "nulavio-search-providers", control: "moz-box-group" },
+          ...searchForms,
+        ],
       },
       nulavioTranslate: {
         l10nId: "nulavio-translate-group",

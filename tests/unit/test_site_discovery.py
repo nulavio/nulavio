@@ -66,6 +66,32 @@ class DiscoveryTest(unittest.TestCase):
             build_site.write_sitemap(out, {"index.html": "pt-BR", "private.html": "pt-BR"})
             self.assertEqual([n.text for n in ET.parse(out / "sitemap.xml").findall("s:url/s:loc", NS)], [BASE])
 
+    def test_sitemap_reads_rel_and_the_head_as_html(self):
+        # #900: rel is a list of tokens without case, and the head ends at its own end tag, in any case.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "index.html").write_text(
+                '<HEAD><!-- </head> --><link rel="Canonical" href="https://nulavio.net/">'
+                '<link hreflang="en" rel="alternate  Nofollow" href="https://nulavio.net/en/"></HEAD>'
+                '<body><link rel="alternate" hreflang="de" href="https://nulavio.net/de/"></body>'
+            )
+            (out / "en").mkdir()
+            (out / "en/index.html").write_text(
+                '<head><link rel="canonical nofollow" href="https://nulavio.net/en/">'
+                '<link rel="ALTERNATE" hreflang="pt-BR" href="https://nulavio.net/"></head>'
+            )
+            build_site.write_sitemap(out, {"index.html": "pt-BR", "en/index.html": "en-US"})
+            entries = ET.parse(out / "sitemap.xml").findall("s:url", NS)
+            self.assertEqual([e.find("s:loc", NS).text for e in entries], [BASE, BASE + "en/"])
+            links = [[a.attrib for a in e.findall("x:link", NS)] for e in entries]
+            self.assertEqual(
+                links,
+                [
+                    [{"hreflang": "en", "rel": "alternate", "href": BASE + "en/"}],
+                    [{"rel": "alternate", "hreflang": "pt-BR", "href": BASE}],
+                ],
+            )
+
     def test_sitemap_refuses_offsite_canonicals_and_unpublished_translations(self):
         cases = [
             '<link rel="canonical" href="https://example.org/">',

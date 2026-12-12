@@ -7,6 +7,7 @@ import json
 import os
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import textwrap
@@ -25,6 +26,12 @@ def _out(message: str = "") -> None:
 
 def _err(message: str) -> None:
     print(f"nulavio: {message}", file=sys.stderr)
+
+
+def _profile_display(text: str) -> str:
+    """Keep a path's line feed inside its profile row or diagnostic. A shell_quoted recovery command already
+    spells LF as backslash-n; leave every other character in its arguments alone."""
+    return text.replace("\n", r"\n")
 
 
 def _confirm(question: str, assume_yes: bool) -> bool:
@@ -54,7 +61,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
     engine_mod.require_nulavio(eng)
     prof = profile.get(args.profile)
     if prof.exists():
-        _err(f"profile '{prof.name}' already exists at {prof.path}")
+        _err(_profile_display(f"profile '{prof.name}' already exists at {prof.path}"))
         return 1
     lock = extensions.load_lock()
     ublock = lock["ublock-origin"]
@@ -136,7 +143,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         try:
             # Open only with a gocryptfs volume alone at P, by the mount table's type field, from one read of it
             # (#984): the engine is never started on another file system mounted there (SSHFS, say), alone or over the
-            # volume. A strict read, as the last look's: a mount table that cannot be read (ENOMEM) is not taken for a
+            # volume, nor on another encrypted folder's volume alone there (its source is not P.vault/cipher, #1438).
+            # A strict read, as the last look's: a mount table that cannot be read (ENOMEM) is not taken for a
             # locked profile, and a P that cannot be resolved (EACCES, ENOENT, a link loop) is not looked up as given
             # nor a traceback (#1050).
             gocryptfs, other = box.mount_kinds(strict=True)
@@ -157,8 +165,11 @@ def _refuse_other_mount(prof) -> None:
 
 
 def _refuse_unchecked(prof, exc: Exception, when: str = "") -> None:
-    """A look at P that could not be made: the mount table unreadable, or P unresolvable (#1042 review, #1050)."""
-    detail = " ".join((exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)).split())
+    """A look at P that could not be made: the mount table unreadable, or P unresolvable (#1042 review, #1050), a link
+    loop there included (storage.UnresolvedFolder, #1071)."""
+    from .vault.storage import check_detail
+
+    detail = check_detail(exc)
     _err(f"could not check the folder of protected profile '{prof.name}'{when} ({detail}); nothing was started")
 
 
@@ -212,9 +223,11 @@ def _run_temporary(args: argparse.Namespace, eng) -> int:
         temp.release()
 
 
-def _guard_allows(args: argparse.Namespace, prof) -> bool:
-    """Report the Guard's findings on the profile's prefs; False when a critical one refuses the start."""
-    findings = guard.audit(prof.path)
+def _guard_allows(args: argparse.Namespace, prof, findings: list[guard.Finding] | None = None) -> bool:
+    """Report the Guard's findings on the profile's prefs (`findings`, when the audit has run already); False when a
+    critical one refuses the start."""
+    if findings is None:
+        findings = guard.audit(prof.path)
     for finding in findings:
         if finding.severity != "info":
             _err(f"guard [{finding.severity}] {finding.pref}={finding.actual!r}: {finding.message}")
@@ -226,19 +239,55 @@ def _guard_allows(args: argparse.Namespace, prof) -> bool:
     return True
 
 
+def _unenterable(prof) -> str | None:
+    """The profile's folder, quoted as bash reads it back, when its mode does not let its owner enter it (0600, 0400),
+    else None. Read from the mode, as doctor does (#1290), so root is told the same. A locked protected profile's
+    folder (0500, I8) can be entered."""
+    if prof.path.exists() and not prof.path.stat().st_mode & stat.S_IXUSR:
+        return profile.shell_quoted(prof.path)
+    return None
+
+
+def _unenterable_meta(prof) -> str | None:
+    """The profile's nulavio/ folder, quoted as bash reads it back, when it is a folder whose mode does not let its
+    owner enter it (0600, 0400), else None (#1302). Asked once the profile's folder can be entered. Its own entry, as
+    doctor looks at it: a link or a file there is not told to be chmod-ed, which through a link would change the
+    folder it leads to; it goes on to what `_run` says of it today."""
+    try:
+        st = prof.meta_dir.lstat()
+    except OSError:
+        return None
+    if stat.S_ISDIR(st.st_mode) and not st.st_mode & stat.S_IXUSR:
+        return profile.shell_quoted(prof.meta_dir)
+    return None
+
+
 def _run(args: argparse.Namespace, eng, prof, supervise: bool = False, box=None) -> int:
     """Prepare the profile, audit it and start the engine on it. `box`: a protected profile's container, whose folder
     is looked at once more right before the engine is started (#1013)."""
+    quoted = _unenterable(prof)
+    if quoted:
+        # Before anything in it is looked at: Python 3.12's exists() raises there, and newer ones would call the
+        # folder missing (#1294). A protected profile comes here unlocked, its volume mounted over the 0500 folder.
+        _err(f"{quoted}: this profile folder cannot be entered, so it cannot be started; run `chmod 0700 {quoted}`")
+        return 1
+    quoted = _unenterable_meta(prof)
+    if quoted:
+        # The same one level down: exists() below reads nulavio/settings.json (#1302).
+        _err(f"{quoted}: this profile's nulavio folder cannot be entered, so it cannot be started; run `chmod 0700 {quoted}`")
+        return 1
     if not prof.exists():
         _err(f"profile '{prof.name}' does not exist yet; run `nulavio setup` first")
         return 1
     pid = prof.running_pid()
     if pid is not None:
         # An open profile is not prepared again: its files as they are now are audited before anything else.
-        if not _guard_allows(args, prof):
-            return 3
-        # It may have closed during the audit: then it is started afresh, prepared and audited below.
+        findings = guard.audit(prof.path)
+        # It may have closed during the audit: then it is started afresh, prepared and audited below, and this audit
+        # neither refuses nor is reported, a critical user.js line it found being one preparing may remove (#805).
         pid = prof.running_pid()
+        if pid is not None and not _guard_allows(args, prof, findings):
+            return 3
     command = engine_mod.build_command(eng, prof.path, url=args.url, private=args.private)
     confined = bool(getattr(args, "confined", False))
     if confined and pid is not None:
@@ -280,7 +329,7 @@ def _run(args: argparse.Namespace, eng, prof, supervise: bool = False, box=None)
         # it: the engine gets a path, not the volume (vault-and-unlock.md, #1013, #1042 review).
         try:
             # A strict read: a mount table that cannot be read (ENOMEM) is not taken for a locked profile, P met as a
-            # link loop (RuntimeError from Path.resolve() on Python 3.11 and 3.12) is no traceback (round 2), and a P
+            # link loop (storage.UnresolvedFolder, on every Python: #1071) is no traceback (round 2), and a P
             # that cannot be resolved (its folder made unreachable after preparing: EACCES) is not looked up as given
             # (#1050).
             gocryptfs, other = box.mount_kinds(strict=True)
@@ -339,12 +388,14 @@ def cmd_profile(args: argparse.Namespace) -> int:
                 settings = prof.load_settings() if link or prof.exists() else {}
             except (profile.ProfileError, paths.UnsafePathError, OSError) as exc:
                 # One damaged profile is reported, and the others are still listed (#675).
-                _err(str(exc))
+                _err(_profile_display(str(exc)))
                 settings, damaged = {}, True
-            running = prof.running_pid()
-            _out(
-                f"{prof.name:16} provider={settings.get('provider', '?'):12} {'running' if running else 'stopped':8} {prof.path}"
-            )
+            state = "running" if prof.running_pid() else "stopped"
+            row = f"{prof.name:16} provider={settings.get('provider', '?'):12} {state:8} {prof.path}"
+            _out(_profile_display(row))
+        for entry, error in profile.unreadable_profiles():  # one line each, and the others are listed above (#1077)
+            _err(profile.unreadable_profile_message(entry, error))
+            damaged = True
         for folder in profile.refused_folders():  # made by an older launcher; not listed above, but not hidden either
             _err(profile.refused_folder_message(folder))
             damaged = True
@@ -355,7 +406,7 @@ def cmd_profile(args: argparse.Namespace) -> int:
         return 0
     if args.profile_cmd == "delete":
         if not args.yes:
-            _err(f"this permanently deletes {prof.path} (history, cookies, saved logins). Re-run with --yes")
+            _err(_profile_display(f"this permanently deletes {prof.path} (history, cookies, saved logins). Re-run with --yes"))
             return 1
         profile.delete(prof)
         _out(f"deleted profile '{prof.name}'")
@@ -367,6 +418,11 @@ def cmd_extensions(args: argparse.Namespace) -> int:
     lock = extensions.load_lock()
     if args.ext_cmd == "list":
         prof = profile.get(args.profile)
+        quoted = _unenterable(prof)
+        if quoted:
+            # Nothing in it can be read, and every pin would be listed as absent (#1293).
+            _err(f"{quoted}: this profile folder cannot be entered, so its extensions cannot be read; run `chmod 0700 {quoted}`")
+            return 1
         installed = {e["id"]: e for e in extensions.installed_in_profile(prof.path)} if prof.path.exists() else {}
         for entry in lock.values():
             state = installed.get(entry.id)
@@ -467,7 +523,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             if check.area != area:
                 area = check.area
                 _out(f"\n[{area}]")
-            _out(f"  {icons[check.status]} {check.name}: {check.detail}")
+            row = f"  {icons[check.status]} {check.name}: {check.detail}"
+            _out(_profile_display(row) if area in ("profile", "guard") else row)
     return 1 if any(c.status == "fail" for c in checks) else 0
 
 
@@ -628,7 +685,9 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     report = _err
     if getattr(args, "ai_cmd", None) == "serve":
-        from .ai.log import log
+        from .ai.log import capture_uncaught, log
+
+        capture_uncaught()  # a traceback or a warning never waits for that pipe either, until the process ends (#1045)
 
         def report(message: str) -> None:  # a stderr pipe its client leaves unread: the line never waits for it (#1035)
             log(f"nulavio: {message}")
@@ -642,7 +701,8 @@ def main(argv: list[str] | None = None) -> int:
         paths.UnsafePathError,
         prefs_mod.PrefFileError,
     ) as exc:
-        report(str(exc))
+        message = str(exc)
+        report(_profile_display(message) if args.func in (cmd_profile, cmd_provider, cmd_run) else message)
         return 1
     except KeyError as exc:
         report(f"unknown item: {exc}")

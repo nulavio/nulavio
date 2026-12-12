@@ -1115,18 +1115,10 @@ class FingerprintingTest(unittest.TestCase):
         with self.unprotected():
             plain = self.measure()["screen"]["size"]
         before = set(self.m.window_handles())
-        self.m.chrome("OpenBrowserWindow({ private: true });")
-        self.assertTrue(harness.wait_until(lambda: len(set(self.m.window_handles()) - before) == 1, 20))
-        private = next(iter(set(self.m.window_handles()) - before))
-        self.m.switch_to(private)
+        # The new window's first page must have finished loading: otherwise it can replace the navigation below. The
+        # harness waits for that, and checks that the window is private.
+        harness.open_private_window(self.m)
         try:
-            # The new window's first page must have finished loading: otherwise it can replace the navigation below.
-            ready = (
-                "return Boolean(window.gBrowserInit && gBrowserInit.delayedStartupFinished)"
-                " && gBrowser.selectedBrowser.currentURI?.spec === 'about:privatebrowsing'"
-                " && !gBrowser.selectedBrowser.webProgress.isLoadingDocument;"
-            )
-            self.assertTrue(harness.wait_until(lambda: self.m.chrome(ready), 20), "the private window never started")
             self.assertTrue(self.m.chrome("return PrivateBrowsingUtils.isWindowPrivate(window);"))
             self.assertEqual(self.measure("127.0.0.1")["screen"]["size"], "1920x1080")
             # The shield's switch in a private window is kept apart from the ordinary windows' (review of #375).

@@ -125,7 +125,10 @@ function render(state) {
 }
 
 /* "Always open this site in this profile": a rule the user creates with one
-   click, for the site of the active tab (activeTab: only after this click). */
+   click, for the site of the active tab (activeTab: only after this click).
+   A rule that already decides for the site is replaced with its own scope (match and value): an exact-host rule wins
+   over a domain rule, so a domain rule added beside it would change nothing for that host (#1141). With no rule for
+   the site, the rule is for its registrable domain (its host when it has none). */
 async function renderSite(state) {
   const routing = browser.nulavioRouting;
   const current = state.profiles.find(p => p.isCurrent);
@@ -137,9 +140,10 @@ async function renderSite(state) {
     return;
   }
   const site = await routing.ruleFor(tab.url);
-  const name = site.registrable ? site.registrable : site.host;
-  const shown = site.registrable ? (await routing.ruleFor(`https://${site.registrable}/`)).display : site.display;
   const rule = site.rule;
+  const match = rule ? rule.match : site.registrable ? "domain" : "host";
+  const name = rule ? rule.value : site.registrable || site.host;
+  const shown = match === "host" ? site.display : (await routing.ruleFor(`https://${name}/`)).display;
   const text = document.getElementById("site-rule");
   const actions = [];
   // The rule's profile by id and, for a rule that keeps it, its directory: a new profile that reused a deleted one's id
@@ -158,13 +162,9 @@ async function renderSite(state) {
     always.addEventListener("click", () =>
       act(
         () =>
-          routing.addRule({
-            site: name,
-            match: site.registrable ? "domain" : "host",
-            action: "open-in",
-            profileId: current.id,
-          }),
-        t("doneAdded")
+          // addRule replaces the rule with the same match and value in the same write.
+          routing.addRule({ site: name, match, action: "open-in", profileId: current.id }),
+        t(rule ? "doneSaved" : "doneAdded")
       )
     );
     actions.unshift(always);

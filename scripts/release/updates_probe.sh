@@ -1,8 +1,9 @@
 #!/bin/sh
 # Check Nulavio's automatic updates on a clean package install (#241), as root inside the package check containers:
 # they are off after the install, the helper turns them on and off, the units are valid where systemd-analyze is
-# there, the update fails without Nulavio's repository and, on APT, when the refresh of its index fails, and removing
-# the package takes the units away (the flag file stays, empty, read by nothing).
+# there, the update fails without Nulavio's repository and, on APT, when the refresh of its index fails, stopping there
+# (an image where an updater without that fix would fail the same way is refused: #775), and removing the package takes
+# the units away (the flag file stays, empty, read by nothing).
 #
 #   updates_probe.sh <command that removes the nulavio package>...
 set -eu
@@ -39,9 +40,16 @@ list=/etc/apt/sources.list.d/nulavio.sources
 if [ -n "$deb" ] && { [ -e "$list" ] || [ -L "$list" ]; }; then
     fail "$list is there before the checks: the image must not configure Nulavio's repository"
 fi
+# What the updater says goes in a private directory, as does APT's setting below: written as root after the browser
+# has run as an unprivileged user, never at a fixed name in /tmp that the image or the earlier checks could hold (#775).
+# The probe's wrapper of apt-get (below) goes with it, on every way out.
+conf=$(mktemp -d)
+wrapper=""
+trap 'if [ -n "$wrapper" ]; then rm -f "$wrapper"; fi; rm -rf "$conf"' EXIT
+out=$conf/update.out
 before=$(rpm -q nulavio 2>/dev/null || dpkg-query -W -f='${Version}' nulavio)
-if /usr/libexec/nulavio/update-nulavio >/tmp/update.out 2>&1; then
-    fail "update-nulavio succeeded without Nulavio's repository: $(cat /tmp/update.out)"
+if /usr/libexec/nulavio/update-nulavio >"$out" 2>&1; then
+    fail "update-nulavio succeeded without Nulavio's repository: $(cat "$out")"
 fi
 after=$(rpm -q nulavio 2>/dev/null || dpkg-query -W -f='${Version}' nulavio)
 [ "$before" = "$after" ] || fail "update-nulavio changed the package without Nulavio's repository"
@@ -51,21 +59,47 @@ refresh=""
 if [ -n "$deb" ]; then
     printf 'Types: deb\nURIs: http://127.0.0.1:9/apt\nSuites: stable\nComponents: main\n' >"$list"
     # Straight to that address, past any proxy the container got from podman (a proxy's 403 also fails the fetch, even
-    # without Error-Mode=any), and with APT's messages in English for the check below. The setting goes in a private
-    # directory, not at a fixed name in /tmp that the image or the earlier checks could already hold.
-    conf=$(mktemp -d)
-    trap 'rm -rf "$conf"' EXIT
+    # without Error-Mode=any), and with APT's messages in English for the checks below.
     printf 'Acquire::http::Proxy::127.0.0.1 "DIRECT";\n' >"$conf/direct.conf"
-    if APT_CONFIG="$conf/direct.conf" LC_ALL=C /usr/libexec/nulavio/update-nulavio >/tmp/update.out 2>&1; then
-        fail "update-nulavio succeeded when the refresh of Nulavio's index failed: $(cat /tmp/update.out)"
+    # The same refresh as an updater without the #713 fix runs it, without APT::Update::Error-Mode=any: it has to only
+    # warn. Where it fails by itself (that Error-Mode set in apt.conf.d, which APT reads after APT_CONFIG), such an
+    # updater fails here as the fixed one does, and nothing below could tell them apart (#775).
+    if ! APT_CONFIG="$conf/direct.conf" LC_ALL=C /usr/bin/apt-get -q update -o Dir::Etc::sourcelist="$list" \
+        -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 >"$out" 2>&1 ||
+        ! grep -q "^W: Failed to fetch http://127.0.0.1:9/apt/" "$out"; then
+        fail "a failed refresh of Nulavio's index did not only warn without update-nulavio's Error-Mode=any, so this image \
+cannot tell an updater without the #713 fix apart from the fixed one: $(cat "$out")"
     fi
-    rm -rf "$conf"
-    trap - EXIT
+    # Every apt-get the updater runs, through a wrapper where its own PATH looks first: after the failed refresh it
+    # stops, and does not go on to an install that could fail too (another APT process holding the lock) and give the
+    # same exit (#775). An apt-get already at that place (or /usr/sbin a link to /usr/bin) is left alone, and refused.
+    if [ -e /usr/sbin/apt-get ] || [ -L /usr/sbin/apt-get ]; then
+        fail "/usr/sbin/apt-get is there before the checks: the probe cannot watch the apt-get calls of update-nulavio"
+    fi
+    wrapper=/usr/sbin/apt-get
+    cat >"$wrapper" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$NULAVIO_PROBE_CALLS"
+exec /usr/bin/apt-get "$@"
+EOF
+    chmod 0755 "$wrapper"
+    if NULAVIO_PROBE_CALLS="$conf/calls" APT_CONFIG="$conf/direct.conf" LC_ALL=C /usr/libexec/nulavio/update-nulavio \
+        >"$out" 2>&1; then
+        fail "update-nulavio succeeded when the refresh of Nulavio's index failed: $(cat "$out")"
+    fi
+    rm -f "$wrapper"
+    wrapper=""
     # The refused connection to that address itself, not a proxy's answer for it (a proxy set for 127.0.0.1 in
     # apt.conf.d, read after APT_CONFIG, would win over the DIRECT setting).
-    if ! grep -q "^E: Failed to fetch http://127.0.0.1:9/apt/" /tmp/update.out ||
-        ! grep -qF "Could not connect to 127.0.0.1:9 (127.0.0.1). - connect (111: Connection refused)" /tmp/update.out; then
-        fail "update-nulavio did not fail on the refresh of Nulavio's index: $(cat /tmp/update.out)"
+    if ! grep -q "^E: Failed to fetch http://127.0.0.1:9/apt/" "$out" ||
+        ! grep -qF "Could not connect to 127.0.0.1:9 (127.0.0.1). - connect (111: Connection refused)" "$out"; then
+        fail "update-nulavio did not fail on the refresh of Nulavio's index: $(cat "$out")"
+    fi
+    # One apt-get, the refresh: none that the wrapper did not see, and no install after it.
+    if [ "$(grep -c '' "$conf/calls" 2>/dev/null)" != 1 ] || ! grep -qw update "$conf/calls" ||
+        grep -qw install "$conf/calls"; then
+        fail "update-nulavio did not stop after the failed refresh of Nulavio's index; its apt-get calls: \
+$(cat "$conf/calls" 2>/dev/null || echo none)"
     fi
     rm -f "$list"
     after=$(dpkg-query -W -f='${Version}' nulavio)

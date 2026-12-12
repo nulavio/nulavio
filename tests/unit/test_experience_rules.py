@@ -175,6 +175,25 @@ class ExperienceRulesTest(unittest.TestCase):
                 self.assertIsNotNone(description, f"{language}: {group} has no description")
                 self.assertIn(words[language], description.group(1), f"{language}: {group} does not say how far it reaches")
 
+    def test_a_protected_profile_claims_its_files_encrypted_not_the_whole_profile(self):
+        """R89 (#941): the Vault encrypts the profile's own folder; its name, picture and colour, and the sites the
+        rules send to it, stay readable while it is locked. So Settings says the files stay encrypted, as the unlock
+        page (unlockWhy) and the site (#928) do, never that the profile itself does."""
+        files = {"pt-BR": "os arquivos dele", "en-US": "its files"}
+        rows = {
+            "nulavio-here-protected": files,
+            "nulavio-profile-locked": files,
+            "nulavio-profiles-group": {"pt-BR": "Os arquivos de um perfil protegido", "en-US": "A protected profile's files"},
+        }
+        for language in ("pt-BR", "en-US"):
+            text = (SHELL / "l10n" / language / "nulavio" / "settings.ftl").read_text(encoding="utf-8")
+            for row, words in rows.items():
+                entry = re.search(rf"^{row} =\n((?:    .*\n)+)", text, re.M)
+                self.assertIsNotNone(entry, f"{language}: {row} is gone")
+                description = re.search(r"^    \.description = (.*)$", entry.group(1), re.M)
+                self.assertIsNotNone(description, f"{language}: {row} has no description")
+                self.assertIn(words[language].casefold(), description.group(1).casefold(), f"{language}: {row} claims more")
+
     def test_the_cookie_notice_lists_are_ublock_origins_own(self):
         """The Shell reads one thing of uBlock Origin's data: which lists are on. "A list that hides them is on"
         needs one of the registry's cookie-notice lists; "none is on" needs every list that is on to be one the

@@ -43,6 +43,35 @@ class FusedBandTest(unittest.TestCase):
         self.assertIn('bar.removeAttribute("nv-named")', WINDOW)
 
 
+class DescenderTest(unittest.TestCase):
+    """#1100: text the band clips for its ellipsis keeps its descenders (the «g» of «Banking»).
+
+    `overflow: hidden` clips at the element's own box. Under the band's tight line height (1.2) that box is
+    shorter than the face's ascent plus descent, so the bottom of g, j, p, q and y was cut flat. A clipped
+    line takes the font's own line height instead, which holds the descent of any face the band falls back to.
+    """
+
+    @staticmethod
+    def leaf_rules() -> list[tuple[str, str]]:
+        code = re.sub(r"/\*.*?\*/", "", SHEET, flags=re.S)
+        return [(m.group(1).strip(), m.group(2)) for m in re.finditer(r"([^{};]*)\{([^{}]*)\}", code)]
+
+    def test_the_profile_name_ends_in_an_ellipsis_with_whole_letters(self):
+        block = fused_block()
+        rule = re.search(r"#nulavio-band\[nv-neutral\]:not\(\[nv-named\]\) \.nv-band-name \{([^}]*)\}", block)
+        self.assertIsNotNone(rule, "no rule for the name in the one-row band")
+        body = rule.group(1)
+        for declaration in ("overflow: hidden", "white-space: nowrap", "text-overflow: ellipsis", "line-height: normal"):
+            self.assertIn(declaration, body)
+
+    def test_every_clipped_line_in_the_band_holds_its_descenders(self):
+        clipped = [(selector, body) for selector, body in self.leaf_rules() if "text-overflow: ellipsis" in body]
+        self.assertGreaterEqual(len(clipped), 2, "the name and the subdomain both end in an ellipsis")
+        for selector, body in clipped:
+            with self.subTest(rule=selector):
+                self.assertIn("line-height: normal", body, "a clipped line under the tight line height cuts g, j, p, q, y")
+
+
 class PrivateWindowMenuTest(unittest.TestCase):
     """#138: the assistant's page-menu item is hidden in a private window by the window's own sheet."""
 

@@ -119,49 +119,90 @@ class _Module:
             if not isinstance(node, (*FUNCTIONS, ast.ClassDef)):
                 todo.extend(ast.iter_child_nodes(node))
 
+    @staticmethod
+    def _inside(klass: ast.ClassDef):
+        """The nodes of `klass`, its methods' included, outside the classes defined in it (#901)."""
+        todo = list(ast.iter_child_nodes(klass))
+        while todo:
+            node = todo.pop()
+            yield node
+            if not isinstance(node, ast.ClassDef):
+                todo.extend(ast.iter_child_nodes(node))
+
+    @classmethod
+    def _pairs(cls, target: ast.AST, value: ast.AST):
+        """`target` and `value`, or each element of a tuple or list target with the literal element it unpacks
+        (`label, env = "empty", {}`, #901); a starred one or a length that differs is left whole."""
+        sequences = (ast.Tuple, ast.List)
+        if isinstance(target, sequences) and isinstance(value, sequences) and len(target.elts) == len(value.elts) \
+                and not any(isinstance(e, ast.Starred) for e in (*target.elts, *value.elts)):  # fmt: skip
+            for t, v in zip(target.elts, value.elts, strict=True):
+                yield from cls._pairs(t, v)
+        else:
+            yield target, value
+
     @classmethod
     def _assignments(cls, scope: ast.AST, nodes=None):
         for node in cls._own(scope) if nodes is None else nodes:
             if isinstance(node, ast.Assign):
                 for target in node.targets:
-                    yield target, node.value
+                    yield from cls._pairs(target, node.value)
             elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
                 yield node.target, node.value
             elif isinstance(node, (ast.For, ast.AsyncFor)):  # over a literal: each element is a value of the target
                 literal = isinstance(node.iter, (ast.List, ast.Tuple, ast.Set))
                 for value in node.iter.elts if literal else [node.iter]:
-                    yield node.target, value
+                    yield from cls._pairs(node.target, value)
 
-    def assigned(self, target: ast.AST) -> list[ast.AST] | str:
-        """What the name or `self.x` attribute `target` holds: the values the nearest scope that has it gives it,
-        or KWARGS, or "parameter" (not followed)."""
+    def binding(self, target: ast.AST) -> tuple[tuple, list[ast.AST] | str]:
+        """Which binding the name or `self.x` attribute `target` reads, as a key (the scope that has the name and
+        the name, or the class and the attribute), and what it holds: the values the nearest scope that has it
+        gives it, or KWARGS, or "parameter" (not followed). A name in a class body is looked up in that class first;
+        the functions defined in it do not see it, as in Python. The walks visit a binding once on a path: by the
+        name's text, the same name in another scope would be cut as a cycle, and by the name node, `env = {**env,
+        ...}` rebinds would be walked on every path through them (#901)."""
         if isinstance(target, ast.Name):
-            for scope in [*(n for n in self._ancestors(target) if isinstance(n, FUNCTIONS)), self.tree]:
+            nearest = next((n for n in self._ancestors(target) if isinstance(n, (*FUNCTIONS, ast.ClassDef))), None)
+            body = [nearest] if isinstance(nearest, ast.ClassDef) else []
+            found: tuple | None = None  # the class body's own binding, when the name has one there
+            for scope in [*body, *(n for n in self._ancestors(target) if isinstance(n, FUNCTIONS)), self.tree]:
+                key = (scope, target.id)
                 if isinstance(scope, FUNCTIONS):
                     a = scope.args
                     if a.kwarg is not None and a.kwarg.arg == target.id:
-                        return KWARGS
+                        return found or (key, KWARGS)
                     if target.id in {p.arg for p in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg) if p}:
-                        return "parameter"
+                        return found or (key, "parameter")
                 values = [v for n, v in self._assignments(scope) if isinstance(n, ast.Name) and n.id == target.id]
+                if values and found is not None:  # `ENV = {**ENV, ...}` in a class body reads the outer ENV too
+                    return found[0], found[1] + values
+                if values and scope in body:
+                    found = (key, values)
+                    continue
                 if values:
-                    return values
+                    return key, values
+            if found is not None:
+                return found
         elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
             klass = next((n for n in self._ancestors(target) if isinstance(n, ast.ClassDef)), None)
             if klass is not None:  # `self.x = ...` in its methods, or `x = ...` in the class body
-                return [v for n, v in self._assignments(klass, ast.walk(klass)) if isinstance(n, ast.Attribute)
-                        and n.attr == target.attr and isinstance(n.value, ast.Name) and n.value.id == "self"] + \
+                values = [v for n, v in self._assignments(klass, self._inside(klass)) if isinstance(n, ast.Attribute)
+                          and n.attr == target.attr and isinstance(n.value, ast.Name) and n.value.id == "self"] + \
                     [v for n, v in self._assignments(klass) if isinstance(n, ast.Name) and n.id == target.attr]  # fmt: skip
-        return []
+                return ("self", klass, target.attr), values
+        return (target,), []
 
     def starts_python(self, expr: ast.AST, seen: frozenset = frozenset()) -> bool:
-        """Whether `expr` (a call's command) holds sys.executable, through the names it uses."""
+        """Whether `expr` (a call's command) holds sys.executable, through the names it uses. `seen` holds the
+        bindings on the way (`binding`)."""
         for node in ast.walk(expr):
             if _is_executable(node):
                 return True
-            if isinstance(node, (ast.Name, ast.Attribute)) and ast.dump(node) not in seen:
-                values = self.assigned(node)
-                if isinstance(values, list) and any(self.starts_python(v, seen | {ast.dump(node)}) for v in values):
+            if isinstance(node, (ast.Name, ast.Attribute)):
+                key, values = self.binding(node)
+                if key in seen or not isinstance(values, list):
+                    continue
+                if any(self.starts_python(v, seen | {key}) for v in values):
                     return True
         return False
 
@@ -190,12 +231,14 @@ class _Module:
             return self._either((self.built(expr.body, seen), self.built(expr.orelse, seen)))
         if _is_environ(expr) or (isinstance(expr, ast.Constant) and expr.value is None):
             return False
-        if isinstance(expr, (ast.Name, ast.Attribute)) and ast.dump(expr) not in seen:
-            values = self.assigned(expr)
+        if isinstance(expr, (ast.Name, ast.Attribute)):  # by binding, as in starts_python
+            key, values = self.binding(expr)
+            if key in seen:
+                return None
             if values == KWARGS:
                 return True
             if isinstance(values, list) and values:
-                return self._either(self.built(v, seen | {ast.dump(expr)}) for v in values)
+                return self._either(self.built(v, seen | {key}) for v in values)
         return None
 
     def offending_lines(self) -> list[int]:
@@ -249,6 +292,31 @@ class EveryUnitTestUsesTheHelperTest(unittest.TestCase):
                 "class T:\n    env = {'PATH': '/bin'}\n"
                 "    def test(self):\n        subprocess.run([sys.executable], env=self.env)"
             ),
+            # #901: unpacking, class-body names, the same name in another scope and a nested class's own launch.
+            "a loop that unpacks literal ones": (
+                'for label, env in (("empty", {}),):\n    subprocess.run([sys.executable], env=env)'
+            ),
+            "an unpacking assignment": 'label, env = "empty", {}\nsubprocess.run([sys.executable], env=env)',
+            "a name of the class body": (
+                "class T:\n    BASE_ENV = {'PATH': '/bin'}\n    env = dict(BASE_ENV)\n"
+                "    def test(self):\n        subprocess.run([sys.executable], env=self.env)"
+            ),
+            "a class body name rebuilt from the module's": (
+                "ENV = {'PATH': '/bin'}\nclass T:\n    ENV = {**ENV, 'X': '1'}\n"
+                "    def test(self):\n        subprocess.run([sys.executable], env=self.ENV)"
+            ),
+            "the same name in the module": (
+                "env = {'PATH': '/bin'}\nbase = env\ndef test():\n    env = base\n    subprocess.run([sys.executable], env=env)"
+            ),
+            "the same command name in the module": (
+                "command = [sys.executable]\nbase = command\ndef test():\n    command = base\n"
+                "    subprocess.run(command, env={'PATH': '/bin'})"
+            ),
+            "a nested class's own attribute": (
+                "class T:\n    def setUp(self):\n        self.env = child_env({})\n    class Fixture:\n"
+                "        def __init__(self):\n            self.env = {'PATH': '/bin'}\n"
+                "        def start(self):\n            subprocess.run([sys.executable], env=self.env)"
+            ),
         }
         for case, source in flagged.items():
             with self.subTest(case):
@@ -266,10 +334,69 @@ class EveryUnitTestUsesTheHelperTest(unittest.TestCase):
             "a spread of the parent's": "def run(**extra):\n    subprocess.run([sys.executable], env={**os.environ, **extra})",
             "not this Python": 'subprocess.run(["git", "status"], env={"PATH": "/usr/bin"})',
             "a bare copy()": "from copy import copy\nsubprocess.run([sys.executable], env=copy(os.environ))",
+            "the helper beside a nested class's own": (  # #901: the nested class's self.env is not the test's
+                "class T:\n    def setUp(self):\n        self.env = child_env({})\n    class Fixture:\n"
+                "        def __init__(self):\n            self.env = {'PATH': '/bin'}\n"
+                "    def test(self):\n        subprocess.run([sys.executable], env=self.env)"
+            ),
+            "a method does not see the class body": (
+                "env = child_env({})\nclass T:\n    env = {'PATH': '/bin'}\n"
+                "    def test(self):\n        subprocess.run([sys.executable], env=env)"
+            ),
         }
         for case, source in passing.items():
             with self.subTest(case):
                 self.assertEqual(offending_lines(source), [], source)
+
+    def test_names_rebuilt_from_themselves_are_followed_once_per_binding(self):
+        # #901 review: a visited set of name nodes walks every path through `env = {**env, ...}` rebinds, n! of
+        # them, and stalls the suite. Each lookup is counted, and a walk past the budget fails at once.
+        budget, n = 500, 12
+        cases = {
+            "env from itself": (
+                "env = {'A': '1'}\n" + "".join(f"env = {{**env, 'X{i}': '1'}}\n" for i in range(n)),
+                "subprocess.run([sys.executable], env=env)",
+                True,
+            ),
+            "self.env from itself": (
+                "class T:\n    def setUp(self):\n        self.env = {'A': '1'}\n"
+                + "".join(f"    def m{i}(self):\n        self.env = {{**self.env, 'X': {i}}}\n" for i in range(n)),
+                "    def test(self):\n        subprocess.run([sys.executable], env=self.env)",
+                True,
+            ),
+            "a command from itself": (
+                "command = [sys.executable]\n" + "".join(f"command = [*command, 'a{i}']\n" for i in range(n)),
+                "subprocess.run(command, env={'A': '1'})",
+                True,
+            ),
+            "git from itself": (
+                "cmd = ['git']\n" + "".join(f"cmd = [*cmd, 'a{i}']\n" for i in range(n)),
+                "subprocess.run(cmd, env={'A': '1'})",
+                False,
+            ),
+            "git from two names": (
+                "args = []\n"
+                + "".join(f"args = args + ['a{i}']\n" for i in range(n))
+                + "cmd = ['git']\n"
+                + "cmd = [*cmd, *args]\n" * n,
+                "subprocess.run(cmd, env={'A': '1'})",
+                False,
+            ),
+        }
+        lookup = _Module.binding
+        for case, (bindings, call, flagged) in cases.items():
+            calls = 0
+
+            def counted(module, target):
+                nonlocal calls
+                calls += 1
+                if calls > budget:
+                    raise AssertionError(f"more than {budget} lookups")
+                return lookup(module, target)
+
+            with self.subTest(case), mock.patch.object(_Module, "binding", counted):
+                source = f"{bindings}{call}\n"
+                self.assertEqual(offending_lines(source) != [], flagged, source)
 
 
 if __name__ == "__main__":

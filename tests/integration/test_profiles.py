@@ -12,6 +12,7 @@ be deleted.
 from __future__ import annotations
 
 import json
+import signal
 import sys
 import time
 import unittest
@@ -64,6 +65,43 @@ return {
   quiet: getComputedStyle(other).backgroundColor !== tone(arguments[1]),
 };
 """
+
+
+# The toolbar's profile button as drawn: its most opaque pixel (the glyph, not its 14 % tile) and the toolbar's scheme.
+INK_READ = """
+const done = arguments[arguments.length - 1];
+const button = document.getElementById(arguments[0]);
+const url = getComputedStyle(button).getPropertyValue('--webextension-toolbar-image').match(/url\\("?([^")]+)"?\\)/)?.[1];
+if (!url) { done(null); return; }
+const image = new Image();
+image.onload = () => {
+  const canvas = new OffscreenCanvas(image.width, image.height), ctx = canvas.getContext('2d');
+  ctx.drawImage(image, 0, 0);
+  const px = ctx.getImageData(0, 0, image.width, image.height).data;
+  let best = null;  // the most opaque pixel: the glyph, not its 14 % tile
+  for (let i = 0; i < px.length; i += 4) if (!best || px[i + 3] > best[3]) best = [px[i], px[i + 1], px[i + 2], px[i + 3]];
+  done({ ink: best.slice(0, 3), dark: matchMedia('(prefers-color-scheme: dark)').matches });
+};
+image.onerror = () => done(null);
+image.src = url;
+"""
+INK_LIGHT, INK_DARK = [0x23, 0x49, 0x5A], [0xBF, 0xD0, 0xD6]  # lib/profile-icon.js TOOLBAR_INK
+ANNOUNCE_LOOK = "Services.obs.notifyObservers(null, 'look-and-feel-changed');"  # as the desktop announces a change
+
+
+def drawn_ink(m):
+    """The ink of the toolbar's profile button as drawn now, and the toolbar's scheme (chrome only: wakes nothing)."""
+    m.set_context("chrome")
+    try:
+        return m.execute_async(INK_READ, [ACTION_BUTTON])
+    finally:
+        m.set_context("content")
+
+
+def is_ink(read, want) -> bool:
+    # The glyph's most opaque pixel is not always fully opaque, and taking the transparency back out
+    # rounds: a release run read 189, 207, 213 for 191, 208, 214. The two inks are 100 apart or more.
+    return all(abs(a - b) <= 3 for a, b in zip(read, want, strict=True))
 
 
 @unittest.skipUnless(harness.nulavio_engine(), "engine profiles need the Nulavio build (NULAVIO_ENGINE)")
@@ -255,6 +293,97 @@ class ProfilesTest(unittest.TestCase):
             [profile_id],
         )
 
+    def test_07b_two_launches_of_a_closed_profile_at_once_start_one_engine(self):
+        """#1093: its window from the menus and a tab moved there, both begun in the same turn of this engine, so the
+        second is certain to find the first one's engine still starting. One engine is started, and the second
+        launch's command line reaches it once it answers (before, each found no engine answering and each started
+        one). The Shell holds a start for 15 s at most: an engine slower than that to answer may still get a second
+        one beside it, the profile lock deciding between them and what becomes of the second launch's command line
+        unobserved (ADR 0003). So then only what ADR 0003 says is checked: no more than that second start, and not
+        before the hold has passed."""
+        path = self.path_of(self.work)
+        self.assertEqual(self.session.processes_for(path), [])
+        url = self.server.url("/page/one-start")
+        harness.GeckoProfileSession.enable_marionette(path)
+        # The engine's own starts and sends, counted in this test's engine only (both go through the service).
+        self.profiles(
+            "const proto = Object.getPrototypeOf(SPS);"
+            "const seen = { started: [], delivered: [] };"
+            "SPS.nulavioTest1093 = seen;"
+            "SPS.execProcess = function (argv) {"
+            "  seen.started.push([ChromeUtils.now(), argv]);"
+            "  return proto.execProcess.call(this, argv);"
+            "};"
+            "SPS.sendCommandLine = function (to, argv, raise) {"
+            "  proto.sendCommandLine.call(this, to, argv, raise);"
+            "  seen.delivered.push([ChromeUtils.now(), to, argv]);"
+            "};"
+            "const profile = await SPS.getProfile(args[0]);"
+            "SPS.launchInstance(profile, []);"
+            "SPS.launchInstance(profile, [args[1]]);",
+            self.work,
+            url,
+        )
+        other = None
+        answered = False
+
+        def seen() -> dict:
+            return self.profiles("return SPS.nulavioTest1093;")
+
+        def mine(argv: list) -> bool:  # one of the two launches' command lines, not the engine's own notices
+            return url in argv or "--profiles-activate" in argv
+
+        def done() -> bool:  # the second launch delivered, or a second engine started
+            record = seen()
+            return any(to == str(path) and mine(argv) for _, to, argv in record["delivered"]) or len(record["started"]) > 1
+
+        try:
+            self.assertTrue(harness.wait_until(done, timeout=90), seen())
+            record = seen()
+            starts = [at for at, argv in record["started"] if str(path) in argv]
+            delivered = [at for at, to, argv in record["delivered"] if to == str(path) and mine(argv)]
+            self.assertTrue(starts, record)
+            self.assertLessEqual(len(starts), 2, record)  # the hold's, and one after it at most
+            self.assertTrue(all(at - starts[0] >= 14000 for at in starts[1:]), f"a second start within the hold: {record}")
+            # The engine answered within the hold: one start, and the second launch reached it.
+            answered = bool(delivered) and delivered[0] - starts[0] < 14000
+            if answered:
+                self.assertEqual(len(starts), 1, record)
+                self.assertEqual(len(delivered), 1, record)
+            other = harness.GeckoProfileSession.connect(path, timeout=90)
+            if len(starts) == 1:
+                # One engine (answered within the hold, or reached by a send after it): the link opened there. Only a
+                # second engine, which the limit allows, leaves the link unobserved.
+                tabs = (
+                    "return [...Services.wm.getEnumerator('navigator:browser')]"
+                    ".flatMap(w => w.gBrowser.tabs.map(t => t.linkedBrowser.currentURI.spec));"
+                )
+                # #1377: which launch started the engine, whether the other one reached it within the hold, and when.
+                starter = next(argv for _, argv in record["started"] if str(path) in argv)
+                started_by = "the link's launch" if url in starter else "the window's launch"
+                self.assertTrue(
+                    harness.wait_until(lambda: url in other.chrome(tabs), timeout=30),
+                    f"tabs {other.chrome(tabs)}; engine started by {started_by}; the other launch reached it within the "
+                    f"hold: {answered}; record (ms on this engine's clock): {record}",
+                )
+                self.assertEqual(len(self.session.processes_for(path)), 1)
+        finally:
+            self.profiles("delete SPS.execProcess; delete SPS.sendCommandLine; delete SPS.nulavioTest1093;")
+            if other is not None and answered:
+                self.close_instance(other, path)
+            else:
+                # Slower than the hold, or not reached: a second engine may be left on the profile's lock, which the
+                # limit allows; it is stopped here so the tests after this one find the profile closed.
+                if other is not None:
+                    try:
+                        other.quit()
+                    except (MarionetteError, OSError):
+                        pass  # stopped below
+                if not harness.wait_until(lambda: not self.session.processes_for(path), timeout=30):
+                    harness.signal_checked(self.session.processes_for(path), signal.SIGKILL, self.session.is_session_process)
+                    harness.wait_until(lambda: not self.session.processes_for(path), timeout=30)
+                (path / "MarionetteActivePort").unlink(missing_ok=True)
+
     def test_08_settings_page_edits_and_deletes_with_confirmation(self):
         research = self.profiles("return P.create({templateId: 'research', name: 'Pesquisa'});")
         # ADR 0011: the profiles are a list of the settings page; deleting asks in the engine's own prompt.
@@ -281,6 +410,28 @@ class ProfilesTest(unittest.TestCase):
         self.profiles("await P.update(args[0], {name: 'Casa'});", current)
         tooltip = lambda: self.m.chrome(f"return document.getElementById('{ACTION_BUTTON}').getAttribute('tooltiptext');")  # noqa: E731
         self.assertTrue(harness.wait_until(lambda: "Casa" in tooltip(), timeout=10), tooltip())
+
+    def test_09b_toolbar_follows_a_rename_while_the_shell_page_is_suspended(self):
+        """#1376: the Shell's background is an event page, which the engine suspends after 30 s idle. Its toolbar title
+        and link menu follow nulavioProfiles.onChanged, whose listener went with the page: a rename made while it was
+        suspended reached nothing, and the tooltip kept the old name until something else woke the page (the nightly
+        #1371, where 09 ran after a quiet failure of 07b). Here the engine's own suspension is called first."""
+        state = "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.backgroundState;"
+        stop = (
+            "const ext = WebExtensionPolicy.getByID('shell@nulavio.net').extension;"
+            " if (ext.backgroundState !== 'stopped') { await ext.terminateBackground(); } return ext.backgroundState;"
+        )
+        # The engine's own idle suspension, called now: it declines while a listener's answer is pending, once.
+        self.assertTrue(harness.wait_until(lambda: self.profiles(stop) == "stopped", timeout=20), self.profiles(stop))
+        current = self.profiles("return (await P.current()).id;")
+        was = self.profiles("return (await P.current()).name;")
+        self.addCleanup(self.profiles, "await P.update(args[0], {name: args[1]});", current, was)
+        tooltip = lambda: self.m.chrome(f"return document.getElementById('{ACTION_BUTTON}').getAttribute('tooltiptext');")  # noqa: E731
+        self.assertNotIn("Morada", tooltip())
+        # Otherwise something else woke the page, and this test would check nothing.
+        self.assertEqual(self.profiles(state), "stopped", "the Shell's page was woken before the rename")
+        self.profiles("await P.update(args[0], {name: 'Morada'});", current)
+        self.assertTrue(harness.wait_until(lambda: "Morada" in tooltip(), timeout=10), tooltip())
 
     def test_10_delete_after_close(self):
         path = self.path_of(self.work)
@@ -436,48 +587,76 @@ class ProfilesTest(unittest.TestCase):
         scheme change reached the browser window but not the page's own matchMedia, so the button kept the other scheme's
         ink (1.78:1 on KDE). Here the toolbar is dark and the pages light (a setting people choose too), and the
         appearance change is announced as the desktop announces it; the ink must be the toolbar's. Then both turn light."""
-        ink = """
-const done = arguments[arguments.length - 1];
-const button = document.getElementById(arguments[0]);
-const url = getComputedStyle(button).getPropertyValue('--webextension-toolbar-image').match(/url\\("?([^")]+)"?\\)/)?.[1];
-if (!url) { done(null); return; }
-const image = new Image();
-image.onload = () => {
-  const canvas = new OffscreenCanvas(image.width, image.height), ctx = canvas.getContext('2d');
-  ctx.drawImage(image, 0, 0);
-  const px = ctx.getImageData(0, 0, image.width, image.height).data;
-  let best = null;  // the most opaque pixel: the glyph, not its 14 % tile
-  for (let i = 0; i < px.length; i += 4) if (!best || px[i + 3] > best[3]) best = [px[i], px[i + 1], px[i + 2], px[i + 3]];
-  done({ ink: best.slice(0, 3), dark: matchMedia('(prefers-color-scheme: dark)').matches });
-};
-image.onerror = () => done(null);
-image.src = url;
-"""
-
-        def drawn():
-            self.m.set_context("chrome")
-            try:
-                return self.m.execute_async(ink, [ACTION_BUTTON])
-            finally:
-                self.m.set_context("content")
-
-        light, dark = [0x23, 0x49, 0x5A], [0xBF, 0xD0, 0xD6]  # lib/profile-icon.js TOOLBAR_INK
-        announce = "Services.obs.notifyObservers(null, 'look-and-feel-changed');"
+        drawn = lambda: drawn_ink(self.m)  # noqa: E731
         for pref in ("browser.theme.toolbar-theme", "browser.theme.content-theme"):
-            self.addCleanup(self.m.chrome, f"Services.prefs.clearUserPref('{pref}');" + announce)
+            self.addCleanup(self.m.chrome, f"Services.prefs.clearUserPref('{pref}');" + ANNOUNCE_LOOK)
         self.m.chrome(
             "Services.prefs.setIntPref('browser.theme.content-theme', 1);"  # pages light
-            "Services.prefs.setIntPref('browser.theme.toolbar-theme', 0);" + announce  # toolbar dark
+            "Services.prefs.setIntPref('browser.theme.toolbar-theme', 0);" + ANNOUNCE_LOOK  # toolbar dark
         )
+        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and d["dark"] and is_ink(d["ink"], INK_DARK), 10), drawn())
+        self.m.chrome("Services.prefs.setIntPref('browser.theme.toolbar-theme', 1);" + ANNOUNCE_LOOK)
+        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and not d["dark"] and is_ink(d["ink"], INK_LIGHT), 10), drawn())
 
-        def is_ink(read, want):
-            # The glyph's most opaque pixel is not always fully opaque, and taking the transparency back out
-            # rounds: a release run read 189, 207, 213 for 191, 208, 214. The two inks are 100 apart or more.
-            return all(abs(a - b) <= 3 for a, b in zip(read, want, strict=True))
 
-        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and d["dark"] and is_ink(d["ink"], dark), 10), drawn())
-        self.m.chrome("Services.prefs.setIntPref('browser.theme.toolbar-theme', 1);" + announce)
-        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and not d["dark"] and is_ink(d["ink"], light), 10), drawn())
+@unittest.skipUnless(harness.nulavio_engine(), "engine profiles need the Nulavio build (NULAVIO_ENGINE)")
+class SuspendedShellInkTest(unittest.TestCase):
+    """#1378: the toolbar's profile button is drawn in the toolbar's ink and redrawn on nulavioPersonalise.onChanged
+    (test_14). The Shell's background is an event page, which the engine suspends after 30 s idle, and the event's
+    listener went with the page: a light/dark change made while it was suspended reached nothing, and the button kept
+    the other scheme's ink until something else woke the page.
+
+    A profile of its own, with no other profile created: once a group exists, the engine's profile service rewrites
+    the profile's theme colours on every appearance change (SelectableProfileService.lookAndFeelChanged and
+    matchMediaObserver, Firefox 161), and that write wakes the page through nulavioProfiles.onChanged (persistent since
+    #1376), which would redraw the ink without this event. A subscriber of NulavioProfiles stands watch: it hears what
+    that event would, and must hear nothing."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.session = harness.GeckoProfileSession(name="Pessoal")
+        cls.m = cls.session.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.session.cleanup()
+
+    def test_the_buttons_ink_follows_a_scheme_change_while_the_shell_page_is_suspended(self):
+        m = self.m
+        drawn = lambda: drawn_ink(m)  # noqa: E731
+        for pref in ("browser.theme.toolbar-theme", "browser.theme.content-theme"):
+            self.addCleanup(m.chrome, f"Services.prefs.clearUserPref('{pref}');" + ANNOUNCE_LOOK)
+        # Toolbar and pages light, drawn by the live page.
+        m.chrome(
+            "Services.prefs.setIntPref('browser.theme.content-theme', 1);"
+            "Services.prefs.setIntPref('browser.theme.toolbar-theme', 1);" + ANNOUNCE_LOOK
+        )
+        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and is_ink(d["ink"], INK_LIGHT), 10), drawn())
+        # Whatever would fire nulavioProfiles.onChanged while the page is stopped, the only time it could wake the page
+        # (a direct subscriber: no Shell page is involved; the woken page's own reads come after the wake).
+        watch = (
+            f"const P = {MODULE}; const ext = WebExtensionPolicy.getByID('shell@nulavio.net').extension;"
+            " window.__nv1378 = { heard: 0 };"
+            " window.__nv1378.stop = P.subscribe(() => { if (ext.backgroundState === 'stopped') window.__nv1378.heard += 1; });"
+        )
+        m.chrome(watch)
+        self.addCleanup(m.chrome, "window.__nv1378?.stop(); delete window.__nv1378;")
+        heard = lambda: m.chrome("return window.__nv1378.heard;")  # noqa: E731
+        state = "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.backgroundState;"
+        stop = (
+            "const ext = WebExtensionPolicy.getByID('shell@nulavio.net').extension;"
+            " if (ext.backgroundState !== 'stopped') { await ext.terminateBackground(); } return ext.backgroundState;"
+        )
+        # The engine's own idle suspension, called now: it declines while a listener's answer is pending, once.
+        self.assertTrue(harness.wait_until(lambda: chrome_async(m, stop).get("ok") == "stopped", timeout=20))
+        self.assertTrue((d := drawn()) and is_ink(d["ink"], INK_LIGHT), d)
+        # Otherwise something else woke the page, and this test would check nothing.
+        self.assertEqual(m.chrome(state), "stopped", "the Shell's page was woken before the scheme changed")
+        before = heard()
+        m.chrome("Services.prefs.setIntPref('browser.theme.toolbar-theme', 0);" + ANNOUNCE_LOOK)  # toolbar dark
+        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and is_ink(d["ink"], INK_DARK), 10), drawn())
+        # The page was woken by the appearance change, not by a profile change.
+        self.assertEqual(heard(), before, "nulavioProfiles.onChanged fired while the page was stopped: it may have woken it")
 
 
 if __name__ == "__main__":

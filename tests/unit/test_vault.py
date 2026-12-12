@@ -9,10 +9,13 @@ stub `secret-tool` in a temporary directory, never the real one.
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import json
 import logging
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -30,6 +33,7 @@ if not sodium.available():  # pragma: no cover - CI installs libsodium and sets 
         raise RuntimeError("libsodium is required for the Vault tests")
     raise unittest.SkipTest("libsodium is not installed")
 
+from nulavio_launcher.vault import cli as vault_cli
 from nulavio_launcher.vault.coordinator import Coordinator, DeviceUnavailable, State, Transport
 from nulavio_launcher.vault.core import Vault, VaultError, b64d, b64e, canonical, combined_kek
 from nulavio_launcher.vault.phone import (
@@ -47,7 +51,16 @@ from nulavio_launcher.vault.phone import (
     seal_json,
     unseal,
 )
-from nulavio_launcher.vault.providers import Keyring, add_os_keyring, remove_os_keyring
+from nulavio_launcher import log
+from nulavio_launcher.vault import providers
+from nulavio_launcher.vault.providers import (
+    Keyring,
+    add_os_keyring,
+    keyring_attributes,
+    remove_os_keyring,
+    take_back,
+    unlock_os_keyring,
+)
 from phone_reference import PhoneRejected, ReferencePhone, pair
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -83,9 +96,28 @@ with open(os.environ["NV_FAKE_KEYRING_ARGV"], "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
 items = json.load(open(store)) if os.path.exists(store) else []
 cmd, rest = sys.argv[1], sys.argv[2:]
+# NV_FAKE_KEYRING_<COMMAND>: how that command fails. "hang"; "refuse", an error from the Secret Service; for clear,
+# "locked" (the item is in a locked collection, which libsecret skips: nothing removed, nothing said) and "keep" (a
+# delete prompt dismissed: exit 0, nothing removed); for lookup, "other" (another secret, for an item that is there);
+# "crash", killed by a signal before it says anything.
+mode = os.environ.get("NV_FAKE_KEYRING_" + cmd.upper())
+if mode == "crash":
+    import signal
+    os.kill(os.getpid(), signal.SIGSEGV)
+if mode == "hang":
+    import time
+    time.sleep(60)
+if mode == "refuse":
+    sys.stderr.write("secret-tool: Cannot delete the item\\n\\x1b[2J\\n")
+    sys.exit(1)
+if mode in ("locked", "keep"):
+    sys.exit(1 if mode == "locked" else 0)
 if cmd == "store":
     rest = rest[1:]
 attrs = dict(zip(rest[::2], rest[1::2]))
+if mode == "other" and any(i["attrs"] == attrs for i in items):
+    sys.stdout.write("b3RoZXI=")
+    sys.exit(0)
 if cmd == "store":
     items = [i for i in items if i["attrs"] != attrs] + [{{"attrs": attrs, "secret": sys.stdin.read()}}]
 elif cmd == "lookup":
@@ -94,10 +126,13 @@ elif cmd == "lookup":
         sys.exit(1)
     sys.stdout.write(match[0]["secret"])
 elif cmd == "clear":
-    items = [i for i in items if i["attrs"] != attrs]
+    kept = [i for i in items if i["attrs"] != attrs]
+    removed, items = len(kept) < len(items), kept
 fd = os.open(store, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 os.write(fd, json.dumps(items).encode())
 os.close(fd)
+if cmd == "clear" and not removed:
+    sys.exit(1)  # as libsecret's secret-tool (0.20.5 to 0.21.8.2): nothing removed, nothing said
 """
 
 
@@ -1327,6 +1362,7 @@ class UpgradeTest(VaultTestCase):
             "a list": "[]",
             "another format": json.dumps(dict(meta, format="nulavio-vault-2")),
             "damaged, with no profile id": json.dumps({k: v for k, v in meta.items() if k != "profile_id"}),
+            "damaged, with an empty profile id": json.dumps(dict(meta, profile_id="", envelopes="none")),
         }
 
     def assert_copy_not_shown(self, path: Path) -> Vault | None:
@@ -1417,6 +1453,38 @@ class UpgradeTest(VaultTestCase):
         self.assertTrue(loaded.from_backup)
         loaded.check_shown()
         self.assertEqual(loaded.profile_id, meta["profile_id"])
+
+    def test_a_damaged_key_file_whose_profile_id_is_no_profiles_names_no_profile(self):
+        # #1079: a damaged vault.json took any string as the profile it names, so one with an empty profile_id beside a
+        # well-formed copy with the same empty id loaded that copy as checked, and `status` listed its methods. No
+        # profile has such an id (Vault.create() makes a uuid's 32 hex digits, and a new key keeps it), so a copy
+        # checked against it is checked against nothing: it names no profile, its copy is unchecked and not shown, and
+        # an unlock still tries it (the profile's key, the MAC and the volume's record decide there).
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        meta = json.loads(vault.path.read_text())
+        own = meta["profile_id"]
+        self.assertRegex(own, r"\A[0-9a-f]{32}\Z")
+        backup = vault.path.with_suffix(".json.bak")
+        for value in ("", " ", "x", own.upper(), own + "\n", own[:-1], own + "0"):
+            with self.subTest(profile_id=value):
+                damaged = dict(meta, profile_id=value)
+                del damaged["dek_check"]
+                vault.path.write_text(json.dumps(damaged))
+                backup.write_text(json.dumps(dict(meta, profile_id=value)))
+                loaded = self.assert_copy_not_shown(vault.path)
+                self.assertIsNotNone(loaded)
+                self.assertTrue(loaded.unchecked_copy)
+                self.assertEqual(loaded.profile_id, value)
+        # The profile's own id still names it: a damaged key file with it shows its own copy, as before.
+        damaged = dict(meta)
+        del damaged["dek_check"]
+        vault.path.write_text(json.dumps(damaged))
+        backup.write_text(json.dumps(meta))
+        loaded = Vault.load(vault.path)
+        self.assertTrue(loaded.from_backup)
+        self.assertFalse(loaded.unchecked_copy)
+        loaded.check_shown()
 
     def test_a_copy_with_no_whole_generation_is_kept_next_to_a_good_key_file(self):
         # #1024 review, round 1: with a good vault.json, load drops a .bak older than it (audit V2), comparing with
@@ -1771,7 +1839,7 @@ class KeyringTest(VaultTestCase):
         c = Coordinator(vault, keyring=keyring)
         self.assertEqual(c.unlock_keyring(), State.UNLOCKED)
         self.assertEqual(bytes(vault.dek), dek)
-        remove_os_keyring(vault, keyring, env.id)
+        self.assertIsNone(take_back(keyring, remove_os_keyring(vault, env.id)))
         self.assertEqual(json.loads(self.keyring_store.read_text()), [])
 
     def test_secret_never_on_the_command_line(self):
@@ -1789,6 +1857,458 @@ class KeyringTest(VaultTestCase):
         with self.assertRaises(VaultError) as ctx:
             add_os_keyring(vault, Keyring(str(self.dir / "absent")))
         self.assertEqual(ctx.exception.code, "keyring-unavailable")
+
+    # #968: an item stored by add_os_keyring() that ends up in no envelope is taken back; a removal secret-tool
+    # refuses is an error, an item already gone is not. Removing the method goes through either way: its item is taken
+    # back once the key file is saved, and one the keyring keeps is logged and returned to be said.
+
+    def keyring_that(self, **modes: str) -> Keyring:
+        """The fake secret-tool, where each command named in `modes` fails that way ("hang", "refuse", "other")."""
+        if not hasattr(self, "plain_keyring"):
+            self.plain_keyring = self.fake_keyring()
+        env = dict(self.plain_keyring.env, **{f"NV_FAKE_KEYRING_{cmd.upper()}": how for cmd, how in modes.items()})
+        return Keyring(self.plain_keyring.executable, env)
+
+    def items(self) -> list:
+        return json.loads(self.keyring_store.read_text()) if self.keyring_store.exists() else []
+
+    def events(self) -> tuple[list, contextlib.AbstractContextManager]:
+        events: list = []
+        return events, mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields)))
+
+    def test_clearing_an_item_that_is_not_there_is_not_an_error(self):
+        keyring = self.keyring_that()
+        # secret-tool clear exits 1 without a word when nothing matches, as for an item in a locked collection: the
+        # item is looked up again, and one not found is gone.
+        keyring.clear(keyring_attributes("profile", "envelope"))
+        self.assertEqual(self.items(), [])
+        commands = [json.loads(line)[0] for line in self.keyring_argv.read_text().splitlines()]
+        self.assertEqual(commands, ["clear", "lookup"])
+
+    def test_a_removal_secret_tool_refuses_is_raised_in_one_line_of_printable_characters(self):
+        attributes = keyring_attributes("profile", "envelope")
+        self.keyring_that().store("Nulavio profile key", attributes, b"artificial")
+        with self.assertRaises(VaultError) as ctx:
+            self.keyring_that(clear="refuse").clear(attributes)
+        self.assertEqual(ctx.exception.code, "keyring-clear-failed")
+        self.assertEqual(str(ctx.exception), "secret-tool: Cannot delete the item\\n\\x1b[2J")
+        self.assertEqual(len(self.items()), 1)
+
+    def test_an_item_the_keyring_kept_without_a_word_is_a_refused_removal(self):
+        # secret-tool clear removes unlocked items only and exits 1 without a word when it removed nothing, as for an
+        # item that is not there; a dismissed delete prompt exits 0. The item looked up again tells them apart.
+        attributes = keyring_attributes("profile", "envelope")
+        self.keyring_that().store("Nulavio profile key", attributes, b"artificial")
+        for how in ("locked", "keep"):
+            with self.subTest(how=how):
+                with self.assertRaises(VaultError) as ctx:
+                    self.keyring_that(clear=how).clear(attributes)
+                self.assertEqual((ctx.exception.code, str(ctx.exception)), ("keyring-clear-failed", "still in the keyring"))
+                self.assertEqual(len(self.items()), 1)
+
+    def test_a_removal_whose_look_up_fails_is_a_refused_removal(self):
+        # secret-tool lookup exits 1 both when nothing matched (without a word) and on an error from the Secret Service
+        # (written out): after a clear that removed nothing without a word, an error there is not "gone" (#968 review).
+        attributes = keyring_attributes("profile", "envelope")
+        self.keyring_that().store("Nulavio profile key", attributes, b"artificial")
+        with self.assertRaises(VaultError) as ctx:
+            self.keyring_that(clear="locked", lookup="refuse").clear(attributes)
+        self.assertEqual(ctx.exception.code, "keyring-clear-failed")
+        self.assertEqual(str(ctx.exception), "secret-tool: Cannot delete the item\\n\\x1b[2J")
+        self.assertEqual(len(self.items()), 1)
+
+    def test_a_removal_whose_look_up_is_killed_is_a_refused_removal(self):
+        # Only a look-up that exits 1 without a word found nothing: one killed by a signal gave no answer (#968 review).
+        attributes = keyring_attributes("profile", "envelope")
+        self.keyring_that().store("Nulavio profile key", attributes, b"artificial")
+        with self.assertRaises(VaultError) as ctx:
+            self.keyring_that(clear="locked", lookup="crash").clear(attributes)
+        self.assertEqual(ctx.exception.code, "keyring-clear-failed")
+        self.assertEqual(str(ctx.exception), f"the look-up ended with {-signal.SIGSEGV}")
+        self.assertEqual(len(self.items()), 1)
+
+    def test_a_read_back_that_fails_takes_back_the_item_it_stored(self):
+        vault, _, _ = self.new_vault()
+        events, logged = self.events()
+        envelope = "0123456789abcdef0123456789abcdef"  # the id add_os_keyring() gives the item it stores
+        with (
+            mock.patch.object(providers, "TIMEOUT", 1),
+            mock.patch.object(providers, "new_id", return_value=envelope),
+            logged,
+            self.assertRaises(VaultError) as ctx,
+        ):
+            add_os_keyring(vault, self.keyring_that(lookup="hang"))
+        self.assertEqual((ctx.exception.code, str(ctx.exception)), ("keyring-unavailable", "TimeoutExpired"))
+        self.assertEqual(self.items(), [])
+        # The look-up that would confirm the removal hangs too: what could not be confirmed is logged as left, with
+        # the envelope that finds the item, which no key file holds (#1323 review).
+        self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-unavailable", "envelope": envelope})])
+        self.assertNotIn(envelope, [e.id for e in vault.envelopes()])
+        self.assertEqual(vault.envelopes("os-keyring"), [])
+        events.clear()
+        with logged, self.assertRaises(VaultError) as ctx:
+            add_os_keyring(vault, self.keyring_that(lookup="other"))
+        self.assertEqual((ctx.exception.code, str(ctx.exception)), ("keyring-store-failed", "read-back mismatch"))
+        self.assertEqual(self.items(), [])
+        self.assertEqual(events, [])  # removed and confirmed: nothing to log
+
+    def test_a_failure_after_the_read_back_takes_back_the_item_too(self):
+        vault, _, _ = self.new_vault()
+        with mock.patch.object(vault, "add_kek", side_effect=VaultError("locked")), self.assertRaises(VaultError) as ctx:
+            add_os_keyring(vault, self.keyring_that())
+        self.assertEqual(ctx.exception.code, "locked")
+        self.assertEqual(self.items(), [])
+
+    def test_a_store_stopped_by_a_signal_takes_back_what_it_may_have_made(self):
+        # #974 review: a SIGTERM that signals_as_exceptions() raises (or a Ctrl-C) while secret-tool store runs stops
+        # it, maybe after the Secret Service made the item, which no envelope then holds. It is taken back, and one
+        # never made is no error and is not logged. A store that fails on its own is left as it was: no clear is run.
+        keyring = self.keyring_that()
+        real_store = Keyring.store
+        for made in (True, False):
+            with self.subTest(made=made):
+                self.keyring_store.unlink(missing_ok=True)
+                self.keyring_argv.unlink(missing_ok=True)
+                vault, _, _ = self.new_vault()
+                events, logged = self.events()
+
+                def stopped(ring, *args, made=made):
+                    if made:
+                        real_store(ring, *args)
+                    raise KeyboardInterrupt
+
+                with mock.patch.object(Keyring, "store", stopped), logged, self.assertRaises(KeyboardInterrupt):
+                    add_os_keyring(vault, keyring)
+                self.assertEqual(self.items(), [])
+                self.assertEqual(events, [])
+                self.assertEqual(vault.envelopes("os-keyring"), [])
+                commands = [json.loads(line)[0] for line in self.keyring_argv.read_text().splitlines()]
+                self.assertEqual(commands, ["store", "clear", "lookup"] if made else ["clear", "lookup"])
+        self.keyring_argv.unlink()
+        vault, _, _ = self.new_vault()
+        with self.assertRaises(VaultError) as ctx:
+            add_os_keyring(vault, self.keyring_that(store="refuse"))
+        self.assertEqual(ctx.exception.code, "keyring-store-failed")
+        self.assertEqual([json.loads(line)[0] for line in self.keyring_argv.read_text().splitlines()], ["store"])
+
+    def test_a_take_back_the_keyring_refuses_is_logged_and_the_first_error_is_the_one_raised(self):
+        vault, _, _ = self.new_vault()
+        for lookup, raised in (("hang", ("keyring-unavailable", "TimeoutExpired")),
+                               ("other", ("keyring-store-failed", "read-back mismatch"))):  # fmt: skip
+            with self.subTest(lookup=lookup):
+                keyring = self.keyring_that(lookup=lookup, clear="refuse")
+                self.keyring_store.unlink(missing_ok=True)
+                events, logged = self.events()
+                with mock.patch.object(providers, "TIMEOUT", 1), logged, self.assertRaises(VaultError) as ctx:
+                    add_os_keyring(vault, keyring)
+                self.assertEqual((ctx.exception.code, str(ctx.exception)), raised)
+                self.assertEqual(len(self.items()), 1)  # left, and said so, with what finds it (#1323 review)
+                envelope = self.items()[0]["attrs"]["nulavio-envelope"]
+                self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-clear-failed", "envelope": envelope})])
+                self.assertEqual(vault.envelopes("os-keyring"), [])
+
+    def test_removing_the_method_goes_through_when_the_keyring_keeps_its_item(self):
+        # A keyring that will not let the item go (an error, an item kept without a word, no secret-tool, no answer)
+        # does not keep the method: saved without its envelope, in vault.json and its .bak, the item opens nothing.
+        cases = (
+            ({"clear": "refuse"}, "keyring-clear-failed"),
+            ({"clear": "locked"}, "keyring-clear-failed"),
+            ({"clear": "keep"}, "keyring-clear-failed"),
+            ({"clear": "locked", "lookup": "refuse"}, "keyring-clear-failed"),
+            ({"clear": "hang"}, "keyring-unavailable"),
+            (None, "keyring-unavailable"),  # secret-tool no longer there
+        )
+        self.keyring_that()  # the fake secret-tool and its store
+        for n, (modes, code) in enumerate(cases):
+            with self.subTest(modes=modes):
+                self.keyring_store.unlink(missing_ok=True)
+                vault, _, _ = self.new_vault(f"vault-{n}.json")
+                env = add_os_keyring(vault, self.keyring_that())
+                vault.save()
+                attributes = remove_os_keyring(vault, env.id)
+                self.assertEqual(attributes, env.data["attributes"])
+                self.assertEqual(vault.envelopes("os-keyring"), [])
+                vault.save()
+                keyring = self.keyring_that(**modes) if modes else Keyring(str(self.dir / "absent"))
+                events, logged = self.events()
+                with mock.patch.object(providers, "TIMEOUT", 1), logged:
+                    self.assertEqual(take_back(keyring, attributes), code)
+                self.assertEqual(events, [("vault.keyring-left", {"code": code, "envelope": env.id})])
+                self.assertEqual(len(self.items()), 1)
+                for saved in (vault.path, vault.path.with_suffix(".json.bak")):
+                    self.assertNotIn(env.id, saved.read_text())
+                with self.assertRaises(VaultError) as ctx:
+                    unlock_os_keyring(Vault.load(vault.path), self.keyring_that())
+                self.assertEqual(ctx.exception.code, "no-such-method")
+                vault.lock()
+
+    def test_a_take_back_whose_attributes_name_no_envelope_logs_none_and_raises_nothing_new(self):
+        # #1323 review: the envelope logged comes from the attributes (on the removal path, from vault.json). One that
+        # is missing or not text must not make the log line raise while a first error is on its way.
+        refusing = mock.Mock(spec=Keyring)
+        refusing.clear.side_effect = VaultError("keyring-clear-failed", "refused")
+        for attributes in ({"application": "nulavio"}, {"nulavio-envelope": 5}, {"nulavio-envelope": None}):
+            with self.subTest(attributes=attributes):
+                events, logged = self.events()
+                with logged:
+                    self.assertEqual(take_back(refusing, attributes), "keyring-clear-failed")
+                self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-clear-failed", "envelope": None})])
+
+    def test_removing_the_method_whose_item_is_already_gone_goes_through(self):
+        vault, _, _ = self.new_vault()
+        env = add_os_keyring(vault, self.keyring_that())
+        self.keyring_store.unlink()  # removed from the keyring by hand
+        events, logged = self.events()
+        with logged:
+            self.assertIsNone(take_back(self.keyring_that(), remove_os_keyring(vault, env.id)))
+        self.assertEqual(events, [])
+        self.assertEqual(vault.envelopes("os-keyring"), [])
+
+    def test_a_new_key_drops_the_computer_login_when_the_keyring_refuses_everything(self):
+        # A keyring gone for good (no Secret Service answers) cannot hold the computer login again: a new key typed
+        # with the password drops the method, and its old item is left where it is.
+        from nulavio_launcher.vault import profiles
+
+        old, _, _ = self.new_vault()
+        add_os_keyring(old, self.keyring_that(), label="computer login")
+        old = self.reopen(old)
+        old.unlock_password(PASSWORD)
+        new = Vault.create(self.dir / "new.json", old.profile_id)
+        gone = self.keyring_that(store="refuse", lookup="refuse", clear="refuse")
+        events, logged = self.events()
+        with logged:
+            carried, dropped, undo, after = profiles._carry(old, new, "password", PASSWORD, gone)
+        self.assertEqual(carried, [{"method": "password", "label": "password"}])
+        self.assertEqual(dropped, [{"method": "os-keyring", "label": "computer login"}])
+        self.assertEqual((undo, after), ([], []))
+        self.assertEqual(new.envelopes("os-keyring"), [])
+        self.assertIn(("vault.rekey-not-carried", {"method": "os-keyring", "code": "keyring-store-failed"}), events)
+        self.assertEqual(len(self.items()), 1)  # the old item: it opens nothing with the new key file
+
+    def test_a_new_keys_keyring_left_line_names_the_item_it_left(self):
+        # #1339: vault.rekey-keyring-left logged the code only, so nothing said which "Nulavio profile key" item a new
+        # key left: the old one once the new key is in place (`after`), or the new one when the new key is undone
+        # (`undo`). It now names the item's nulavio-envelope, as vault.keyring-left does (#1323).
+        from nulavio_launcher.vault import profiles
+
+        old, _, _ = self.new_vault()
+        was = add_os_keyring(old, self.keyring_that(), label="computer login")
+        old = self.reopen(old)
+        old.unlock_password(PASSWORD)
+        new = Vault.create(self.dir / "new.json", old.profile_id)
+        stuck = self.keyring_that(clear="refuse")
+        _carried, _dropped, undo, after = profiles._carry(old, new, "password", PASSWORD, stuck)
+        made = new.envelopes("os-keyring")[0]
+        for steps, envelope in ((after, was.id), (undo, made.id)):
+            with self.subTest(envelope=envelope):
+                events, logged = self.events()
+                with logged:
+                    profiles._each(steps)
+                self.assertEqual(events, [("vault.rekey-keyring-left", {"code": "keyring-clear-failed", "envelope": envelope})])
+        self.assertEqual(len(self.items()), 2)  # both still there: what the lines name
+
+
+# #841: vault.json and its copy were read whole, so one put there by hand (a file of spaces around its JSON, say)
+# took as much memory as it was large. They are read up to KEY_FILE_READ_LIMIT; a longer one is damaged.
+class LargeKeyFileTest(VaultTestCase):
+    def padded(self, path: Path, text: str, size: int) -> None:
+        path.write_text(text + " " * (size - len(text.encode())))
+
+    def test_a_key_file_larger_than_the_limit_is_damaged_and_its_copy_opens_the_profile(self):
+        from nulavio_launcher.vault import core
+
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = vault.path.read_text()
+        vault.lock()
+        self.padded(vault.path, good, core.KEY_FILE_READ_LIMIT)  # up to the limit: read as before
+        self.assertFalse(Vault.load(vault.path).from_backup)
+        self.padded(vault.path, good, core.KEY_FILE_READ_LIMIT + 1)
+        loaded = Vault.load(vault.path)
+        self.assertTrue(loaded.from_backup)
+        self.assertTrue(loaded.unchecked_copy)  # it says nothing of the profile it was, as one that does not parse
+        loaded.unlock_password(PASSWORD)
+        self.assertTrue(loaded.unlocked)
+        self.padded(vault.path.with_suffix(".json.bak"), good, core.KEY_FILE_READ_LIMIT + 1)
+        with self.assertRaises(VaultError) as ctx:
+            Vault.load(vault.path)
+        self.assertEqual(ctx.exception.code, "unreadable")
+
+    def test_it_is_never_read_whole(self):
+        from nulavio_launcher.vault import core
+
+        vault, _, _ = self.new_vault()
+        vault.save()
+        vault.lock()
+        with open(vault.path, "r+b") as handle:  # sparse: no disk space taken
+            handle.truncate(16 * core.KEY_FILE_READ_LIMIT)
+        real_open = open
+        reads = []
+
+        class Counted:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.handle.close()
+
+            def read(self, size=-1):
+                data = self.handle.read(size)
+                reads.append(len(data))
+                return data
+
+        def counted_open(path, *args, **kwargs):
+            handle = real_open(path, *args, **kwargs)
+            return Counted(handle) if Path(path) == vault.path else handle
+
+        with mock.patch("builtins.open", counted_open):
+            self.assertTrue(Vault.load(vault.path).from_backup)
+        self.assertTrue(reads)
+        self.assertLessEqual(max(reads), core.KEY_FILE_READ_LIMIT + 1)
+
+    def test_a_copy_larger_than_the_limit_is_left_alone_and_names_no_key(self):
+        # _drop_stale_backup removes an older copy it reads; one too large to read is damaged and left, as one that does
+        # not parse is. keyring_only_in_backup() finds nothing in it.
+        from nulavio_launcher.vault import core
+
+        vault, _, _ = self.new_vault()
+        vault.save()
+        older = vault.path.read_text()
+        vault.save()
+        backup = vault.path.with_suffix(".json.bak")
+        self.padded(backup, older, core.KEY_FILE_READ_LIMIT + 1)
+        self.assertFalse(Vault.load(vault.path).from_backup)
+        self.assertTrue(backup.exists())
+        self.assertEqual(vault.keyring_only_in_backup(), [])
+        backup.write_text(older)
+        Vault.load(vault.path)
+        self.assertFalse(backup.exists())  # an older copy that reads is still removed
+
+
+# #1339: a computer-login envelope that only vault.json.bak holds (a save of add-keyring that failed between its two
+# writes) is found before the next save, so its key can be taken back once that save has rewritten the copy. Only a
+# copy of this profile, newer than the key file, whose MAC checks under the profile's key, is read.
+class KeyringOnlyInBackupTest(VaultTestCase):
+    def half_saved(self, name: str = "vault.json") -> tuple[Vault, str]:
+        """A saved vault and the id of a computer-login envelope only its .bak holds; the vault is unlocked."""
+        vault, _, _ = self.new_vault(name)
+        vault.save()
+        before = vault.path.read_bytes()
+        env = vault._add("os-keyring", os.urandom(32), {"attributes": keyring_attributes(vault.profile_id, "x")})
+        vault.save()
+        vault.path.write_bytes(before)  # the save that failed at vault.json's replace
+        vault.lock()
+        vault = Vault.load(vault.path)
+        vault.unlock_password(PASSWORD)
+        return vault, env.id
+
+    def backup(self, vault: Vault) -> Path:
+        return vault.path.with_suffix(".json.bak")
+
+    def test_the_envelope_only_the_copy_holds_is_found(self):
+        vault, envelope = self.half_saved()
+        self.assertEqual(vault.keyring_only_in_backup(), [envelope])
+        vault.save()  # the copy rewritten: it holds it no more
+        self.assertEqual(vault.keyring_only_in_backup(), [])
+
+    def test_a_copy_that_is_not_this_profiles_own_newer_one_gives_nothing(self):
+        # (the change, and whether the copy is signed again under the profile's key, so that only the change counts)
+        cases = {
+            "changed outside Nulavio": (lambda meta, vault: meta["envelopes"][-1].update(label="forged"), False),
+            "no MAC": (lambda meta, vault: meta.pop("mac"), False),
+            "another profile": (lambda meta, vault: meta.update(profile_id="other"), True),
+            "not newer": (lambda meta, vault: meta.update(generation=vault.meta["generation"]), True),
+            "damaged": (lambda meta, vault: meta.update(envelopes="none"), True),
+        }
+        for n, (name, (change, signed)) in enumerate(cases.items()):
+            with self.subTest(name=name):
+                vault, _ = self.half_saved(f"case-{n}.json")
+                meta = json.loads(self.backup(vault).read_text())
+                change(meta, vault)
+                if signed:
+                    copy = Vault(self.backup(vault), meta)
+                    copy.dek = vault.dek
+                    meta["mac"] = b64e(copy._mac())
+                self.backup(vault).write_text(json.dumps(meta))
+                self.assertEqual(vault.keyring_only_in_backup(), [])
+        self.backup(vault).write_text("{")
+        self.assertEqual(vault.keyring_only_in_backup(), [])
+        self.backup(vault).unlink()
+        self.assertEqual(vault.keyring_only_in_backup(), [])
+
+    def test_an_envelope_the_key_file_holds_or_of_another_method_is_not_given(self):
+        vault, envelope = self.half_saved()
+        vault.meta["envelopes"].append(next(e for e in json.loads(self.backup(vault).read_text())["envelopes"]
+                                            if e["id"] == envelope))  # fmt: skip
+        self.assertEqual(vault.keyring_only_in_backup(), [])
+        vault.meta["envelopes"].pop()
+        meta = json.loads(self.backup(vault).read_text())
+        password = next(e["id"] for e in meta["envelopes"] if e["method"] == "password")
+        vault.meta["envelopes"] = [e for e in vault.meta["envelopes"] if e["id"] != password]  # in memory only
+        self.assertEqual(vault.keyring_only_in_backup(), [envelope])  # never the password's
+
+    def test_it_needs_the_profiles_key(self):
+        vault, _ = self.half_saved()
+        vault.lock()
+        with self.assertRaises(VaultError) as ctx:
+            vault.keyring_only_in_backup()
+        self.assertEqual(ctx.exception.code, "locked")
+
+
+# #1303: `nulavio vault` prints `code: detail` for a code with no MESSAGES entry; a detail read from the key file or
+# from secret-tool is said in one line of printable characters, as #1140 says a folder's name.
+class FallbackDetailTest(VaultTestCase):
+    def refused(self, exc: VaultError) -> str:
+        """What `nulavio vault` writes to stderr for a command that raised `exc`."""
+        args = mock.Mock(vault_cmd="probe")
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(vault_cli.HANDLERS, {"probe": mock.Mock(side_effect=exc)}),
+            mock.patch.object(vault_cli, "tools_available", return_value=True),
+            mock.patch.object(vault_cli, "no_core_dumps"),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(vault_cli.cmd(args), 1)
+        said = stderr.getvalue()
+        self.assertNotIn("\x1b", said)
+        self.assertEqual(said.count("\n"), 1, said)
+        self.assertTrue(said.endswith("\n") and said[:-1].isprintable(), said)
+        return said[:-1]
+
+    def test_a_key_files_version_and_suite_are_said_in_one_line(self):
+        vault, _, _ = self.new_vault()
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        for version, suite, said in (
+            (2, "nv1", "2/nv1"),
+            (1, "nv2", "1/nv2"),
+            ("1\n\x1b[31m", "nv1\x1b]0;x\x07\n", "1\\n\\x1b[31m/nv1\\x1b]0;x\\x07\\n"),
+        ):
+            with self.subTest(version=version, suite=suite):
+                vault.path.write_text(json.dumps(dict(good, version=version, suite=suite)))
+                with self.assertRaises(VaultError) as ctx:
+                    Vault.load(vault.path)
+                self.assertEqual(ctx.exception.code, "unsupported-version")
+                self.assertEqual(self.refused(ctx.exception), f"nulavio: unsupported-version: {said}")
+
+    def test_secret_tools_error_is_said_in_one_line(self):
+        tool = self.dir / "secret-tool"
+        tool.write_text(f"#!{sys.executable} -I\nimport os, sys\nsys.stderr.write(os.environ['NV_STDERR'])\nsys.exit(1)\n")
+        tool.chmod(0o700)
+        locked = "secret-tool: Cannot create an item in a locked collection"
+        for stderr, said in (
+            (locked + "\n", locked),
+            ("secret-tool: no\n\x1b[2Jcleared\x1b]0;x\x07\n", "secret-tool: no\\n\\x1b[2Jcleared\\x1b]0;x\\x07"),
+        ):
+            with self.subTest(stderr=stderr):
+                keyring = Keyring(str(tool), child_env({"NV_STDERR": stderr}))
+                with self.assertRaises(VaultError) as ctx:
+                    keyring.store("Nulavio profile key", {"application": "nulavio"}, b"artificial")
+                self.assertEqual(ctx.exception.code, "keyring-store-failed")
+                self.assertEqual(self.refused(ctx.exception), f"nulavio: keyring-store-failed: {said}")
 
 
 # Threat model U-T15: logs and errors never carry secrets.

@@ -26,12 +26,23 @@ where post.json holds {"lang": "en", "kicker": "...", "title": "...", "body": ".
 (title and body may contain line breaks; long lines wrap at spaces, never at a no-break space). It
 writes the four formats into <dir>, or nothing: a text that does not fit one of them, a rasteriser that
 fails, a directory where a file is to go, or a file that cannot be moved in, leaves <dir> as it was (and
-absent, when it was). Two runs into one directory at once are not mixed: the second is refused. Only a
-run that is killed while it moves its files in can leave some of them.
+absent, when it was). When a move fails and some of the files it replaced cannot be put back either,
+the others are, and those are kept beside the post in a hidden .build_social-* directory that the error
+names. Two runs into one directory at once are not mixed: the second is refused (and so is a run into
+another directory still to be created in the same place), and a run that fails removes only a directory
+it made and still holds. Only a run that is killed while it moves its files in
+can leave some of them. A full run locks the directories it writes into the same way, so a second
+full run in the same checkout, or a post run into one of them, is refused while it lasts.
 
 Text is set in Noto Sans (SIL OFL; installed on most Linux desktops and in the Fedora build image),
 the brand's documented fallback while Inter is not bundled. The SVG files are deterministic
-(tests/unit/test_social_art.py compares them); the PNGs depend on the host's fonts and librsvg.
+(tests/unit/test_social_art.py compares them); the PNGs depend on the host's fonts and librsvg. Lines
+are measured with Noto Sans' own widths, so a run that rasterises first asks fontconfig (`fc-match`)
+for Noto Sans in each weight the art uses, and is refused before anything is written when the host
+would draw another font. Once a full run has made every picture, it records each one with the hashes
+of the files it was made from in docs/brand/assets/rendered.json (render_record.py), which a unit
+test compares with the tree: an SVG written by --svg-only, or changed by hand, fails it until the
+pictures are made again.
 Rasterising needs ImageMagick 7 (`magick`) with the librsvg delegate, as build_icons.py does; the
 GitHub card also needs a Q16 or an HDRI build of it (the usual one), which is checked first.
 
@@ -60,6 +71,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import build_logo as bl
+import render_record
 from contrast import flatten, resolve
 
 ROOT = bl.ROOT
@@ -452,17 +464,68 @@ def card_rasteriser() -> None:
         raise ValueError(f"ImageMagick is {found}: the GitHub card needs Q16 or an HDRI build to be dithered")
 
 
+# Fontconfig's weight for each CSS weight the art draws (fontconfig.h: FC_WEIGHT_REGULAR, _DEMIBOLD, _BOLD).
+FC_WEIGHTS = {400: 80, 600: 180, 700: 200}
+
+
+def font_family() -> str:
+    return FONT.split(",")[0].strip()
+
+
+def require_font() -> None:
+    """Refused unless fontconfig resolves Noto Sans, in each weight the lines are measured for, to Noto
+    Sans itself: on a host without it, librsvg draws the text in whatever fontconfig falls back to, which
+    the measured widths do not describe, and nothing else would say so."""
+    family = font_family()
+    if not shutil.which("fc-match"):
+        raise ValueError(f"no fc-match on this host: cannot tell whether {family!r} is installed; install fontconfig")
+    for css, fc in sorted(FC_WEIGHTS.items()):
+        said = subprocess.run(
+            ["fc-match", "--format=%{family}\n%{weight}", f"{family}:weight={fc}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        families, _, weight = said.partition("\n")
+        if family not in (name.strip() for name in families.split(",")):
+            found = repr(families) if families else "nothing"
+            raise ValueError(
+                f"{family!r} at weight {css} resolves to {found} here: the text would be drawn in a font its "
+                f"widths were not measured for; install {family} (google-noto-sans-fonts) or pass --svg-only"
+            )
+        if not _weight_covers(weight, fc):
+            raise ValueError(
+                f"{family!r} at weight {css} resolves to fontconfig weight {weight!r}, not {fc}: install its "
+                f"regular, semibold and bold faces (google-noto-sans-fonts) or pass --svg-only"
+            )
+
+
+def _weight_covers(said: str, wanted: int) -> bool:
+    """fc-match's weight: one number for a static face, "[low high]" for a variable one."""
+    said = said.strip()
+    try:
+        if said.startswith("[") and said.endswith("]"):
+            low, high = (float(value) for value in said[1:-1].split())
+            return low <= wanted <= high
+        return float(said) == wanted
+    except ValueError:
+        return False
+
+
 def write_card(source: Path, png: Path) -> None:
     """The GitHub card, drawn beside `png` and moved over it only when it is under GitHub's limit: a
-    card that is refused leaves the one before it."""
-    fresh = png.with_suffix(".new.png")
+    card that is refused, or a render that fails, leaves the one before it. It is drawn in a directory
+    of its own (a hidden .build_social-* beside `png`, removed after), so no other run can move or
+    delete it while it is checked (#870)."""
+    staging = Path(tempfile.mkdtemp(dir=png.parent, prefix=".build_social-"))
     try:
+        fresh = staging / png.name
         rasterise_card(source, fresh)
         if fresh.stat().st_size >= GITHUB_MAX_BYTES:
             raise ValueError(f"{png.name} would not be under 1 MB, GitHub's limit: the one before it is kept")
         os.replace(fresh, png)
     finally:
-        fresh.unlink(missing_ok=True)
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def rasterise_card(source: Path, out: Path) -> None:
@@ -658,26 +721,51 @@ def _png_size(path: Path) -> tuple[int, int]:
     return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
 
 
+def renders() -> dict[Path, list[Path]]:
+    """Every PNG a full run writes under OUT, with the files it is made from (render_record.py)."""
+    out = {(OUT / rel).with_suffix(".png"): [OUT / rel] for rel in all_svgs()}
+    out[OUT / "crop-check.png"] = [OUT / "profile" / "avatar.png", OUT / "profile" / "header-en.png"]
+    out[OUT / "link-previews.png"] = [OUT / "github" / "social-preview.png", *(ROOT / rel for rel in SITE_PREVIEWS)]
+    return out
+
+
 def write_all(svg_only: bool = False) -> list[Path]:
+    """Every file under OUT, and the record of the pictures (render_record.py). The run locks OUT and
+    each directory it writes into before it writes anything, and holds them until it is done: a second
+    full run in the same checkout, or a `post` run into one of those directories, is refused (Busy)
+    rather than mixed with it (#870)."""
     if not svg_only:
         card_rasteriser()
-    written = []
-    for rel, text_ in all_svgs().items():
-        path = OUT / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text_, encoding="utf-8")
-        written.append(path)
+        require_font()
+    svgs = all_svgs()
+    OUT.mkdir(parents=True, exist_ok=True)
+    held = [lock(OUT)]
+    try:
+        for directory in sorted({(OUT / rel).parent for rel in svgs} - {OUT}):
+            directory.mkdir(exist_ok=True)
+            held.append(lock(directory))
+        written = []
+        for rel, text_ in svgs.items():
+            path = OUT / rel
+            path.write_text(text_, encoding="utf-8")
+            written.append(path)
+            if not svg_only:
+                png = path.with_suffix(".png")
+                (write_card if rel.startswith("github/") else rasterise)(path, png)
+                written.append(png)
         if not svg_only:
-            png = path.with_suffix(".png")
-            (write_card if rel.startswith("github/") else rasterise)(path, png)
-            written.append(png)
-    if not svg_only:
-        sheet = OUT / "crop-check.png"
-        crop_check(OUT, sheet)
-        written.append(sheet)
-        sheet = OUT / "link-previews.png"
-        link_previews(OUT, sheet)
-        written.append(sheet)
+            sheet = OUT / "crop-check.png"
+            crop_check(OUT, sheet)
+            written.append(sheet)
+            sheet = OUT / "link-previews.png"
+            link_previews(OUT, sheet)
+            written.append(sheet)
+            made = renders()
+            render_record.write({path: made[path] for path in written if path in made})
+            written.append(render_record.RECORD)
+    finally:
+        for fd in reversed(held):
+            os.close(fd)
     return written
 
 
@@ -685,39 +773,78 @@ class Busy(ValueError):
     """Another run holds the directory."""
 
 
-def publish(staged: list[Path], target: Path, aside: Path) -> None:
-    """Move the staged files into `target` as one set. The directory is locked for the move, so that
-    two runs are never mixed; nothing is moved when a directory stands where a file is to go; and a
-    move that fails puts back what the moves before it replaced. `aside`, on the same file system,
-    holds the replaced files until then."""
-    directory = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+class NotPutBack(OSError):
+    """A move failed, and some of the files it had replaced could not be put back: they are in `kept`."""
+
+    def __init__(self, message: str, kept: Path) -> None:
+        super().__init__(message)
+        self.kept = kept
+
+
+def lock(directory: Path) -> int:
+    """Open `directory` and lock it for this run; the descriptor holds the lock until it is closed. Busy
+    when another run holds it, or when the name no longer leads to the directory locked: a run that held
+    it removed it meanwhile, and a lock on a directory without a name keeps nothing out. The lock (flock)
+    is advisory: it keeps out other runs of this script, nothing else."""
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        raise Busy(f"another run removed {directory} meanwhile: nothing was written") from None
     try:
         try:
-            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise Busy(f"another run is writing into {target}: nothing was written") from None
-        blocked = sorted(path.name for path in staged if (target / path.name).is_dir() and not (target / path.name).is_symlink())
-        if blocked:
-            raise ValueError(f"{', '.join(blocked)} in {target}: a directory is where a file is to go; nothing was written")
-        moved: list[tuple[Path, Path | None]] = []
+            raise Busy(f"another run is writing into {directory}: nothing was written") from None
+        held = os.fstat(fd)
         try:
-            for path in staged:
-                destination = target / path.name
-                old = aside / path.name if os.path.lexists(destination) else None
-                if old:
-                    os.replace(destination, old)
-                moved.append((destination, old))
-                os.replace(path, destination)
-        except OSError:
-            for destination, old in reversed(moved):
+            named = os.stat(directory)
+        except FileNotFoundError:
+            named = None
+        if named is None or (named.st_dev, named.st_ino) != (held.st_dev, held.st_ino):
+            raise Busy(f"another run removed {directory} meanwhile: nothing was written")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def publish(staged: list[Path], target: Path, aside: Path) -> None:
+    """Move the staged files into `target` as one set; the caller holds `target`'s lock, so that two runs
+    are never mixed. Nothing is moved when a directory stands where a file is to go, and a move that
+    fails puts back what the moves before it replaced. `aside`, on the same file system, holds the
+    replaced files until then; when one of them cannot be put back, every other one still is, and the
+    error (NotPutBack) says which are left in `aside`, for the caller to keep."""
+    blocked = sorted(path.name for path in staged if (target / path.name).is_dir() and not (target / path.name).is_symlink())
+    if blocked:
+        raise ValueError(f"{', '.join(blocked)} in {target}: a directory is where a file is to go; nothing was written")
+    moved: list[tuple[Path, Path | None]] = []
+    try:
+        for path in staged:
+            destination = target / path.name
+            old = aside / path.name if os.path.lexists(destination) else None
+            if old:
+                os.replace(destination, old)
+            moved.append((destination, old))
+            os.replace(path, destination)
+    except OSError as error:
+        not_back, not_out = [], []
+        for destination, old in reversed(moved):  # every one, even after one fails
+            try:
                 if old:
                     os.replace(old, destination)
                 else:
                     with contextlib.suppress(FileNotFoundError):
                         os.unlink(destination)
-            raise
-    finally:
-        os.close(directory)
+            except OSError:
+                (not_back if old else not_out).append(destination.name)
+        left = f"; {', '.join(sorted(not_out))} in {target} could not be taken out again" if not_out else ""
+        if not_back:
+            names = ", ".join(sorted(not_back))
+            message = f"{error}; {names} could not be put back in {target}: the files there before are kept in {aside}{left}"
+            raise NotPutBack(message, aside) from error
+        if left:
+            raise OSError(f"{error}{left}") from error
+        raise
 
 
 def write_post(post: object, out: Path, svg_only: bool = False) -> list[Path]:
@@ -725,7 +852,15 @@ def write_post(post: object, out: Path, svg_only: bool = False) -> list[Path]:
     files are made in a directory inside the nearest directory that exists (`out`, or the one it will
     be created in: the same file system, so that each move is a rename), and `out` is created and they
     are moved in together at the end (publish). A text that does not fit one format, a rasteriser that
-    fails or a move that cannot be made leaves `out` as it was, and absent when it was absent.
+    fails or a move that cannot be made leaves `out` as it was, and absent when it was absent; when the
+    files a failed move replaced cannot all be put back, the ones that could not are kept and the error
+    says where.
+
+    The run locks that nearest directory first and holds it until it is done, and locks each directory
+    it creates as soon as it has made it, `out` included, until it is done: so a run that is refused or
+    fails removes a directory only while it holds it, and no other run can have taken it in between. A
+    second run is refused (Busy) rather than mixed with the first.
+
     ImageMagick is given absolute paths, so a name that starts with "-" is not read as an option; the
     files go where the system finds `out`, links followed, and the paths returned are under `out` as
     the caller wrote it."""
@@ -734,32 +869,50 @@ def write_post(post: object, out: Path, svg_only: bool = False) -> list[Path]:
     target = Path(os.path.realpath(out))  # where the system finds `out`: ".." after a link is the link's target's parent
     missing = [path for path in (target, *target.parents) if not os.path.lexists(path)]  # deepest first
     anchor = target if not missing else missing[-1].parent
-    with tempfile.TemporaryDirectory(dir=anchor, prefix=".build_social-") as staging:
-        new, aside = Path(staging) / "new", Path(staging) / "old"
-        new.mkdir()
-        aside.mkdir()
-        staged = []
-        for file_name, text_ in svgs.items():
-            path = new / file_name
-            path.write_text(text_, encoding="utf-8")
-            staged.append(path)
-            if not svg_only:
-                rasterise(path, path.with_suffix(".png"))
-                staged.append(path.with_suffix(".png"))
-        created = []
+    held = [lock(anchor)]
+    try:
+        staging = Path(tempfile.mkdtemp(dir=anchor, prefix=".build_social-"))
+        keep = False
         try:
-            for path in reversed(missing):
-                with contextlib.suppress(FileExistsError):  # made meanwhile by another run: not this run's to remove
-                    path.mkdir()
+            new, aside = staging / "new", staging / "old"
+            new.mkdir()
+            aside.mkdir()
+            staged = []
+            for file_name, text_ in svgs.items():
+                path = new / file_name
+                path.write_text(text_, encoding="utf-8")
+                staged.append(path)
+                if not svg_only:
+                    rasterise(path, path.with_suffix(".png"))
+                    staged.append(path.with_suffix(".png"))
+            created = []  # made by this run and held by it: the only directories it may remove
+            try:
+                for path in reversed(missing):
+                    try:
+                        path.mkdir()
+                    except FileExistsError:  # made meanwhile, by a run that is done: not this run's to remove
+                        continue
+                    held.append(lock(path))  # a run that locked it first keeps it, and this one is refused
                     created.append(path)
-            publish(staged, target, aside)
-        except Busy:
-            raise  # the directory is the other run's now
-        except BaseException:
-            for path in reversed(created):  # deepest first, and only while it is empty
-                with contextlib.suppress(OSError):
-                    path.rmdir()
-            raise
+                if target != anchor and target not in created:
+                    held.append(lock(target))
+                publish(staged, target, aside)
+            except NotPutBack:
+                keep = True
+                raise
+            except BaseException:
+                for path in reversed(created):  # deepest first, and only while it is empty
+                    with contextlib.suppress(OSError):
+                        os.rmdir(path)
+                raise
+        finally:
+            if keep:
+                shutil.rmtree(new, ignore_errors=True)  # the old files are what is worth keeping
+            else:
+                shutil.rmtree(staging)
+    finally:
+        for fd in reversed(held):
+            os.close(fd)
     return [out / path.name for path in staged]
 
 
@@ -775,6 +928,8 @@ def main() -> int:
         parser.error("need ImageMagick 7 ('magick') with librsvg to rasterise; or pass --svg-only")
     if args.command == "post":
         try:
+            if not args.svg_only:
+                require_font()
             written = write_post(json.loads(args.text.read_text(encoding="utf-8")), args.out, args.svg_only)
         except (OSError, ValueError) as error:  # a file that cannot be read, JSON that is not, a post that is refused
             print(f"{args.text}: {error}", file=sys.stderr)

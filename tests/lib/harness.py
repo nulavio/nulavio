@@ -34,6 +34,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import warnings
 import zlib
 from html import escape
 from pathlib import Path
@@ -46,7 +47,7 @@ sys.path.insert(0, str(ROOT / "launcher"))
 os.environ.setdefault("NULAVIO_TEST_DISTRIBUTION_FIREFOX", "1")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from marionette import Marionette  # noqa: E402
+from marionette import Marionette, MarionetteError  # noqa: E402
 
 # Lets Marionette run privileged (chrome) code in the disposable test profiles. Firefox 159 removed
 # the --remote-allow-system-access flag; the variable works on 158 too. Never set by the launcher,
@@ -61,8 +62,9 @@ TEST_PREFS = {
     "browser.download.alwaysOpenPanel": False,
     "browser.shell.checkDefaultBrowser": False,
     # The new tab's first-run sequence stays out of every test that does not ask for it
-    # (tests/integration/test_newtab_ui.py clears it to walk through it).
-    "nulavio.firstrun.done": "finished",
+    # (tests/integration/test_newtab_ui.py clears it to walk through it), and so does the new tab's line that
+    # uBlock Origin runs in private windows, said after the first run until it has been seen (#1369).
+    "nulavio.firstrun.done": "finished,filter-private",
     # The bar after an update (#198) stays out too: a release build packs its notes, and a test profile
     # that skipped the first run looks like an updated one (tests/integration/test_whats_new_browser.py turns it on).
     "nulavio.whatsnew.notice": False,
@@ -951,7 +953,7 @@ PROFILE_TEST_PREFS = {
     "marionette.port": 0,
     "remote.prefs.recommended": False,
     "browser.shell.checkDefaultBrowser": False,
-    "nulavio.firstrun.done": "finished",
+    "nulavio.firstrun.done": "finished,filter-private",
     "nulavio.whatsnew.notice": False,
 }
 
@@ -993,7 +995,16 @@ class GeckoProfileSession:
     Nothing touches the real home or the real profiles.ini.
     """
 
+    # Defaults for an instance made without __init__ (the unit tests'): every process is recent enough to be the
+    # session's (`born`), none is known to be (`known`), and no handle is held.
+    born = 0
+    known: frozenset[tuple[int, int]] = frozenset()
+    tracked: tuple[subprocess.Popen, ...] = ()
+    process: subprocess.Popen | None = None
+    bus: subprocess.Popen | None = None
+
     def __init__(self, name: str = "Pessoal"):
+        self.born = boot_ticks()  # before anything of the session starts (#1055)
         self.engine = nulavio_engine()
         if self.engine is None:
             raise RuntimeError("GeckoProfileSession needs the Nulavio build (NULAVIO_ENGINE)")
@@ -1156,6 +1167,13 @@ class GeckoProfileSession:
                 self.process.wait(timeout=10)
             self.process = None
 
+    def track(self, process: subprocess.Popen) -> subprocess.Popen:
+        """Counts a process a test started itself for this session (an engine started with the session's environment,
+        as `StartupChooserTest.plain_start` does) as the session's until it is reaped: the clean-up kills and reaps it,
+        and holds every volume back while it is not reaped, whatever its environment shows (#1055)."""
+        self.tracked = (*self.tracked, process)
+        return process
+
     STOP_WAIT = 30.0  # seconds for the session's processes to be gone after SIGKILL
 
     def cleanup(self) -> None:
@@ -1165,13 +1183,22 @@ class GeckoProfileSession:
         still on it, and a kill that came after never retried it: the volume stayed mounted (its gocryptfs daemon has
         the runner's HOME, not the session's, so no kill reaches it). A volume still mounted at the end, or a process
         of the session still there, is not removed under: the tree is left and this raises, naming them. An error of
-        `stop()` (an engine that no longer answers) does not skip the rest."""
+        `stop()` (an engine that no longer answers) does not skip the rest.
+
+        The decision reads the processes again after the unmount, and then, when none is left, the mount table once
+        more (#1064): a process that outlived the stop's wait and went before the unmount no longer keeps the folder
+        (it is reported, as a warning, which says no more than that: one that might be the session's was never sent
+        SIGKILL), while one that turned up meanwhile, or a volume mounted after the unmount's last
+        look by a process gone since, still does. The list the stop returned is never what removes the folder."""
         try:
             self.stop()
         finally:
             self.client = None
-            processes = self.stop_processes()
+            outlived = self.stop_processes()
             mounts = self.unmount_volumes()
+            processes = self.processes_left()
+            if not processes and not mounts:
+                mounts = self.mount_points()
             if processes or mounts:
                 raise RuntimeError(
                     f"the session's clean-up left processes {processes} and still mounted {mounts}, so its folder is kept"
@@ -1179,42 +1206,161 @@ class GeckoProfileSession:
             for dirpath, _dirs, _files in os.walk(self.tmp):
                 os.chmod(dirpath, 0o700)  # a locked volume's folder is 0500
             shutil.rmtree(self.tmp, ignore_errors=True)
+            if outlived:
+                warnings.warn(
+                    f"the processes {outlived}, the session's or maybe its, were still there after the stop's"
+                    f" {self.STOP_WAIT} s wait and were gone by the unmount; its folder was removed",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
-    def is_session_process(self, pid: int) -> bool:
-        """Whether `pid` runs with this session's HOME (an exact entry of its environment); never this process."""
+    OURS = "ours"  # the session's: it may be stopped
+    MAYBE = "maybe"  # cannot be told apart from the session's: never signalled, but waited for and counted as left
+
+    def attribution(self, pid: int) -> str | None:
+        """Whether `pid` is the session's (`OURS`), might be (`MAYBE`) or is not (None); never this process, a zombie or
+        one that is gone.
+
+        A process whose environment can be read is the session's when an exact entry of it is the session's HOME. One
+        that is not dumpable (a Vault helper, after `no_core_dumps()`) cannot have its environment, cwd, root or exe read
+        by another process of the same user without CAP_SYS_PTRACE; its stat, status and cmdline can (#1055). Such a
+        process of this user (real or saved uid) is the session's when an argument names a path in the session's folder
+        (`vault autolock --path`), or when it descends from a process of the session (its parent chain, read from
+        stat, reaches one, or a handle held). Otherwise, if it started after the session was made, it may be one the
+        session started whose parent has gone (a detached `vault phone-session` helper, which reads its profile from
+        stdin): `MAYBE`. One that started before the session cannot be the session's.
+
+        A process found to be the session's stays so by (PID, start time): killing its parent then does not make its
+        child unattributable once it is reparented, and a PID used again by another process is not taken for it."""
         if pid == os.getpid():
-            return False
+            return None
+        stat = proc_stat(pid)
+        if stat is None or stat[0] in ("Z", "X"):
+            return None
+        if (pid, stat[2]) in self.known:
+            return self.OURS
         try:
             environ = Path(f"/proc/{pid}/environ").read_bytes()
+        except PermissionError:
+            environ = b""
         except OSError:
-            return False  # gone, or not ours to read
+            return None  # gone
+        # An empty environment is also what a look gets while the process is inside execve(): the new image is dumpable
+        # before its environment is in place. It goes the unreadable way, so the look never counts it as neither.
+        verdict = self.OURS if self._has_home(environ) else None
+        if not environ:
+            verdict = self._unreadable_attribution(pid, stat)
+        if verdict == self.OURS:
+            self.known = self.known | {(pid, stat[2])}
+        return verdict
+
+    def _has_home(self, environ: bytes) -> bool:
         return f"HOME={self.env['HOME']}".encode() in environ.split(b"\0")
 
+    def _unreadable_attribution(self, pid: int, stat: tuple[str, int, int]) -> str | None:
+        uids = proc_uids(pid)
+        if uids is None or os.getuid() not in (uids[0], uids[2]):
+            return None  # gone, or another user's (a real or saved uid of ours is also what lets SIGKILL reach it)
+        if self._names_folder(pid) or self._descends_from_session(stat[1]):
+            return self.OURS
+        return self.MAYBE if stat[2] >= self.born else None
+
+    def _names_folder(self, pid: int) -> bool:
+        try:
+            args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        except OSError:
+            return False
+        tops = {os.fsencode(self.tmp), os.fsencode(self.tmp.resolve())}
+        for arg in args:
+            for value in (arg, arg.partition(b"=")[2]):
+                if any(value == top or value.startswith(top + b"/") for top in tops):
+                    return True
+        return False
+
+    def _handles(self) -> set[int]:
+        """The PIDs of the processes this object started (kept until it reaps them) or was handed and that are not
+        reaped: none can be another's."""
+        kept = {started.pid for started in (self.bus, self.process) if started is not None}
+        return kept | {started.pid for started in self.tracked if started.returncode is None}
+
+    def _descends_from_session(self, ppid: int) -> bool:
+        handles, seen = self._handles(), set()
+        while ppid > 1 and ppid not in seen:
+            seen.add(ppid)
+            if ppid in handles:
+                return True
+            stat = proc_stat(ppid)
+            if stat is None:
+                return False
+            if (ppid, stat[2]) in self.known:
+                return True
+            try:
+                if self._has_home(Path(f"/proc/{ppid}/environ").read_bytes()):
+                    return True
+            except OSError:
+                pass  # an ancestor not dumpable either: its own parent decides
+            ppid = stat[1]
+        return False
+
+    def is_session_process(self, pid: int) -> bool:
+        """Whether `pid` is the session's (`attribution`); never this process."""
+        return self.attribution(pid) == self.OURS
+
+    def scan(self) -> tuple[list[int], list[int]]:
+        """(the session's processes, those that might be) in one look, each process attributed once (`attribution`).
+        Two looks, one for each, could miss a process that changes between them: a helper that might be the session's
+        (not dumpable) and runs a program whose environment shows the session's HOME (dumpable again) is `MAYBE` in
+        the first and `OURS` in the second, and so in neither list (#1064)."""
+        ours, maybe = [], []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            verdict = self.attribution(int(entry.name))
+            if verdict == self.OURS:
+                ours.append(int(entry.name))
+            elif verdict == self.MAYBE:
+                maybe.append(int(entry.name))
+        return sorted(ours), sorted(maybe)
+
     def session_processes(self) -> list[int]:
-        """Every process with this session's HOME: the engines it started, those the browser started itself, their
-        child processes and the private bus."""
-        return sorted(int(e.name) for e in Path("/proc").iterdir() if e.name.isdigit() and self.is_session_process(int(e.name)))
+        """Every process of the session (`attribution`): the engines it started, those the browser started itself,
+        their child processes, the private bus, and the Vault helpers that can be told to be the session's."""
+        return self.scan()[0]
+
+    def unattributed_processes(self) -> list[int]:
+        """The processes that might be the session's and cannot be told to be (`attribution`, `MAYBE`): a Vault helper
+        whose parent has gone and whose arguments name nothing of the session (#1055)."""
+        return self.scan()[1]
 
     def processes_left(self) -> list[int]:
-        """The session's processes (`session_processes`), and those this object started whose handle it still holds,
-        not reaped: one whose environment cannot be read is still left (#1046 review, round 2). A process of the
-        session that is not dumpable (a Vault helper) and that this object did not start is not seen (#1055)."""
-        kept = {started.pid for started in (self.bus, self.process) if started is not None}
-        return sorted(set(self.session_processes()) | kept)
+        """The session's processes, those that might be (both from one `scan`), and those this object started or was
+        handed (`track`) whose handle it still holds, not reaped: one whose environment cannot be read is still left
+        (#1046 review, round 2; #1055)."""
+        ours, maybe = self.scan()
+        return sorted({*ours, *maybe} | self._handles())
 
     def stop_processes(self) -> list[int]:
         """SIGKILL to every process of the session, each through a handle checked to be that process (`signal_checked`),
-        again at each look until none is left or `STOP_WAIT` passes; the ones this object started are then reaped. A
-        handle is let go only once its process is reaped, so a later clean-up can still reap it. Returns the processes
-        left: those of the session, and those this object started and could not reap (#1046 review, round 1)."""
+        again at each look until none is left, and none that might be the session's either, or `STOP_WAIT` passes; one
+        that might be the session's is waited for, never signalled. The ones this object started or was handed are
+        killed too, then reaped. A handle is let go only once its process is reaped, so a later clean-up can still
+        reap it. Returns the processes left: those of the session, those that might be, and those this object holds
+        and could not reap (#1046 review, round 1; #1055).
+
+        A look comes before those kills: a child of one of them that only its parent shows to be the session's (not
+        dumpable, nothing of the session in its arguments) is then known by (PID, start time), and still the session's
+        once the kill has it reparented; found after, it could only be one that might be, never stopped (#1055)."""
+        self.scan()
         if self.bus is not None:
             self.bus.kill()
+        for started in self.tracked:
+            started.kill()  # a no-op once it has exited
 
         def gone() -> bool:
-            pids = self.session_processes()
+            pids, maybe = self.scan()
             if pids:
                 signal_checked(pids, signal.SIGKILL, self.is_session_process)
-            return not pids
+            return not pids and not maybe
 
         wait_until(gone, timeout=self.STOP_WAIT)
         for name in ("bus", "process"):
@@ -1226,46 +1372,62 @@ class GeckoProfileSession:
             except subprocess.TimeoutExpired:
                 continue  # kept, not reaped
             setattr(self, name, None)
+        kept = []
+        for started in self.tracked:
+            try:
+                started.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                kept.append(started)  # kept, not reaped
+        self.tracked = tuple(kept)
         return self.processes_left()
 
-    UNMOUNT_PASSES = 4  # passes over the volumes under the session's folder, while each one unmounts something
+    UNMOUNT_PASSES = 4  # passes over the volumes under the session's folder, while each one changes something
+
+    def mount_rows_under(self) -> list[tuple[int, str, str]]:
+        """The rows of the mount table (`mount_rows`) whose mount point is under the session's folder."""
+        top = str(self.tmp.resolve()) + os.sep
+        return [row for row in mount_rows() if row[1].startswith(top)]
+
+    def mount_points(self) -> list[str]:
+        """Every mount point under the session's folder, deepest first, from a new read of the mount table."""
+        return sorted({point for _id, point, _device in self.mount_rows_under()}, key=len, reverse=True)
 
     def unmount_volumes(self) -> list[str]:
         """Unmounts each file system mounted under the session's folder (the Vault volumes its profiles made), deepest
         first, found in the mount table: a volume whose `P.vault` a test renamed is still found, and nothing is walked
-        through a mount. Nothing is tried while a process of the session is left (`processes_left`, asked before each
-        attempt and before the detach), so never under an engine still on it; otherwise a plain unmount, then a lazy detach if
-        that keeps failing. The table is read again after each pass, and another pass made while the last one took a
-        mount away: one mounted over another at the same place, or one mounted meanwhile, gets its own attempt
-        (#1046 review, round 1). Returns every mount point still under the folder in the last read; a table that
-        cannot be read raises (`mount_rows`)."""
+        through a mount. Nothing is tried while a process of the session, or one that might be, is left
+        (`processes_left`, asked before each attempt and before the detach), so never under an engine still on it;
+        otherwise a plain unmount, then a lazy detach if that keeps failing. The table is read again after each pass,
+        and another pass made while the last one unmounted something or changed a row: one mounted over another at
+        the same place, or one mounted meanwhile, gets its own attempt (#1046 review, round 1). A row is its mount ID,
+        mount point and device together, and an unmount that succeeded counts by itself: the kernel gives a freed mount
+        ID, and a freed anonymous device number, to the next mount at once, so a volume mounted meanwhile can show the
+        ID of the one that went, even at the same place (#1064). Returns every mount point still under the folder in
+        the last read; a table that cannot be read raises (`mount_rows`)."""
         from nulavio_launcher.vault import storage
 
-        top = str(self.tmp.resolve()) + os.sep
-
-        def under() -> list[tuple[int, str]]:
-            return [(mount_id, point) for mount_id, point in mount_rows() if point.startswith(top)]
-
-        rows = under()
+        rows = self.mount_rows_under()
         for _ in range(self.UNMOUNT_PASSES):
             if not rows:
                 break
-            for mountpoint in sorted({point for _id, point in rows}, key=len, reverse=True):
+            unmounted = False
+            for mountpoint in sorted({point for _id, point, _device in rows}, key=len, reverse=True):
                 try:
                     storage.Container(Path(mountpoint)).unmount(lazy_after=True, unless=lambda: bool(self.processes_left()))
                 except (storage.StorageError, OSError, subprocess.SubprocessError):
                     continue  # judged below, from the mount table
-            before, rows = rows, under()
-            if not {mount_id for mount_id, _p in before} - {mount_id for mount_id, _p in rows}:
+                unmounted = True
+            before, rows = rows, self.mount_rows_under()
+            if not unmounted and not set(before) - set(rows):
                 break  # nothing went: another pass would only wait as long again
-        return sorted({point for _id, point in rows}, key=len, reverse=True)
+        return sorted({point for _id, point, _device in rows}, key=len, reverse=True)
 
 
 MOUNTINFO = Path("/proc/self/mountinfo")
 
 
-def mount_rows() -> list[tuple[int, str]]:
-    """(mount ID, mount point) of each row of the mount table, the point decoded as the Vault decodes it. Unlike the
+def mount_rows() -> list[tuple[int, str, str]]:
+    """(mount ID, mount point, device) of each row of the mount table, the point decoded as the Vault decodes it. Unlike the
     launcher's reader, which is empty when the table cannot be read, a read that fails raises here, and so does an
     empty table: a session's clean-up must not take that for "nothing mounted" and remove its folder through a live
     volume (#1046 review, round 1)."""
@@ -1275,7 +1437,7 @@ def mount_rows() -> list[tuple[int, str]]:
     for line in MOUNTINFO.read_bytes().split(b"\n"):
         fields = line.split(b" ")
         if len(fields) > 4:
-            rows.append((int(fields[0]), unescape_mount_field(fields[4])))
+            rows.append((int(fields[0]), unescape_mount_field(fields[4]), fields[2].decode(errors="replace")))
     if not rows:
         raise OSError(f"{MOUNTINFO} has no mount")
     return rows
@@ -1300,6 +1462,36 @@ def signal_checked(pids, sig: int, is_it) -> list[int]:
         finally:
             os.close(handle)
     return signalled
+
+
+def boot_ticks() -> int:
+    """Now, in the unit of a process's start time in /proc/<pid>/stat: clock ticks since boot, truncated as the kernel
+    truncates it, so a process started at or after this reads a start time at or above it."""
+    return int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK"))
+
+
+def proc_stat(pid: int) -> tuple[str, int, int] | None:
+    """(state, parent PID, start time in clock ticks since boot) of a process, from /proc/<pid>/stat, which any process
+    can read, one that is not dumpable included; None when it is gone."""
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(errors="replace")
+    except OSError:
+        return None
+    fields = text.rsplit(")", 1)[1].split()  # after the command name, which may hold spaces and parentheses
+    return fields[0], int(fields[1]), int(fields[19])
+
+
+def proc_uids(pid: int) -> tuple[int, ...] | None:
+    """The real, effective, saved and file-system uids of a process, from /proc/<pid>/status (readable as stat is);
+    None when it is gone. Not the owner of /proc/<pid>, which reads as root for a process that is not dumpable."""
+    try:
+        lines = Path(f"/proc/{pid}/status").read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        if line.startswith("Uid:"):
+            return tuple(int(value) for value in line.split()[1:])
+    return None
 
 
 def descendants(pid: int) -> list[int]:
@@ -1349,3 +1541,130 @@ def wait_until(predicate, timeout: float = 15.0, interval: float = 0.25):
             return value
         time.sleep(interval)
     return predicate()
+
+
+# A private window that the test opened itself (#873, #1364). OpenBrowserWindow's own window, by its browsing context:
+# not "the new handle", since another tab or window can open meanwhile (an extension's page, a link held for a rule).
+# Its delayed start-up has finished, so the script waits for the engine's notice of that window when it is not yet;
+# when that never comes, the script closes the window before it fails, since its id never reaches the caller.
+OPEN_PRIVATE_WINDOW = (
+    "const topic = 'browser-delayed-startup-finished'; let seen; let timer;"
+    "const win = OpenBrowserWindow({private: true});"
+    "try {"
+    " if (!win.gBrowserInit?.delayedStartupFinished) {"
+    "  const started = await Promise.race(["
+    "   new Promise(resolve => {"
+    "    seen = subject => { if (subject === win) resolve(true); }; Services.obs.addObserver(seen, topic); }),"
+    "   new Promise(resolve => { timer = setTimeout(() => resolve(false), args[0]); })]);"
+    "  if (!started) throw new Error('the private window never finished starting');"
+    " }"
+    " return String(win.browsingContext.id);"
+    "} catch (error) { win.close(); throw error; }"
+    " finally { if (seen) Services.obs.removeObserver(seen, topic); clearTimeout(timer); }"
+)
+# The window the helper opened, by its browsing context id, from any chrome window: closed when a later step fails.
+CLOSE_WINDOW = (
+    "for (const w of Services.wm.getEnumerator('navigator:browser'))"
+    " if (String(w.browsingContext.id) === arguments[0]) w.close();"
+)
+# Ready: started, on its start page, and that page done loading; a load still going could replace the test's own.
+PRIVATE_WINDOW_READY = (
+    "return Boolean(window.gBrowserInit && gBrowserInit.delayedStartupFinished)"
+    " && gBrowser.selectedBrowser.currentURI?.spec === 'about:privatebrowsing'"
+    " && !gBrowser.selectedBrowser.webProgress.isLoadingDocument;"
+)
+WINDOW_IS_PRIVATE = (
+    "return ChromeUtils.importESModule('resource://gre/modules/PrivateBrowsingUtils.sys.mjs')"
+    ".PrivateBrowsingUtils.isWindowPrivate(window);"
+)
+
+
+def _chrome_async(m: Marionette, body: str, args=()):
+    """Run `body` (an async function's body, `args` its arguments) in the chrome context: its value, or a failure."""
+    script = (
+        "const done = arguments[arguments.length - 1]; const args = Array.from(arguments).slice(0, -1);"
+        "(async () => {" + body + "})().then(v => done({ok: v ?? null}), e => done({error: e?.code ?? String(e)}));"
+    )
+    m.set_context("chrome")
+    try:
+        result = m.execute_async(script, list(args))
+    finally:
+        m.set_context("content")
+    if "error" in result:
+        raise AssertionError(result["error"])
+    return result["ok"]
+
+
+def open_private_window(m: Marionette, timeout: float = 20) -> str:
+    """Open a private window and wait until it is ready: the handle of its tab, which Marionette is then in.
+
+    Ready is what #873 found a test needs before it navigates there: the window finished its delayed start-up, its tab
+    shows about:privatebrowsing and is done loading it, and the window is private. A failure is an AssertionError (a
+    test failure), Marionette is back in the tab it was in (or, that tab gone, in a tab of another window) and the
+    window it opened is closed, so that it does not outlive the test that failed (most callers close it in a `finally`
+    they enter only once this returns). `timeout` is seconds, for each of the waits; keep it under Marionette's script
+    timeout (30 s), which the first one runs within."""
+    try:
+        start = m.send("WebDriver:GetWindowHandle")["value"]
+    except MarionetteError:
+        start = None  # the tab Marionette was in has closed; its chrome window still runs the script below
+    target = None
+    try:
+        target = _chrome_async(m, OPEN_PRIVATE_WINDOW, [int(timeout * 1000)])  # on a failure it closes its window
+        return _ready_private_window(m, target, timeout)
+    except Exception:
+        # The failure above is the one to report: neither step below may replace it.
+        if start:
+            try:
+                m.switch_to(start)
+            except (MarionetteError, OSError):  # OSError: the connection to Marionette is lost or timed out
+                start = None  # that window is gone too
+        if not start and target is not None:
+            _leave_window(m, target)  # no tab to go back to: not the one about to close, or Marionette loses its context
+        if target is not None:
+            try:
+                m.chrome(CLOSE_WINDOW, [target])
+            except (MarionetteError, OSError):
+                pass  # closed already, or Marionette was in it and lost its context
+        raise
+
+
+def _leave_window(m: Marionette, target: str) -> None:
+    """Switch to a tab of any window but the one whose browsing context id is `target`, if one still answers."""
+    try:
+        for handle in m.window_handles():
+            try:
+                m.switch_to(handle)
+                if not m.chrome("return String(window.browsingContext.id) === arguments[0];", [target]):
+                    return
+            except MarionetteError:
+                continue  # a tab that closed meanwhile
+    except (MarionetteError, OSError):
+        pass
+
+
+def _ready_private_window(m: Marionette, target: str, timeout: float) -> str:
+    def find_window():
+        for handle in m.window_handles():
+            try:
+                m.switch_to(handle)
+                if m.chrome("return String(window.browsingContext.id) === arguments[0];", [target]):
+                    return handle
+            except MarionetteError as error:
+                if "no such window" not in str(error):  # a tab that closed meanwhile
+                    raise
+        return None
+
+    private = wait_until(find_window, timeout)
+    if not private:
+        raise AssertionError(f"no handle for the private window {target}")
+    m.switch_to(private)
+    if not wait_until(lambda: m.chrome(PRIVATE_WINDOW_READY), timeout):
+        raise AssertionError("the private window never started")
+    if not m.chrome(WINDOW_IS_PRIVATE):
+        raise AssertionError("the window opened is not private")
+    # The handle is the window's tab on its start page, not another tab in it.
+    url = m.current_url()
+    if url != "about:privatebrowsing":
+        raise AssertionError(f"the private window's tab shows {url!r}, not 'about:privatebrowsing'")
+    return private

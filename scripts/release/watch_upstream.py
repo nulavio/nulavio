@@ -68,9 +68,10 @@ HOSTS = frozenset({"product-details.mozilla.org", "archive.mozilla.org", "api.gi
 ADVISORIES = "https://www.mozilla.org/security/advisories/"
 SLA_HOURS = 72  # the policy deadline, for every release
 URGENT_TARGET_HOURS = 24  # the target for urgent releases (the policy's former "stretch")
-RELEASE_RE = re.compile(r"^\d+\.0(\.\d+)?$")  # Release channel only: ESR dot lines share majors (153.1.0)
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+# "\Z", not "$", in these three: "$" also matches before a final line feed (#1117)
+RELEASE_RE = re.compile(r"^\d+\.0(\.\d+)?\Z")  # Release channel only: ESR dot lines share majors (153.1.0)
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 MAX_VERIFY = 4  # newest targets whose signature is checked per run
 MAX_CLOCKS = 6  # shipped targets whose publication time is looked up per run
 MAX_ADVISORY_FILES = 80
@@ -111,7 +112,7 @@ def release_history(history: dict) -> dict[str, str]:
     return {
         version: day
         for version, day in history.items()
-        if isinstance(version, str) and isinstance(day, str) and RELEASE_RE.match(version) and DATE_RE.match(day)
+        if isinstance(version, str) and isinstance(day, str) and RELEASE_RE.fullmatch(version) and DATE_RE.fullmatch(day)
     }
 
 
@@ -151,7 +152,7 @@ def describe(result: dict) -> str:
 def next_candidates(pinned: str, latest: str | None) -> list[str]:
     """Versions Mozilla may stage next. Android takes dot numbers desktop skips, so look up to three ahead."""
     base = pinned
-    if latest and RELEASE_RE.match(latest) and version_key(latest) > version_key(base):
+    if latest and RELEASE_RE.fullmatch(latest) and version_key(latest) > version_key(base):
         base = latest
     parts = version_key(base)
     major, patch = parts[0], parts[2] if len(parts) == 3 else 0
@@ -265,7 +266,7 @@ class Network:
         return self._json(PRODUCT + name, limit=1 << 20)
 
     def staged(self, version: str) -> bool:
-        if not RELEASE_RE.match(version):
+        if not RELEASE_RE.fullmatch(version):
             raise ValueError(version)
         code, _ = self.request(ARCHIVE.format(version=version), method="HEAD")
         if code not in (200, 404):
@@ -273,7 +274,7 @@ class Network:
         return code == 200
 
     def verify(self, version: str) -> tuple[str, str]:
-        if not RELEASE_RE.match(version):
+        if not RELEASE_RE.fullmatch(version):
             raise ValueError(version)
         return _verify_signed(version)
 
@@ -301,7 +302,7 @@ class Network:
         return data.decode("utf-8")
 
     def release_commits(self, kind: str, day: str) -> list:
-        if kind not in ("major", "stability") or not DATE_RE.match(day):
+        if kind not in ("major", "stability") or not DATE_RE.fullmatch(day):
             raise ValueError(f"{kind} {day}")
         query = urllib.parse.urlencode(
             {
@@ -464,11 +465,11 @@ def _verify_into(src, version: str, record: dict, *, cache: dict | None = None, 
     key = f"{version}:{phase}"
     hit = entries.get(key)
     usable = (
-        _fresh(hit, "checked_at", now) and isinstance(hit.get("source_sha256"), str) and SHA256_RE.match(hit["source_sha256"])
+        _fresh(hit, "checked_at", now) and isinstance(hit.get("source_sha256"), str) and SHA256_RE.fullmatch(hit["source_sha256"])
     )
     try:
         digest, subkey = (hit["source_sha256"], hit.get("signing_subkey")) if usable else src.verify(version)
-        if not isinstance(digest, str) or not SHA256_RE.match(digest):
+        if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
             raise VerificationFailed(f"unexpected digest {digest!r}")
     except VerificationFailed as exc:
         entries.pop(key, None)
@@ -482,7 +483,7 @@ def _verify_into(src, version: str, record: dict, *, cache: dict | None = None, 
 
 def check(*, pinned: str, pinned_sha256: str | None, src, now: _dt.datetime, verify: bool, cache: dict | None = None) -> dict:
     """The schema-2 report (fields: docs/architecture/update-policy.md)."""
-    if not RELEASE_RE.match(pinned):
+    if not RELEASE_RE.fullmatch(pinned):
         raise ValueError(f"engine.json 'firefox' must be a Release version such as 158.0.1, not {pinned!r}")
     errors: list[str] = []
     try:
@@ -496,10 +497,10 @@ def check(*, pinned: str, pinned_sha256: str | None, src, now: _dt.datetime, ver
     if not history:
         raise DataUnavailable("Mozilla's release history is empty")
     latest = versions_doc.get("LATEST_FIREFOX_VERSION") if isinstance(versions_doc, dict) else None
-    latest = latest if isinstance(latest, str) and RELEASE_RE.match(latest) else None
+    latest = latest if isinstance(latest, str) and RELEASE_RE.fullmatch(latest) else None
     if latest and latest not in history and version_key(latest) > version_key(pinned):
         day = versions_doc.get("LAST_RELEASE_DATE")
-        history[latest] = day if isinstance(day, str) and DATE_RE.match(day) else now.date().isoformat()
+        history[latest] = day if isinstance(day, str) and DATE_RE.fullmatch(day) else now.date().isoformat()
         errors.append(f"{latest} is the latest release but missing from the history; dated {history[latest]}")
 
     pinned_record: dict = {"firefox": pinned, "source_sha256": pinned_sha256, "verified": None}
@@ -703,7 +704,7 @@ def markdown(report: dict) -> str:
             "|---|---|---|---|---|---|---|",
         ]
         for target in report["targets"]:
-            advisories = ", ".join(f"[{a['id']}]({a['url']})" for a in target["advisories"] if mfsa.ID_RE.match(a["id"]))
+            advisories = ", ".join(f"[{a['id']}]({a['url']})" for a in target["advisories"] if mfsa.ID_RE.fullmatch(a["id"]))
             cells = [
                 plain(target["version"]),
                 plain(target["phase"]),
@@ -726,7 +727,7 @@ def markdown(report: dict) -> str:
 def load_engine(path: Path) -> tuple[str, str | None]:
     engine = json.loads(path.read_text(encoding="utf-8"))
     digest = engine.get("source_sha256")
-    if digest is not None and not (isinstance(digest, str) and SHA256_RE.match(digest)):
+    if digest is not None and not (isinstance(digest, str) and SHA256_RE.fullmatch(digest)):
         raise ValueError("engine.json source_sha256 must be 64 lowercase hex digits")
     return engine["firefox"], digest
 

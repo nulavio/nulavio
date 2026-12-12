@@ -67,14 +67,14 @@ sudo dnf install nulavio</code></pre></div>
 <!--apt:on-->
 <h3 id="install-ubuntu-h">Ubuntu</h3>
 <p class="prose">Download the Nulavio repository file, check it, install it and install the package. Paste the whole block into bash, Ubuntu's default shell; in another shell, such as fish, run <code translate="no">bash</code> first:</p>
-<div class="pre-scroll" role="region" aria-label="Install commands for Ubuntu" tabindex="0"><pre translate="no"><code>(d=$(mktemp -d) &amp;&amp; cd "$d" &amp;&amp;
-  curl -fsSLO --proto '=https' {{sources_file}} &amp;&amp;
+<div class="pre-scroll" role="region" aria-label="Install commands for Ubuntu" tabindex="0"><pre translate="no"><code>(d=$(mktemp -d -p /tmp) &amp;&amp; trap 'rm -rf -- "$d"' EXIT &amp;&amp; cd -- "$d" &amp;&amp;
+  curl -q -fsSLO --proto '=https' {{sources_file}} &amp;&amp;
   echo '{{sources_sha256}}  nulavio.sources' | sha256sum --check &amp;&amp;
   sudo install -m 0644 nulavio.sources /etc/apt/sources.list.d/ &amp;&amp;
   { sudo apt-get update || true; } &amp;&amp;
   sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/nulavio.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o APT::Update::Error-Mode=any update &amp;&amp;
   sudo apt install nulavio)</code></pre></div>
-<p class="prose">The steps run in a subshell, so your terminal stays where it was. They run in a new folder only your account can open (<code translate="no">mktemp -d</code>; they stop if it cannot be made), so no other account can swap the file between the check and the install. <code translate="no">sha256sum --check</code> stops them unless the file has exactly this SHA-256:</p>
+<p class="prose">The steps run in a subshell, so your terminal stays where it was. They run in a new folder only your account can open, made in <code translate="no">/tmp</code> whatever <code translate="no">TMPDIR</code> says (<code translate="no">mktemp -d -p /tmp</code>; they stop if it cannot be made), so no other account can swap the file between the check and the install: a <code translate="no">TMPDIR</code> other accounts can write without the sticky bit, or a relative one that <code translate="no">cd</code> would look up in <code translate="no">CDPATH</code>, could let one. The folder is removed when the steps end, whether they finish or stop (the <code translate="no">trap</code>). <code translate="no">curl -q</code> leaves out your curl settings (<code translate="no">~/.curlrc</code>), so one such as <code translate="no">output-dir</code> cannot send the file elsewhere. <code translate="no">sha256sum --check</code> stops them unless the file has exactly this SHA-256:</p>
 <p class="prose"><code class="mono" translate="no">{{sources_sha256}}</code></p>
 <p class="prose">The first <code translate="no">apt-get update</code> then refreshes every repository, so that apt knows the packages Nulavio needs and recommends as they are now (gocryptfs for encrypted profiles, the system's codec library for media): from lists that are out of date, apt may not find or download one of them, and it leaves out without an error a recommended package they do not name. <code translate="no">|| true</code> lets the steps go on when a repository fails, such as another one whose signing key expired; apt still prints which one failed. The second <code translate="no">apt-get update</code> refreshes Nulavio's repository only, and strictly: <code translate="no">sourcelist</code> names its file and <code translate="no">sourceparts=-</code> leaves the others out, <code translate="no">List-Cleanup=0</code> keeps the lists the first one fetched for the others, and <code translate="no">Error-Mode=any</code> stops the steps when Nulavio's index cannot be fetched, instead of installing from the list apt had before.</p>
 <p class="prose">The file carries the public key above, and apt accepts from Nulavio's repository only what that key signed; like any apt source, though, another repository you added that offers a newer <code translate="no">nulavio</code> would win. The package brings an AppArmor profile that lets the browser isolate its tabs, as Ubuntu does for Firefox.</p>
@@ -105,9 +105,9 @@ sudo dnf install nulavio</code></pre></div>
 <h2 id="verify-h">Check a manual download</h2>
 <p class="prose">The same packages, with a <code translate="no">SHA256SUMS</code> list signed by the key above, the SBOM and the build manifest, are on the release page on GitHub: <code translate="no">github.com/nulavio/nulavio/releases</code>. The key that comes with them counts only if its fingerprint is the one shown above: the commands before <code translate="no">gpg --import</code> check that, and stop everything if the key file holds another key, or more than one, or if gpg cannot read it, before anything reaches your GnuPG keyring. The commands run in sequence and stop at the first one that fails.</p>
 <div class="pre-scroll" role="region" aria-label="Verification commands" tabindex="0"><pre translate="no"><code>gpg --show-keys --with-fingerprint nulavio-packages.asc &amp;&amp;
-  gpg --show-keys --with-colons nulavio-packages.asc | awk -F: '$1 == "pub" || $1 == "sec" {n++}
+  sh -c 'gpg --show-keys --with-colons nulavio-packages.asc &amp;&amp; echo end' | awk -F: '$1 == "pub" || $1 == "sec" {n++}
     $1 == "fpr" &amp;&amp; last == "pub" {f = $10} {last = $1}
-    END {if (n == 1 &amp;&amp; f == "{{key_fpr_plain}}") exit 0
+    END {if (last == "end" &amp;&amp; n == 1 &amp;&amp; f == "{{key_fpr_plain}}") exit 0
     exit 1}' &amp;&amp;
   gpg --import nulavio-packages.asc &amp;&amp;
   gpg --status-file SHA256SUMS.status --verify SHA256SUMS.asc SHA256SUMS &amp;&amp;

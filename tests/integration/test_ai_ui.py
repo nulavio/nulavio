@@ -32,7 +32,7 @@ class Approve(registry.Approver):
         self.answer = answer
         self.asked = 0
 
-    def ask(self, agent, capability, target, place="", cancel=None):
+    def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
         self.asked += 1
         return self.answer
 

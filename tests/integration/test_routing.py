@@ -569,6 +569,58 @@ class RoutingTest(unittest.TestCase):
         self.assertFalse(shown, "a tab the person moved was credited to the rule")
         self.assertEqual(self.hits("/page/moved-to-rule"), 1, "the moved tab was requested more than once")
 
+    def test_06d_a_routed_link_before_the_windows_start_up_is_not_replaced_by_its_first_page(self):
+        """#1377: a routed link that the remote service delivers while the window that gets it has not finished its
+        delayed start-up (a profile's engine that another launch started, test_profiles.py test_07b). The engine opened
+        it at once as a new selected tab, and that start-up then loaded the window's first page into that tab: the
+        window was left with ['about:blank', <first page>] and the link was lost. Delivered here at a fixed point: the
+        new window's "browser-window-before-show", when the engine already tracks it as its top window and its delayed
+        start-up has not begun. The command line goes through Nulavio's handler and then the browser's, in the order
+        the engine's command-line runner calls them."""
+        url = self.local("/page/before-start-up")
+        deliver = (
+            "const tracker = ChromeUtils.importESModule('resource:///modules/BrowserWindowTracker.sys.mjs')"
+            ".BrowserWindowTracker;"
+            "let win = null;"
+            "const seen = {};"
+            "const delivered = new Promise((resolve, reject) => {"
+            "  const onShow = subject => {"
+            "    if (subject !== win) { return; }"
+            "    Services.obs.removeObserver(onShow, 'browser-window-before-show');"
+            "    try {"
+            "      seen.top = tracker.getTopWindow({private: false}) === subject;"
+            "      seen.started = subject.gBrowserInit.delayedStartupFinished;"
+            "      const cmdLine = Cu.createCommandLine(args[0], null, Ci.nsICommandLine.STATE_REMOTE_AUTO);"
+            "      for (const contract of ['@nulavio.net/routing-command-line-handler;1', '@mozilla.org/browser/clh;1',"
+            "                              '@mozilla.org/browser/final-clh;1']) {"
+            "        Cc[contract].getService(Ci.nsICommandLineHandler).handle(cmdLine);"
+            "      }"
+            "      resolve();"
+            "    } catch (e) { reject(e); }"
+            "  };"
+            "  Services.obs.addObserver(onShow, 'browser-window-before-show');"
+            "});"
+            "win = OpenBrowserWindow();"
+            "window.nulavioTest1377 = win;"
+            "await delivered;"
+            "await win.delayedStartupPromise;"
+            "return seen;"
+        )
+        tabs = "return window.nulavioTest1377.gBrowser.browsers.map(b => b.currentURI.spec);"
+        try:
+            seen = self.call(deliver, ["--nulavio-routed", "--nulavio-route-by", "explicit", "-new-tab", url])
+            # The order this test is about: the window is the engine's top window, its delayed start-up not done.
+            self.assertEqual(seen, {"top": True, "started": False}, "not delivered before the window's delayed start-up")
+
+            def settled() -> bool:  # the window's first page in its first tab, the link in a tab of its own
+                now = self.m.chrome(tabs)
+                return len(now) == 2 and now[0] not in ("about:blank", url) and now[1] == url
+
+            self.assertTrue(harness.wait_until(settled, timeout=30), self.m.chrome(tabs))
+            self.assertEqual(self.hits("/page/before-start-up"), 1, "the link was requested more than once")
+        finally:
+            self.m.chrome("window.nulavioTest1377?.close(); delete window.nulavioTest1377;")
+
     def test_07_routing_off_opens_links_where_they_arrive(self):
         self.call("await R.setEnabled(false);")
         try:
@@ -767,14 +819,9 @@ class RoutingTest(unittest.TestCase):
     def test_14b_link_menu_comes_back_after_a_private_window(self):
         # Hidden in a private window. The engine leaves hidden items out of onShown's
         # menuIds, so the item once stayed hidden in every window after that.
-        handles = set(self.m.window_handles())
         main = self.m.send("WebDriver:GetWindowHandle")["value"]
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - handles, timeout=20))
-        private = (set(self.m.window_handles()) - handles).pop()
-        self.m.switch_to(private)
+        harness.open_private_window(self.m)  # ready before the navigation below (#1364, #1418)
         try:
-            harness.wait_until(lambda: self.m.current_url() == "about:privatebrowsing", timeout=20)
             self.m.navigate(self.server.url("/links"))
             self.m.context_click("#go")
             self.assertTrue(harness.wait_until(self.m.menu_open))
@@ -793,8 +840,9 @@ class RoutingTest(unittest.TestCase):
     def test_14c_link_menu_says_why_it_opened_nothing(self):
         """#1067: a refusal of "Open link in profile" other than `locked` was only logged, and the click did nothing.
         A file at a closed profile's staging path (`P.plaintext-migrating`, #1032) makes openIn refuse it, without the
-        Vault helper ("migrating"): the window says so, in a bar with the pages' own message, and nothing is started or
-        requested. The profile is made here (Bancos is gone since test_08) and removed afterwards."""
+        Vault helper ("staging-refused" since #1186, "migrating" before): the window says so, in a bar with the pages'
+        own message, and nothing is started or requested. The profile is made here (Bancos is gone since test_08) and
+        removed afterwards."""
         stopped = self.call("return P.create({templateId: 'work', name: 'Parado'});")
 
         def remove_profile() -> None:
@@ -823,7 +871,7 @@ class RoutingTest(unittest.TestCase):
         self.assertIsNone(self.m.chrome(f"return {bar};"))
         self.open_from_link_menu("Parado")
         expected = self.m.chrome(
-            "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.localizeMessage('err_migrating');"
+            "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.localizeMessage('err_staging_refused');"
         )
         self.assertTrue(expected)
         label = harness.wait_until(
@@ -998,15 +1046,9 @@ class RoutingTest(unittest.TestCase):
         self.stayed_here("m5-twice-2")
 
     def test_20_private_windows_never_route(self):
-        handles = set(self.m.window_handles())
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - handles, timeout=20))
-        private = (set(self.m.window_handles()) - handles).pop()
         main = self.m.send("WebDriver:GetWindowHandle")["value"]
-        self.m.switch_to(private)
-        # Let the new window finish its own first page before navigating it.
-        harness.wait_until(lambda: self.m.current_url() == "about:privatebrowsing", timeout=20)
-        time.sleep(1)
+        # The new window has finished its own first page once this returns, before the navigation below (#1418).
+        private = harness.open_private_window(self.m)
         try:
             self.open_m5()
             self.m.execute("document.getElementById('link').href += '-private';")

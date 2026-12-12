@@ -81,6 +81,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   ExtensionStorageIDB: "resource://gre/modules/ExtensionStorageIDB.sys.mjs",
   NetUtil: "resource://gre/modules/NetUtil.sys.mjs",
   NulavioGuard: "resource://builtin-addons/nulavio-shell/modules/NulavioGuard.sys.mjs",
+  NulavioAI: "resource://builtin-addons/nulavio-shell/modules/NulavioAI.sys.mjs",
   NulavioLayout: "resource://builtin-addons/nulavio-shell/modules/NulavioLayout.sys.mjs",
 });
 
@@ -121,6 +122,39 @@ function ublockReady(policy) {
     return action ? filterReady(action.getContextData(null)) : false;
   } catch (e) {
     console.error("Nulavio Privacy: uBlock Origin's toolbar button could not be read", e);
+    return null;
+  }
+}
+
+/**
+ * Whether the running uBlock Origin runs in private windows too (#1275): "policy" when the engine granted it from the
+ * build's policy (`private_browsing` in its ExtensionSettings entry, scripts/build/make_distribution.py), which the
+ * Add-ons page then offers no switch for, so it can only be turned off everywhere (read in the Firefox 161.0 source:
+ * XPIDatabase.sys.mjs, permissions()); "person" when it was allowed there by hand; false when it does not.
+ */
+function ublockPrivate(policy) {
+  try {
+    if (!policy.privateBrowsingAllowed) {
+      return false;
+    }
+    const settings = Services.policies?.getExtensionSettings(UBLOCK) ?? {};
+    return "private_browsing" in settings ? "policy" : "person";
+  } catch (e) {
+    console.error("Nulavio Privacy: uBlock Origin's private-window permission could not be read", e);
+    return null;
+  }
+}
+
+/**
+ * Whether the build's policy sets `private_browsing` for uBlock Origin (#1275), read from its ExtensionSettings entry,
+ * which is there before the policy has installed it (the policy store, not the add-on: EnterprisePoliciesParent's
+ * getExtensionSettings, read in the Firefox 159.0 source). The first run keeps the room of the line that says it from
+ * its first frame, so that the line comes in place. null when the policies cannot be read.
+ */
+function ublockPrivateByPolicy() {
+  try {
+    return Services.policies?.getExtensionSettings(UBLOCK)?.private_browsing === true;
+  } catch {
     return null;
   }
 }
@@ -172,9 +206,11 @@ export const DNS_PROVIDERS = Object.freeze([
   Object.freeze({ id: "mullvad", uri: "https://dns.mullvad.net/dns-query" }),
 ]);
 export const PREF_DNS_CHOSEN = "nulavio.dns.chosen";
-/* The new tab's first run (audit 2026-11 FR-01): the steps answered or skipped, comma-separated. */
+/* The new tab's first run (audit 2026-11 FR-01): the steps answered or skipped, comma-separated. "filter-private" is
+   not a question: it is recorded once the line that uBlock Origin runs in private windows too has been on screen
+   (#1369), and until then the normal new tab says it as well (firstRun().privateUntold). */
 export const PREF_FIRSTRUN = "nulavio.firstrun.done";
-export const FIRSTRUN_STEPS = Object.freeze(["welcome", "layout", "dns", "passwords", "default-browser", "updates", "profile", "finished"]);
+export const FIRSTRUN_STEPS = Object.freeze(["welcome", "layout", "dns", "passwords", "default-browser", "updates", "profile", "finished", "filter-private"]);
 // NulavioLayout.PREF_SHELL_START: set once, for a genuinely new profile (the layout adoption's rule).
 const PREF_NEW_PROFILE = "nulavio.startpage.shellFirstTab";
 const MODE = { system: Ci.nsIDNSService.MODE_TRROFF, fallback: Ci.nsIDNSService.MODE_TRRFIRST, strict: Ci.nsIDNSService.MODE_TRRONLY };
@@ -281,13 +317,17 @@ class Privacy {
   /**
    * The first-run sequence: only in a genuinely new profile, never in an AI Workspace or a temporary
    * profile (the page itself skips private windows); `done` lists the steps answered or skipped.
+   * `privateUntold`: in such a profile, the line that uBlock Origin runs in private windows too has not been on screen
+   * yet, so the normal new tab says it after the first run, whichever way the person left it (#1369).
    */
   firstRun() {
     const done = Services.prefs.getStringPref(PREF_FIRSTRUN, "").split(",").filter(step => FIRSTRUN_STEPS.includes(step));
-    const nonInteractive = Boolean(Services.prefs.getStringPref("nulavio.ai.workspace", ""))
+    // An agent's window by NulavioAI's test of the mark, never the pref alone: a killed bridge leaves it behind (#827).
+    const nonInteractive = Boolean(lazy.NulavioAI.workspaceAgentNow())
       || Services.prefs.getBoolPref("nulavio.profile.temporary", false);
-    const active = Services.prefs.getBoolPref(PREF_NEW_PROFILE, false) && !nonInteractive && !done.includes("finished");
-    return { active, done };
+    const ownNew = Services.prefs.getBoolPref(PREF_NEW_PROFILE, false) && !nonInteractive;
+    const active = ownNew && !done.includes("finished");
+    return { active, done, privateUntold: ownNew && !done.includes("filter-private") };
   }
 
   /** Record first-run steps as answered (or skipped): a step answered is never asked again. */
@@ -364,12 +404,20 @@ class Privacy {
 
   /**
    * uBlock Origin's own state, as the add-on manager reports it, and `ready`: whether it filters yet (filterReady),
-   * or null when its toolbar button cannot be read (the engine's browserAction API is not there).
+   * or null when its toolbar button cannot be read (the engine's browserAction API is not there), and `private`:
+   * whether it runs in private windows too, and by whose choice (ublockPrivate), and `privateByPolicy`: whether the
+   * build's policy grants it that, also before it is installed (ublockPrivateByPolicy).
    */
   filter() {
     const policy = WebExtensionPolicy.getByID(UBLOCK);
     const active = Boolean(policy?.active);
-    return { installed: Boolean(policy), active, ready: active ? ublockReady(policy) : false };
+    return {
+      installed: Boolean(policy),
+      active,
+      ready: active ? ublockReady(policy) : false,
+      private: active ? ublockPrivate(policy) : false,
+      privateByPolicy: ublockPrivateByPolicy(),
+    };
   }
 
   /**

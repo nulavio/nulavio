@@ -102,15 +102,15 @@ class LayoutPresetsTest(unittest.TestCase):
             [preset],
         )
 
-    def open_secondary_window(self, private=False):
-        options = "{private:true}" if private else ""
+    def open_secondary_window(self):
+        """An ordinary second window; a private one is harness.open_private_window's (#1418)."""
         result = chrome_async(
             self.m,
-            f"""
-          const w=OpenBrowserWindow({options});
-          await new Promise(resolve=>{{const obs=subject=>{{if(subject===w) {{
+            """
+          const w=OpenBrowserWindow();
+          await new Promise(resolve=>{const obs=subject=>{if(subject===w) {
             Services.obs.removeObserver(obs,'browser-delayed-startup-finished');resolve();
-          }}}};Services.obs.addObserver(obs,'browser-delayed-startup-finished');}});
+          }};Services.obs.addObserver(obs,'browser-delayed-startup-finished');});
           return String(w.browsingContext.id);
         """,
         )
@@ -689,7 +689,7 @@ class LayoutPresetsTest(unittest.TestCase):
         # window loading newtab must report choicePending=false and hide #layout-choice.
         self.assertTrue(self.state()["choicePending"])
         first = self.m.send("WebDriver:GetWindowHandle")["value"]
-        _, _ = self.open_secondary_window(private=True)
+        harness.open_private_window(self.m)  # ready and private, Marionette in its tab (#1364, #1418)
         self.assertTrue(self.m.chrome("return PrivateBrowsingUtils.isWindowPrivate(window);"))
         self.assertFalse(self.state()["choicePending"])
         self.newtab()

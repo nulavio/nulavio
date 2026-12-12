@@ -105,7 +105,8 @@ def said_active(c: dict, line: object) -> str:
     """The words of the stderr line of test_first_start_filter.py for one "active" of `line_vs_toolbar` (`c`, the
     top level or `last`), `line` being the tab's placed line trace: a line that never said "active", or could not be
     read or placed, says so rather than "said 'active'", with the own icon of the last start, which main printed as
-    "toolbar" (OpenCodeReview round 3 on #1008)."""
+    "toolbar" (OpenCodeReview round 3 on #1008); one whose start never showed the own icon says that, not "None the
+    own icon" (#913)."""
     toolbar = (
         ""
         if c["start"] is None
@@ -122,6 +123,11 @@ def said_active(c: dict, line: object) -> str:
     if c["start"] is None:
         return f"said 'active' with no start to set it against (line {c['line_active_at']})"
     same = {True: "same start", False: "different starts", None: "maybe different starts"}[c["same_start"]]
+    if c["own_icon_at"] is None:
+        # The Shell said "active" on the add-on manager's word (the button could not be read), and that start's trace
+        # never showed the own icon: nothing to set the line against (OpenCodeReview round 3 on #1008, #913).
+        return (f"said 'active' with no own icon seen in start {c['start']} (line {c['line_active_at']};"
+                f" running then {c['running']}, {same})")  # fmt: skip
     return (f"said 'active' {c['line_active_is']} the own icon of start {c['start']} (line {c['line_active_at']},"
             f" toolbar {c['own_icon_at']}; running then {c['running']}, {same})")  # fmt: skip
 

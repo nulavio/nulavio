@@ -115,6 +115,13 @@
       "message": "HTTPS-Only Mode is off for this profile."
     },
     {
+      "pref": "security.ssl.treat_unsafe_negotiation_as_broken",
+      "op": "eq",
+      "value": false,
+      "severity": "info",
+      "message": "Connections without secure TLS renegotiation are shown as secure."
+    },
+    {
       "pref": "browser.contentblocking.category",
       "op": "ne",
       "value": "strict",

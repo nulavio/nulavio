@@ -148,6 +148,16 @@ function storedPath(rule) {
   return typeof path === "string" && path.startsWith("/") && path.length <= 4096 && !path.includes("\0") ? path : undefined;
 }
 
+/**
+ * Whether a rule's destination is the profile with this id and directory (#1105): the same id at another directory is
+ * a new profile that took a deleted destination's id, not the rule's. A rule stored without a path (before #1105, or
+ * by an older Nulavio in the group) names the profile with the id, as before; so does a caller that gives no directory.
+ */
+export function namesProfile(rule, profileId, profilePath = null) {
+  const bound = rule.profilePath ?? null;
+  return rule.profileId === profileId && (bound === null || profilePath === null || bound === profilePath);
+}
+
 /** Rules from the stored JSON; malformed entries are dropped, never guessed. */
 export function parseRules(text) {
   let list;
@@ -190,6 +200,8 @@ function stay(reason, rule = null) {
  * @param {Array} input.rules - parseRules() output.
  * @param {boolean} [input.enabled=true]
  * @param {?number} [input.currentProfileId] - This instance's profile, when known.
+ * @param {?string} [input.currentProfilePath] - Its directory, when known: a rule made for a deleted profile whose id
+ *   this one got is not "already here" (#1128). Without it, a rule's id alone is compared, as before #1105.
  * @param {boolean} [input.isPrivate=false] - Private windows never switch (M4a).
  * @param {?number} [input.explicitProfileId] - The user's explicit choice for this navigation.
  * @param {?number} [input.fallbackProfileId] - UX6: where a link from another app with no rule goes
@@ -202,6 +214,7 @@ export function decide({
   rules,
   enabled = true,
   currentProfileId = null,
+  currentProfilePath = null,
   isPrivate = false,
   explicitProfileId = null,
   fallbackProfileId = null,
@@ -246,9 +259,11 @@ export function decide({
   if (rule.action === "stay") {
     return stay("rule", rule);
   }
-  if (rule.profileId === currentProfileId) {
+  if (namesProfile(rule, currentProfileId, currentProfilePath)) {
     return stay("already-here", rule);
   }
+  // A rule for this profile's id at another directory was made for a deleted profile: it goes to the hand-off, which
+  // holds its link as missing, as in every other profile (#1128).
   // profilePath: the destination's directory the rule was made for (null for a rule stored before #1105).
   return { action: rule.action, profileId: rule.profileId, ruleId: rule.id, reason: rule.match, profilePath: rule.profilePath ?? null };
 }

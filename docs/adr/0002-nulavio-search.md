@@ -48,6 +48,10 @@ browser.nulavioSearch (experiment API, built-in Shell only; logic in browser/she
   state() -> {engines: [{id, name, alias, aliases, kind, provider, host, isDefault, isDefaultPrivate,
                          canSuggest, suggestHost, suggestOptIn, removable}],
               suggestions, suggestionsPrivate, separatePrivateDefault, providers}
+  search({id, host, text})                   // #934: the new tab's search, in the calling page's tab, with the default
+                                             // engine (the private one in a private window) only while it is still
+                                             // `id` at `host`, as the page showed it; else "search-engine-changed"
+                                             // and nothing is sent
   addProvider(<a key of PROVIDERS: "brave", "duckduckgo", "ecosia", "kagi", "mojeek", "qwant", "startpage">) -> id
   addSearxng({url, alias?}) -> id            // https base URL of an instance the user names
   addCustom({name, url, alias?, suggestUrl?}) -> id

@@ -98,7 +98,7 @@ nulavio-here-plain =
     .description = Sem senha. O Nulavio não criptografa os dados deste perfil.
 nulavio-here-protected =
     .label = { $name }
-    .description = Protegido e desbloqueado. Fica criptografado no disco enquanto está bloqueado.
+    .description = Protegido e desbloqueado. Os arquivos dele ficam criptografados no disco enquanto ele está bloqueado.
 nulavio-here-temporary =
     .label = { $name }
     .description = Temporário. Apagado ao fechar.
@@ -132,7 +132,7 @@ nulavio-profile-unlocked =
         }
 nulavio-profile-locked =
     .label = { $name }
-    .description = Protegido e bloqueado: criptografado no disco.
+    .description = Protegido e bloqueado: os arquivos dele estão criptografados no disco.
 nulavio-profile-unknown =
     .label = { $name }
     .description = Não foi possível ler a proteção deste perfil.
@@ -141,10 +141,13 @@ nulavio-profile-temporary =
     .description = Temporário. Apagado ao fechar.
 nulavio-profiles-group =
     .label = Seus perfis
-    .description = Cada perfil guarda seus próprios logins, histórico e extensões. Um perfil protegido fica criptografado no disco enquanto está bloqueado.
+    .description = Cada perfil guarda seus próprios logins, histórico e extensões. Os arquivos de um perfil protegido ficam criptografados no disco enquanto ele está bloqueado.
 nulavio-routing-group =
     .label = Qual site abre em qual perfil
-    .description = Links de outros aplicativos e endereços digitados seguem estas regras e abrem direto no perfil certo, antes de qualquer carregamento. As regras ficam neste computador e só você as cria. Uma janela de login fica com o site que a abriu: com uma conta guardada num perfil (o Google, por exemplo), "Entrar com" essa conta num site de outro perfil pede um login lá também, e uma regra para o site de um buscador também manda para lá as pesquisas feitas com ele em outro perfil.
+    .description = Links de outros aplicativos e endereços digitados seguem estas regras antes de carregar. Só você cria as regras, e elas ficam neste computador. Uma regra para um buscador também encaminha as pesquisas feitas com ele em outro perfil.
+nulavio-google-sign-in =
+    .label = Serviços do Google em que você faz login
+    .description = O Google vê sua conta, o que você faz no serviço, seu endereço IP e detalhes como o idioma do navegador. Um perfil só para o Google mantém os cookies do Google separados dos outros perfis. A janela de login fica com o site que a abriu. Por isso, para usar “Entrar com o Google” em outro perfil, você precisa fazer login nele também. Se a conexão passar pela sua VPN, o Google vê o IP da VPN. Se você usa outro provedor para uma tarefa, como a pesquisa, ela fica fora da sua conta do Google. Os dados já associados à sua conta continuam lá.
 
 ## Privacidade e segurança
 

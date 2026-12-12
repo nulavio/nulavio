@@ -8,6 +8,9 @@ its own: a `shutil.which("gpg")` of a module's own ignores the knob and would sk
 What this cannot see: a test that reaches gpg without looking it up first (a script it runs, a mixin's helper) and has
 no gate at all. It would fail where gpg is missing, not skip, which is the safe side; the per-file counts below keep the
 gates of #1126 from being dropped.
+
+A GnuPG home's folder comes from gpg_tool.gnupg_base() or short_tempdir() (#1134), so that gpg-agent's socket path fits
+under a long TMPDIR: GnupgFolderTest models one, and counts those calls in the files that make a home.
 """
 
 from __future__ import annotations
@@ -36,6 +39,9 @@ UNDECLARED = {
     # Its class cleanup runs gpgconf only to stop an agent, passing over a gpgconf that is missing or cannot run; the
     # gpg-agent case that needs gpgconf asks for it with require(self, *AGENT_TOOLS).
     ("test_release_package_manager_logs.py", "SignRepoTest"): {"gpgconf"},
+    # Its trace tests write gpg's argument list into a sys.audit("subprocess.Popen", ...) event to check how the
+    # trace reads it (#803); no GnuPG tool is started.
+    ("test_site.py", "SiteWorkflowTest"): {"gpg"},
 }
 
 
@@ -240,6 +246,119 @@ class NoUnitTestGatesOnGpgByItselfTest(unittest.TestCase):
             "class Other(unittest.TestCase):\n    def test(self):\n        subprocess.run(['git', 'gpgconf'])\n"
         )
         self.assertEqual(undeclared(source), {"Short": {"gpgconf", "gpgv"}, "Ungated": {"gpg"}})
+
+
+# #1134: the unit test files that make a GnuPG home, or run code that makes one through `tempfile`, and how many of
+# those folders each takes from gnupg_base() or short_tempdir().
+GNUPG_FOLDERS = {
+    "test_signatures.py": 3,
+    "test_openpgp_sign.py": 1,
+    "test_kms_import_key.py": 1,
+    "test_release_manifest.py": 2,
+    "test_site.py": 1,
+    "test_release_script_protections.py": 2,
+    "test_ai_review.py": 1,
+}
+
+
+class GnupgFolderTest(unittest.TestCase):
+    """#1134: where there is no /run/user/<uid> (a container, some CI runners), gpg-agent keeps its sockets in its GnuPG
+    home and does not start when the longest socket path passes gpg_tool.SOCKET_PATH_MAX bytes. A long TMPDIR gave such
+    paths, and the GnuPG tests failed before reaching what they check."""
+
+    def setUp(self) -> None:
+        # These cases model where a folder goes, not the host's /tmp: /tmp (and any path in it) reads as a folder the
+        # tests can write in and run programs from, also on a host where it is read-only or noexec, and nothing is made
+        # there. Real folders go under the TMPDIR this runs in; the cases that need /tmp refused say so themselves.
+        template = os.statvfs(tempfile.gettempdir())
+        real_statvfs, real_access = os.statvfs, os.access
+
+        def in_tmp(path) -> bool:
+            return os.fspath(path) == "/tmp" or os.fspath(path).startswith("/tmp/")
+
+        def statvfs(path):
+            if not in_tmp(path):
+                return real_statvfs(path)
+            return os.statvfs_result((*template[:8], template.f_flag & ~getattr(os, "ST_NOEXEC", 0), *template[9:]))
+
+        def access(path, mode, *args, **kwargs):
+            return True if in_tmp(path) else real_access(path, mode, *args, **kwargs)
+
+        for name, fake in (("statvfs", statvfs), ("access", access)):
+            patcher = mock.patch.object(os, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def long_tmpdir(self, extra: int) -> str:
+        base = Path(tempfile.mkdtemp(prefix="nv-gpgdir-"))
+        self.addCleanup(base.rmdir)
+        long = base / ("x" * extra)
+        long.mkdir()
+        self.addCleanup(long.rmdir)
+        return str(long)
+
+    def test_a_home_below_a_long_tmpdir_goes_where_its_socket_fits(self):
+        prefix, home = "nulavio-example-", "check-a-long-case-name/gnupg"
+        deepest = len(os.fsencode(f"/{prefix}12345678/{home}/{gpg_tool.AGENT_SOCKET}"))
+        self.assertEqual(gpg_tool.socket_tail(prefix, home), deepest)
+        self.assertEqual(gpg_tool.socket_tail(prefix), len(os.fsencode(f"/{prefix}12345678/{gpg_tool.AGENT_SOCKET}")))
+        long = self.long_tmpdir(80)  # with the tail, past the budget for any TMPDIR this module could start under
+        self.assertGreater(len(os.fsencode(long)) + deepest, gpg_tool.SOCKET_PATH_MAX)
+        with mock.patch.object(tempfile, "tempdir", long):
+            base = gpg_tool.gnupg_base(prefix, home)
+            self.assertEqual(base, "/tmp")
+            socket = f"{base}/{prefix}12345678/{home}/{gpg_tool.AGENT_SOCKET}"  # where mkdtemp would put it
+            self.assertLessEqual(len(os.fsencode(socket)), gpg_tool.SOCKET_PATH_MAX, socket)
+            with gpg_tool.short_tempdir(prefix, home):  # code under test that calls tempfile by itself
+                self.assertEqual(tempfile.gettempdir(), "/tmp")
+            self.assertEqual(tempfile.gettempdir(), long)
+
+    def test_a_tmpdir_with_room_is_kept_and_none_is_as_before(self):
+        short = "/tmp/nv-short"  # short whatever TMPDIR this runs under (modelled, not made)
+        with mock.patch.object(tempfile, "tempdir", short):
+            self.assertEqual(gpg_tool.gnupg_base("nv-", "gnupg"), short)
+            with gpg_tool.short_tempdir("nv-", "gnupg"):
+                self.assertEqual(tempfile.gettempdir(), short)
+            # No folder leaves room: TMPDIR as before, where gpg then fails and says why (not a skip).
+            self.assertIsNone(gpg_tool.gnupg_base("nv-", "x" * gpg_tool.SOCKET_PATH_MAX))
+            with gpg_tool.short_tempdir("nv-", "x" * gpg_tool.SOCKET_PATH_MAX):
+                self.assertEqual(tempfile.gettempdir(), short)
+
+    def test_a_tmpdir_that_cannot_be_written_is_passed_over(self):
+        short = "/tmp/nv-short"
+        with mock.patch.object(tempfile, "tempdir", short), mock.patch.object(os, "access", lambda path, mode: path != short):
+            self.assertEqual(gpg_tool.gnupg_base("nv-", "gnupg"), "/tmp")
+
+    def test_a_tmp_mounted_noexec_is_not_where_a_long_tmpdir_moves_to(self):
+        """The folder around a home holds stand-ins and shims the cases run: under a long TMPDIR that can run them, a
+        /tmp mounted noexec would stop them where they passed before. Then the folder stays under TMPDIR, as before."""
+        long = self.long_tmpdir(80)
+        real = os.statvfs
+
+        def statvfs(path):
+            found = real(path)
+            if path != "/tmp":
+                return found
+            return os.statvfs_result((*found[:8], found.f_flag | os.ST_NOEXEC, *found[9:]))
+
+        with mock.patch.object(tempfile, "tempdir", long):
+            self.assertEqual(gpg_tool.gnupg_base("nv-", "gnupg"), "/tmp")
+            with mock.patch.object(os, "statvfs", statvfs):
+                self.assertFalse(gpg_tool.usable("/tmp"))
+                self.assertIsNone(gpg_tool.gnupg_base("nv-", "gnupg"))
+
+    def test_the_gnupg_fixtures_take_their_folder_from_the_helper(self):
+        """Not vacuous: each file #1134 lists still makes its GnuPG folders through the helper."""
+        for module, count in GNUPG_FOLDERS.items():
+            with self.subTest(module):
+                tree = ast.parse((UNIT / module).read_text(encoding="utf-8"))
+                calls = [
+                    node
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.Call)
+                    and getattr(node.func, "id", getattr(node.func, "attr", "")) in ("gnupg_base", "short_tempdir")
+                ]
+                self.assertEqual(len(calls), count)
 
 
 def _probe() -> type[unittest.TestCase]:

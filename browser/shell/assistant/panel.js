@@ -35,7 +35,13 @@ let contextVersion = 0; // late page replies cannot restore consent after a send
 let revision = 0;
 let restoring = Promise.resolve(); // the panel reading and checking the items it opens with (#758)
 let drawn = false; // a ready render read the conversation and the items since the panel was last in another state
+let notReady = 0; // moves each time the panel goes to another state: a ready render begun before it draws nothing (#799)
 let tabCheck = null; // the last check of the selected tab (refreshPage) that has not bound the items yet (#816)
+// The reads of the selected tab that bind the items (checkedChips, refreshPage), numbered in the order they were made,
+// and the newest one whose reply bound them: an older reply, read before it, never binds them again (#835). A reply
+// that changed nothing counts too, so an older one cannot drop an item that newer check kept.
+let tabReads = 0;
+let boundRead = 0;
 let waiting = null; // a Send that waits for that check (#816): `cancel()` ends the wait, and nothing goes
 let drops = 0; // items that left the message with a notice (drop): a Send keeps the notice of one its wait dropped
 let rows = []; // the items drawn now, in their order: {chipId, row, remove}, `remove` its Remove button (#760)
@@ -156,8 +162,9 @@ function renderThread() {
   const turns = thread?.turns ?? [];
   // The latest turn is the answer below while it is shown there; the list has the ones before it.
   const shown = !$("answer-section").hidden && turns.length ? turns.slice(0, -1) : turns;
-  $("thread").replaceChildren(...shown.map(turnItem));
+  // Shown before the turns are built: "Começar conversa nova" is in this section (#671).
   $("thread-section").hidden = !turns.length;
+  $("thread").replaceChildren(...shown.map(turnItem));
   $("thread-empty").hidden = Boolean(turns.length) || mode() === "task";
   const n = thread?.historyTurns ?? 0;
   const withPage = thread?.page && !thread.pageLeftOut;
@@ -217,11 +224,21 @@ function turnItem(turn) {
 function turnAnswer(markdown, plain) {
   const box = h("div", { class: "assistant__turn-answer" });
   if (markdown) {
-    renderMarkdown(box, markdown);
+    showMarkdown(box, markdown);
   } else {
     box.textContent = plain;
   }
   return box;
+}
+
+/** An answer in safe Markdown; should the renderer throw all the same, the answer as text. One answer never stops the
+    conversation from being drawn, the panel from opening again or a run from ending (#671). */
+function showMarkdown(box, text) {
+  try {
+    renderMarkdown(box, text);
+  } catch {
+    box.textContent = String(text ?? "");
+  }
 }
 
 async function refreshThread() {
@@ -363,8 +380,15 @@ async function includeCurrent() {
   }
   if (version !== contextVersion || document.body.dataset.state !== "ready") {
     // A Send or a change came first: it is not for that one. A list read after the browser stored it is read again.
-    ++revision;
     ai.assistantRemove(chip.chipId).catch(() => {});
+    // Storing it took the page item out of the browser's list (one page per message): the one drawn leaves here too, at
+    // once, so a Send never names an item the browser no longer has, and the list is read again, so the panel draws
+    // what the browser keeps (#835).
+    setChips(chips.filter(c => c.kind !== "page"));
+    if (document.body.dataset.state === "ready") {
+      showContext();
+      checkedChips(() => chips).catch(() => {});
+    }
     return false;
   }
   setChips([...chips.filter(c => c.kind !== "page"), chip]); // a list read before the browser stored it is read again
@@ -392,6 +416,7 @@ function bindToPage(page, changedTab = null) {
     Send. */
 function refreshPage(changedTab = null) {
   const version = newContext();
+  const read = ++tabReads;
   const check = ai
     .assistantPage()
     .catch(() => null)
@@ -402,6 +427,10 @@ function refreshPage(changedTab = null) {
       if (tabCheck === check) {
         tabCheck = null;
       }
+      if (read < boundRead) {
+        return; // a read of the tab made after this one bound the items already, to the tab selected then (#835)
+      }
+      boundRead = read;
       bindToPage(page, changedTab);
       showContext();
     });
@@ -432,11 +461,14 @@ async function tabChecked() {
 async function checkedChips(fallback) {
   for (;;) {
     const read = revision;
+    const tabRead = ++tabReads;
     const [list, page] = await Promise.all([ai.assistantChips().catch(fallback), ai.assistantPage().catch(() => null)]);
     if (document.body.dataset.state !== "ready") {
       return false; // paused, private: no items there
     }
-    if (read === revision) {
+    // A read of the tab made after this one already bound the items, even with no change: this one is read again (#835).
+    if (read === revision && tabRead > boundRead) {
+      boundRead = tabRead;
       // Another list on its way, read before this one was drawn, is read again; a list and a tab as already drawn
       // change nothing, so it is drawn as it is (#813).
       if (!sameItems(list) || page?.tabId !== current?.tabId || page?.url !== current?.url || page?.title !== current?.title) {
@@ -507,12 +539,22 @@ async function render() {
       $("send").disabled = true; // the composer can take a draft while its conversation and items load
     }
     // Set before any await: an entry point's delivery meanwhile waits for these items to be checked (takeOffer).
+    const since = notReady;
     restoring = (async () => {
-      thread = await ai.assistantThread().catch(() => null);
-      await restoreChips();
+      const read = await ai.assistantThread().catch(() => null);
+      if (since === notReady) {
+        thread = read;
+        await restoreChips();
+      }
     })();
     await restoring;
-    drawn = document.body.dataset.state === "ready";
+    if (since !== notReady || document.body.dataset.state !== "ready") {
+      // The panel went to another state while this render read (#799): what it read is from before, and the render
+      // made after it, when the composer shows again, reads and draws. Neither the line above Send, "Resumir", the
+      // items nor Send come back from here.
+      return;
+    }
+    drawn = true;
     syncMode();
     renderThread();
     await takeOffer();
@@ -523,6 +565,7 @@ async function render() {
     setChips([]);
     tabCheck = null; // no items to check: when the composer shows again, its own reads check them
     drawn = false;
+    ++notReady; // a ready render still reading draws nothing now (#799)
     // Hidden now. When the composer shows again, nothing from before waits on it for the reads: no item Send would not
     // carry, no offer of a page, no hint, no size.
     $("chips").replaceChildren();
@@ -710,7 +753,7 @@ function showResult(result, task) {
   const text = result.answer || (halted ? "" : t("assistantNoAnswer"));
   shownAnswer = result.answer || "";
   if (result.answer) {
-    renderMarkdown($("answer"), result.answer); // when it is whole: safe Markdown, nothing that loads (UX5-E)
+    showMarkdown($("answer"), result.answer); // when it is whole: safe Markdown, nothing that loads (UX5-E)
   } else {
     $("answer").textContent = text;
   }
@@ -890,7 +933,7 @@ function onRunEvent(event) {
       // What came before the error stays, said to be incomplete, without the "still arriving" cursor.
       $("answer-section").hidden = false;
       shownAnswer = text;
-      renderMarkdown($("answer"), text);
+      showMarkdown($("answer"), text);
       $("answer").hidden = false;
       $("interrupted-text").textContent = t("assistantIncomplete");
       $("interrupted").hidden = false;
@@ -948,7 +991,7 @@ async function finishRun(result) {
   // Stopped: say what may have left, never "nothing changed" once a request went (UX5-C2).
   $("answer-section").hidden = false;
   shownAnswer = text;
-  renderMarkdown($("answer"), text); // what came before the stop, in the same form
+  showMarkdown($("answer"), text); // what came before the stop, in the same form
   $("answer").hidden = !text;
   $("truncated").hidden = true;
   $("interrupted").hidden = task;
@@ -1059,9 +1102,11 @@ async function send(question, { retry = false } = {}) {
   $("answer").replaceChildren();
   $("copy-answer").hidden = true;
   delete document.body.dataset.answered;
+  // The turn that was below joins the list above. Drawn before the run is set: should drawing fail, Send is not left
+  // as "Parar" for a run that never started (#671).
+  renderThread();
   run = { runId: null, kind: task ? "task" : "ask", text: "", stopping: false, steps: [] };
   setRunning(true);
-  renderThread(); // the turn that was below joins the list above
   // One polite announcement now, one when it ends (AI-12); no check mark until then.
   const asking = t(task ? "assistantWorking" : "assistantAsking", [expected.recipient]); // where it goes, as at the press
   announce(dropNotice ? `${$("drift-text").textContent} ${asking}` : asking, "progress");

@@ -8,6 +8,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import net.nulavio.nv1.Link;
+import net.nulavio.nv1.Nv1;
 import net.nulavio.nv1.PhoneRejected;
 
 /**
@@ -45,7 +46,7 @@ final class Operation implements AutoCloseable {
 
     /** The computer's connection, or "unreachable" when it does not come before the deadline. */
     Link.Channel accept(long deadlineMillis) throws IOException {
-        int wait = (int) Math.max(1, deadlineMillis - System.currentTimeMillis());
+        int wait = Nv1.remainingMillis(deadlineMillis, System.currentTimeMillis());
         server.setSoTimeout(wait);
         try {
             Socket socket = server.accept();

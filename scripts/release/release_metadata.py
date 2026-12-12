@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import os
@@ -46,8 +47,17 @@ def replace(path: Path, data: bytes) -> None:
         os.chmod(temporary, stat.S_IMODE(path.stat().st_mode))
         os.replace(temporary, path)
     except BaseException:
-        os.unlink(temporary)
+        # An interrupt that lands after the rename finds no temporary file: the original exception is the one reported.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
         raise
+
+
+def refuse_link(repo: Path, path: Path) -> None:
+    """Refuse an output that is a link before its first read: a link to a named pipe would block, and its target is
+    outside the paths the workflow stages."""
+    if path.is_symlink():
+        raise ValueError(f"{path.relative_to(repo)} is a symbolic link")
 
 
 def update(repo: Path, release: dict, repository: str, manifest: dict) -> bool:
@@ -80,7 +90,9 @@ def update(repo: Path, release: dict, repository: str, manifest: dict) -> bool:
     if engine["firefox"] != match[1]:
         raise ValueError("release tag differs from the built Firefox pin")
     metadata_path = repo / "packaging/release.json"
-    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    refuse_link(repo, metadata_path)
+    metadata_text = metadata_path.read_text(encoding="utf-8")
+    metadata = json.loads(metadata_text)
     version = tag[1:]
     if metadata.get("version") and version_key(metadata["version"]) > version_key(version):
         print("Older release: current download metadata is newer; no changes.")
@@ -89,7 +101,8 @@ def update(repo: Path, release: dict, repository: str, manifest: dict) -> bool:
     if release.get("prerelease") is not True and metadata.get("channel") == "alpha":
         raise ValueError("stable release requires an explicit channel change first")
     changelog_path = repo / "CHANGELOG.md"
-    changelog = changelog_path.read_text(encoding="utf-8")
+    refuse_link(repo, changelog_path)
+    changelog_text = changelog = changelog_path.read_text(encoding="utf-8")
     marker = f"<!-- release:{tag} -->"
     if marker not in changelog:
         anchor = "<!-- releases -->"
@@ -120,22 +133,22 @@ def update(repo: Path, release: dict, repository: str, manifest: dict) -> bool:
     # Built only from the checked tag and URL; a README without the markers is left as it is.
     link = f"<!--release-->[{tag}]({url})<!--/release-->".encode()
     outputs = {
-        metadata_path: (metadata_path.read_text(encoding="utf-8"), serialized),
-        changelog_path: (changelog_path.read_text(encoding="utf-8"), changelog),
+        metadata_path: (metadata_text, serialized),
+        changelog_path: (changelog_text, changelog),
     }
     for name in READMES:
         path = repo / name
-        if path.is_symlink() or path.is_file():
+        refuse_link(repo, path)
+        if path.is_file():
             # Bytes, so the README keeps its line endings outside the markers.
             text = path.read_bytes()
             # Markers quoted in prose on two lines would make a second pair, and its text would be replaced.
             if len(README_RELEASE.findall(text)) > 1:
                 raise ValueError(f"{name} has more than one release marker pair")
             outputs[path] = (text, README_RELEASE.sub(lambda _: link, text))
-    # A link would have its target rewritten, outside the paths the workflow stages: refused before any write.
+    # A link would have its target rewritten, outside the paths the workflow stages: refused before any write, again.
     for path in outputs:
-        if path.is_symlink():
-            raise ValueError(f"{path.relative_to(repo)} is a symbolic link")
+        refuse_link(repo, path)
     # Only the files that differ are written: a README-only repair leaves the metadata and the changelog alone.
     changed = [(path, new) for path, (old, new) in outputs.items() if old != new]
     for path, new in changed:

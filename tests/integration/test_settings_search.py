@@ -39,7 +39,9 @@ return {
     const toggle = [...el("nulavio-suggest-engines").querySelectorAll("moz-toggle")]
       .find(t => t.dataset.engine === row.dataset.engine);
     return { id: row.dataset.engine, name: row.label, says: row.description, on: Boolean(toggle?.pressed),
-             named: toggle?.ariaLabel ?? null };
+             named: toggle?.ariaLabel ?? null,
+             // #934: what the switch says as its description, on the button the keyboard reaches.
+             described: toggle?.shadowRoot?.querySelector("button")?.getAttribute("aria-description") ?? null };
   }),
   providers: rows("nulavio-search-providers", "nulavio-search-provider").map(row => [row.dataset.provider, row.label,
     row.querySelector("moz-button")?.label ?? null,
@@ -48,6 +50,11 @@ return {
   searxng: shown(el("nulavio-search-searxng-url")) ? el("nulavio-search-searxng-url").value : null,
   opensearch: shown(el("nulavio-search-opensearch-url")) ? el("nulavio-search-opensearch-url").value : null,
   said: bar("nulavio-search-said"), error: bar("nulavio-search-error"), aliasReserved: bar("nulavio-search-alias-reserved"),
+  // #934: the engines that lost "@ia", one per item of a list under the warning.
+  aliasEngines: rows("nulavio-search-alias-engines", "nulavio-alias-engine").map(row => ({
+    id: row.dataset.engine, name: row.label, says: row.description || null })),
+  aliasItems: shown(el("nulavio-search-alias-engines"))
+    ? el("nulavio-search-alias-engines").shadowRoot?.querySelectorAll("ul > li").length ?? null : null,
   choices: rows("nulavio-search-choose", "nulavio-search-choice").map(row => ({ key: row.dataset.choice, name: row.label,
     says: row.description, buttons: [...row.querySelectorAll("moz-button")].map(b => [b.dataset.action, b.label]) })),
   privateToo: shown(el("nulavio-search-choose-privateToo")) ? el("nulavio-search-choose-privateToo").checked : null,
@@ -79,6 +86,10 @@ return true;
 
 
 OFF = "Desligado: nada é enviado até você pesquisar. Ligado, o que você digita vai para {host} enquanto você digita."
+NORMAL_ONLY = "Ligado apenas nas janelas normais: o que você digita é enviado a {host} enquanto você digita."
+# A chooser row with the suggestions box ticked, before a choice (#1256).
+TICKED = "Sugestões marcadas: o que você digita vai para {host} enquanto você digita."
+TICKED_NORMAL_ONLY = "Sugestões marcadas: apenas nas janelas normais, o que você digita vai para {host} enquanto você digita."
 TAKEN = (
     "Outro mecanismo deste perfil tem este nome, então este provedor não pode ser adicionado."
     " Remova aquele mecanismo da lista para adicioná-lo."
@@ -130,6 +141,9 @@ class SettingsSearchTest(unittest.TestCase):
         for row in now["engines"]:
             self.assertFalse(row["on"], row)
             self.assertEqual(row["says"], OFF.format(host=hosts[row["id"]]))
+            # #934: the switch says it too, as its accessible description: its row's words are not tied to it, and in
+            # a narrow page it is in a row of its own.
+            self.assertEqual(row["described"], row["says"])
         # The engine's name isolated (#796), as in every sentence that carries it; an engine that is not a curated
         # provider (one of the engine's own, such as Google) with the host its searches go to (#828), as its row in the
         # chooser says (chooseEngineHost).
@@ -144,7 +158,8 @@ class SettingsSearchTest(unittest.TestCase):
         self.assertEqual(self.state()["optIn"], [engine["id"]])
         self.assertTrue(self.state()["master"])
         says = next(r for r in on["engines"] if r["id"] == engine["id"])["says"]
-        self.assertEqual(says, f"Ligado: o que você digita é enviado a {engine['host']} enquanto você digita.")
+        self.assertEqual(says, NORMAL_ONLY.format(host=engine["host"]))
+        self.assertEqual(next(r for r in on["engines"] if r["id"] == engine["id"])["described"], says)
         self.assertEqual(sum(r["on"] for r in on["engines"]), 1, "another engine was switched on with it")
         # Off again: the last one off turns the engine's own switch off too.
         self.m.chrome(TOGGLE, [engine["id"]])
@@ -194,7 +209,7 @@ class SettingsSearchTest(unittest.TestCase):
         self.assertEqual(self.state()["optIn"], [own])
         self.assertEqual(
             next(r for r in on["engines"] if r["id"] == own)["says"],
-            "Ligado: o que você digita é enviado a other.example enquanto você digita.",
+            NORMAL_ONLY.format(host="other.example"),
         )
         self.m.chrome(TOGGLE, [own])
         self.seen(lambda n: not next(r for r in n["engines"] if r["id"] == own)["on"])
@@ -299,8 +314,9 @@ class SettingsSearchTest(unittest.TestCase):
         # With the suggestions box ticked: the message names the host that now receives what is typed, and the box is
         # clear again for the next choice (consent is for one provider at a time).
         self.m.chrome(CLICK, ["#nulavio-search-choose-suggest"])
-        # Ticked, each row that can receive typed text names its suggestion host before anything is chosen.
-        named = "Sugestões marcadas: o que você digita vai para search.brave.com enquanto você digita."
+        # Ticked, each row that can receive typed text names its suggestion host before anything is chosen: in normal
+        # windows only, as the private setting is off in a new profile (#1256).
+        named = TICKED_NORMAL_ONLY.format(host="search.brave.com")
         ticked = self.seen(
             lambda n: n["suggest"] is True and any(row["name"] == "Brave Search" and named in row["says"] for row in n["choices"])
         )
@@ -310,8 +326,8 @@ class SettingsSearchTest(unittest.TestCase):
         told = self.seen(lambda n: (n["chose"] or "").startswith("\u2068Brave Search") and n["suggest"] is False)
         self.assertEqual(
             told["chose"],
-            "\u2068Brave Search\u2069 é a pesquisa deste perfil nas janelas normais."
-            " Ligado: o que você digita é enviado a search.brave.com enquanto você digita.",
+            "\u2068Brave Search\u2069 é a pesquisa deste perfil nas janelas normais. "
+            + NORMAL_ONLY.format(host="search.brave.com"),
         )
         self.assertIs(told["suggest"], False)
         self.assertEqual(len(self.state()["optIn"]), 1)
@@ -368,36 +384,45 @@ class SettingsSearchTest(unittest.TestCase):
     def test_05_an_engine_given_the_assistants_keyword_loses_it_and_the_page_says_so(self):
         """#663: "@ia" is the assistant's keyword. The engine's own dialogs write an engine's alias themselves, so
         Nulavio Search takes "@ia" off right after, and this page says which engine lost it until it has another."""
-        # A name with ", " in it (review of #772): the page quotes it, so it does not read as two engines.
-        own = self.m.chrome(S + "return S.addCustom({name: 'Arquivo, Biblioteca', url: 'https://arquivo.example/?q=%s'});")
+        # A name that holds ", ", curly quotes and "(host)" (review of #772; #934): in one sentence of joined names it
+        # read as two engines, the second at a host of the name's choosing. It is one item of a list, its host apart.
+        name = "Arquivo\u201d (banco.example), \u201cBiblioteca"
+        own = self.m.chrome(S + "return S.addCustom({name: arguments[0], url: 'https://arquivo.example/?q=%s'});", [name])
         self.addCleanup(self.m.chrome, S + "return S.remove(arguments[0]);", [own])
         now = self.open()
         self.assertIsNone(now["aliasReserved"])
+        self.assertEqual(now["aliasEngines"], [])
         engine = (
             'const { SearchService } = ChromeUtils.importESModule("moz-src:///toolkit/components/search/SearchService.sys.mjs");'
             "const e = SearchService.getEngineById(arguments[0]);"
         )
         # As the edit dialog does for an engine that is not a user engine: the value as typed, case kept.
         self.m.chrome(engine + "e.alias = arguments[1];", [own, "@IA"])
-        said = self.seen(lambda n: n["aliasReserved"])
+        said = self.seen(lambda n: n["aliasReserved"] and n["aliasEngines"])
         self.assertEqual(
             said["aliasReserved"],
-            # With the engine's host after its quoted name (#828).
-            "“@ia” deixou de ser o atalho de pesquisa de “\u2068Arquivo, Biblioteca\u2069” (arquivo.example): ele é a"
-            " palavra-chave do assistente"
+            "“@ia” deixou de ser o atalho de pesquisa dos mecanismos listados abaixo: ele é a palavra-chave do assistente"
             " na barra de endereços. Escolha outro atalho em Atalhos de pesquisa.",
         )
+        # One item, the name isolated (#796) and the engine's own host on its own line (#828).
+        self.assertEqual(
+            said["aliasEngines"], [{"id": own, "name": f"\u2068{name}\u2069", "says": "As pesquisas vão para arquivo.example."}]
+        )
+        self.assertEqual(said["aliasItems"], 1)
         self.assertEqual(self.m.chrome(engine + "return e.alias;", [own]), "")
         # Under the engine's Search Shortcuts, where the alias is given, not with the suggestion switches.
-        self.assertEqual(
-            self.m.chrome(
-                DOC + 'return d.getElementById("nulavio-search-alias-reserved").closest("setting-group").getAttribute("groupid");'
-            ),
-            "nulavioSearchAdd",
-        )
+        for element in ("nulavio-search-alias-reserved", "nulavio-search-alias-engines"):
+            with self.subTest(element=element):
+                self.assertEqual(
+                    self.m.chrome(
+                        DOC + 'return d.getElementById(arguments[0]).closest("setting-group").getAttribute("groupid");',
+                        [element],
+                    ),
+                    "nulavioSearchAdd",
+                )
         # Another alias: the page stops naming it.
         self.m.chrome(engine + "e.alias = arguments[1];", [own, "@arquivo"])
-        self.seen(lambda n: n["aliasReserved"] is None)
+        self.seen(lambda n: n["aliasReserved"] is None and not n["aliasEngines"])
         self.assertEqual(self.m.chrome(engine + "return e.alias;", [own]), "@arquivo")
 
     def test_06_an_engine_name_with_direction_controls_does_not_reorder_the_sentence(self):
@@ -461,6 +486,12 @@ class SettingsSearchTest(unittest.TestCase):
         self.assertEqual(switches[two], "Sugestões enquanto você digita: \u2068Busca\u200b Igual\u2069 (other.example)")
         curated = next(e for e in self.state()["engines"] if e["provider"] == "duckduckgo")
         self.assertEqual(switches[curated["id"]], "Sugestões enquanto você digita: \u2068DuckDuckGo\u2069")
+        # #934: each switch says, as its accessible description, what its row says: switched off, the host its
+        # suggestions would go to once it is on.
+        described = {row["id"]: row["described"] for row in now["engines"]}
+        self.assertEqual(described[one], OFF.format(host="busca.example"))
+        self.assertEqual(described[two], OFF.format(host="other.example"))
+        self.assertEqual(described, {row["id"]: row["says"] for row in now["engines"]})
         # The message after a choice, for normal windows only; the engine chosen is the one the row named.
         self.m.chrome(CLICK, ["#nulavio-search-choose-privateToo"])
         self.seen(lambda n: n["privateToo"] is False)
@@ -477,11 +508,9 @@ class SettingsSearchTest(unittest.TestCase):
             "SearchService.getEngineById(arguments[0]).alias = arguments[1];"
         )
         self.m.chrome(engine, [one, "@IA"])
-        said = self.seen(lambda n: n["aliasReserved"])
+        said = self.seen(lambda n: n["aliasEngines"])
         self.assertEqual(
-            said["aliasReserved"],
-            "“@ia” deixou de ser o atalho de pesquisa de “\u2068Busca Igual\u2069” (busca.example): ele é a palavra-chave do"
-            " assistente na barra de endereços. Escolha outro atalho em Atalhos de pesquisa.",
+            said["aliasEngines"], [{"id": one, "name": "\u2068Busca Igual\u2069", "says": "As pesquisas vão para busca.example."}]
         )
 
     def chosen_then(self, after: str, args: list) -> tuple[str, dict]:
@@ -637,6 +666,52 @@ class SettingsSearchTest(unittest.TestCase):
         self.assertFalse(harness.wait_until(lambda: self.m.chrome(PAGE)["chose"], 3), now)
         self.assertIsNone(self.m.chrome(S + "return S.namedOf(arguments[0]);", [ddg]))
         self.assertNotIn(ddg, [e["id"] for e in self.state()["engines"]])
+
+    def check_suggestion_words(self, private: bool, expected: str) -> None:
+        self.m.chrome(S + "return S.setSuggestPrivate(arguments[0]);", [private])
+        self.open()
+        self.seen(lambda n: n["privateToo"] is True and any(r["key"] == "provider-ecosia" for r in n["choices"]))
+        self.assertTrue(self.m.chrome(CLICK, ["#nulavio-search-choose-suggest"]))
+        self.seen(lambda n: n["suggest"] is True)
+        button = '#nulavio-search-choose moz-button[data-action="choose"][data-choice="provider-ecosia"]'
+        self.assertTrue(self.m.chrome(CLICK, [button]))
+        done = self.seen(lambda n: n["chose"] and any(r["name"] == "Ecosia" and r["on"] for r in n["engines"]))
+        row = next(r for r in done["engines"] if r["name"] == "Ecosia")
+        chosen = "\u2068Ecosia\u2069 é a pesquisa deste perfil nas janelas normais e nas privadas."
+        self.assertEqual((row["says"], done["chose"]), (expected, f"{chosen} {expected}"))
+        self.assertIs(self.m.chrome(S + "return S.state().then(s => s.suggestionsPrivate);"), private)
+
+    def test_14_suggestions_off_in_private_windows_are_said_to_send_only_in_normal_windows(self):
+        self.check_suggestion_words(False, NORMAL_ONLY.format(host="ac.ecosia.org"))
+
+    def test_15_suggestions_on_in_private_windows_keep_the_sending_sentence(self):
+        self.check_suggestion_words(True, "Ligado: o que você digita é enviado a ac.ecosia.org enquanto você digita.")
+
+    def check_ticked_words(self, private: bool, expected: str, other: str) -> None:
+        """#1256: before a choice, with both boxes ticked, a row says what the sentence after the choice says of private
+        windows (tests 14 and 15): normal windows only while the private setting is off."""
+        self.m.chrome(S + "return S.setSuggestPrivate(arguments[0]);", [private])
+        self.open()
+        self.seen(lambda n: n["privateToo"] is True and any(r["key"] == "provider-ecosia" for r in n["choices"]))
+        self.assertTrue(self.m.chrome(CLICK, ["#nulavio-search-choose-suggest"]))
+        now = self.seen(
+            lambda n: (
+                n["suggest"] is True
+                and n["privateToo"] is True
+                and expected in next(r for r in n["choices"] if r["key"] == "provider-ecosia")["says"]
+            )
+        )
+        self.assertNotIn(other, next(r for r in now["choices"] if r["key"] == "provider-ecosia")["says"])
+        self.assertIsNone(now["chose"], "nothing was chosen")
+        self.assertIs(self.m.chrome(S + "return S.state().then(s => s.suggestionsPrivate);"), private)
+
+    def test_16_ticked_suggestions_are_said_to_go_only_from_normal_windows_while_private_ones_send_nothing(self):
+        host = "ac.ecosia.org"
+        self.check_ticked_words(False, TICKED_NORMAL_ONLY.format(host=host), TICKED.format(host=host))
+
+    def test_17_ticked_suggestions_keep_the_sentence_when_private_windows_send_them_too(self):
+        host = "ac.ecosia.org"
+        self.check_ticked_words(True, TICKED.format(host=host), TICKED_NORMAL_ONLY.format(host=host))
 
 
 if __name__ == "__main__":

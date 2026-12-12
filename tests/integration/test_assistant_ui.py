@@ -730,12 +730,12 @@ class AssistantUiTest(unittest.TestCase):
 
     def test_08_nothing_in_private_windows(self):
         url = self.server.url("/agent-task?word=PRIVATE")
-        opened = chrome_async(
-            self.m,
-            "const w = OpenBrowserWindow({private: true}); await new Promise(r => w.addEventListener('load', r, {once: true}));"
-            "await w.delayedStartupPromise; w.gBrowser.selectedTab = w.gBrowser.addTrustedTab(args[0]); return true;",
-            [url],
-        )
+        main = self.m.send("WebDriver:GetWindowHandle")["value"]
+        harness.open_private_window(self.m)
+        try:
+            opened = chrome_async(self.m, "gBrowser.selectedTab = gBrowser.addTrustedTab(args[0]); return true;", [url])
+        finally:
+            self.m.switch_to(main)  # what follows runs from the normal window: `window` below is that one
         self.assertEqual(opened, {"ok": True})
         self.addCleanup(lambda: chrome_async(self.m, f"{WINDOW}?.close(); return true;", ["private"]))
         loaded = (
@@ -974,8 +974,22 @@ class AssistantUiTest(unittest.TestCase):
         pieces = ["Primeiro ", "segundo ", "terceiro ", "quarto ", "quinto ", "fim."]
         self.provider.replies.append(Reply(chunks=pieces, chunk_delay=0.5))
         self.submit("Conte devagar")
-        self.assertTrue(harness.wait_until(lambda: self.answer_text(), 20))
-        self.assertEqual(self.view()["receipt"], "")  # the receipt before never stands under this answer
+        # Cursor, text and receipt in one read: a streamed piece of this answer, or the whole answer if none showed.
+        final = "".join(pieces)
+        last = {}
+
+        def streaming():
+            last["read"] = read = self.panel(
+                "const a = document.getElementById('answer');"
+                "return {cursor: !!a.querySelector('.assistant__cursor'), text: a.textContent,"
+                " receipt: document.getElementById('receipt').textContent};"
+            )
+            return read if read["cursor"] or read["text"] == final else None
+
+        harness.wait_until(streaming, 20)
+        read = last["read"]
+        self.assertTrue(read["cursor"] and read["text"], f"no streamed piece of this answer was seen, last read: {read}")
+        self.assertEqual(read["receipt"], "", read)  # read with a piece shown: the receipt before never stands under it
         lengths = []
         seen_cursor = False
         while not self.view()["answered"]:
@@ -984,7 +998,6 @@ class AssistantUiTest(unittest.TestCase):
                 lengths.append(len(text))
                 seen_cursor = seen_cursor or self.panel("return !!document.querySelector('#answer .assistant__cursor');")
             time.sleep(0.1)
-        final = "".join(pieces)
         self.assertGreaterEqual(len([n for n in lengths if n < len(final)]), 2, lengths)  # pieces shown on the way
         self.assertEqual(self.answer_text(), final)
         self.assertTrue(seen_cursor)
@@ -1002,8 +1015,16 @@ class AssistantUiTest(unittest.TestCase):
                 self.provider.replies.append(Reply(chunks=[f"parte {i} " for i in range(20)], chunk_delay=0.4))
                 before = self.provider.count
                 self.submit("Fale bastante")
-                self.assertTrue(harness.wait_until(lambda: self.answer_text(), 20))
-                self.assertEqual(self.panel("return document.getElementById('send').textContent;"), "Parar")
+                # A piece of this answer (the cursor): the answer stopped before shows none, and "Parar" alone can
+                # come before any request.
+                running = harness.wait_until(
+                    lambda: self.panel(
+                        "return document.querySelector('#answer .assistant__cursor')"
+                        " ? document.getElementById('send').textContent : null;"
+                    ),
+                    20,
+                )
+                self.assertEqual(running, "Parar")
                 if how == "button":
                     self.panel("document.getElementById('send').click();")
                 else:
@@ -1515,14 +1536,9 @@ class AssistantUiTest(unittest.TestCase):
 
     def test_30_no_selection_menu_or_delivery_in_a_private_window(self):
         url = self.server.url("/long-page?n=200")
-        handles = set(self.m.window_handles())
         main = self.m.send("WebDriver:GetWindowHandle")["value"]
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - handles, timeout=20))
-        private = (set(self.m.window_handles()) - handles).pop()
-        self.m.switch_to(private)
+        harness.open_private_window(self.m)
         try:
-            harness.wait_until(lambda: self.m.current_url() == "about:privatebrowsing", timeout=20)
             self.m.navigate(url)
             self.select_first_paragraph()
             self.m.context_click("p")
@@ -1602,12 +1618,8 @@ class AssistantUiTest(unittest.TestCase):
         self.assertEqual(view["attached"], f"só da aba “Acao” · {url}")
         self.assertEqual(self.provider.count, before)
         # With a private window in front, the action is not offered.
-        handles = set(self.m.window_handles())
         main = self.m.send("WebDriver:GetWindowHandle")["value"]
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - handles, timeout=20))
-        private = (set(self.m.window_handles()) - handles).pop()
-        self.m.switch_to(private)
+        harness.open_private_window(self.m)
         try:
             self.assertTrue(
                 harness.wait_until(
@@ -1719,11 +1731,8 @@ class AssistantUiTest(unittest.TestCase):
                 time.sleep(0.2)
             self.assertEqual(started, set())
             # Not in a private window.
-            handles = set(self.m.window_handles())
             main = self.m.send("WebDriver:GetWindowHandle")["value"]
-            self.m.chrome("OpenBrowserWindow({private: true});")
-            self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - handles, timeout=20))
-            self.m.switch_to((set(self.m.window_handles()) - handles).pop())
+            harness.open_private_window(self.m)
             try:
                 time.sleep(2)  # past a band tick
                 self.assertIsNone(self.band_seal("connected"))

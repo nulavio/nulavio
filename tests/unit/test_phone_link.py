@@ -24,6 +24,7 @@ from pathlib import Path
 from unittest import mock
 
 from fake_avahi import FAKE_BUSCTL
+from fuse_cleanup import unmount_under
 from nulavio_launcher.vault import link, phone, phone_session, profiles, sodium, storage
 from nulavio_launcher.vault.core import b64e
 from phone_link_ref import LinkedPhone
@@ -157,6 +158,132 @@ class LinkTest(unittest.TestCase):
             self.assertIsNone(link.avahi_resolve("nv1-u-abc"))
 
 
+class CancelBetweenReads(threading.Event):
+    """A session's `cancelled` whose first look from _answer() lets the control thread's cancel (or "replaced") run
+    right after it: _answer() then finds `decided` set with no decision (#832, third case)."""
+
+    def __init__(self, session: phone_session.Session, action: str, when=lambda: True):
+        super().__init__()
+        self.session, self.action, self.when, self.fired = session, action, when, False
+
+    def is_set(self) -> bool:
+        answer = super().is_set()
+        if not answer and not self.fired and self.when():
+            self.fired = True
+            self.session.handle({"action": self.action})
+        return answer
+
+
+def read_line(conn: socket.socket, timeout: float = 5.0) -> bytes:
+    """What the desktop sent on a connection before it closed it: one line, or b"" when it sent nothing."""
+    conn.settimeout(timeout)
+    data = b""
+    while b"\n" not in data:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+class AnswerTest(unittest.TestCase):
+    """_answer(), the unlock and pairing helpers' wait for the phone's next message."""
+
+    def test_a_cancel_between_its_two_reads_is_a_cancel_not_digits_that_differ(self):
+        # #832, third case: handle() sets `cancelled`, then `decided`. A cancel that lands after _answer() looked at
+        # `cancelled` and before it looked at `decided` ended the unlock as failed/sas-mismatch, not cancelled.
+        for action in ("cancel", "replaced"):
+            with self.subTest(action=action):
+                session = phone_session.Session("unlock")
+                session.superseded = lambda: True  # "replaced" is believed: the record names another session
+                session.cancelled = CancelBetweenReads(session, action)
+                with self.assertRaises(link.LinkError) as caught:
+                    phone_session._answer(mock.Mock(spec=link.Channel), session, time.monotonic() + 5)
+                self.assertEqual(caught.exception.code, "cancelled")
+                self.assertTrue(session.cancelled.fired)
+
+    def test_digits_said_to_differ_on_the_desktop_still_end_the_pairing(self):
+        session = phone_session.Session("pair")
+        session.state = "compare"
+        session.handle({"action": "confirm", "match": False})
+        with self.assertRaises(phone.ProtocolError) as caught:
+            phone_session._answer(mock.Mock(spec=link.Channel), session, time.monotonic() + 5)
+        self.assertEqual(caught.exception.code, "sas-mismatch")
+
+
+def request_lock(box: storage.Container) -> Path:
+    """The lock file beside the profile's record of its pending phone request (phone_session._request_lock)."""
+    record = phone_session.request_record(box)
+    return record.with_name(record.name + ".lock")
+
+
+class MountCleanupTest(unittest.TestCase):
+    """#844: a test detaches only the mounts inside its own temporary folder (tests/lib/fuse_cleanup.py)."""
+
+    def test_a_mount_beside_the_tests_folder_is_left_alone(self):
+        root = Path("/tmp/nv-phone-api-xyz")
+        mounted = [str(root / "cofre"), str(root), "/tmp/nv-phone-api-xyz-other/cofre", "/tmp/nv-phone-api-xyzcofre", "/tmp/nv"]
+        with mock.patch("fuse_cleanup.subprocess.run") as run:
+            unmount_under(root, mounted, "fusermount")
+        detached = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(detached, [["fusermount", "-u", "-z", str(root)], ["fusermount", "-u", "-z", str(root / "cofre")]])
+
+
+class RequestRecordTest(unittest.TestCase):
+    """#841: the record of a profile's pending phone request, as a file put there by hand leaves it. No volume is
+    needed: the record is looked for beside an empty P.vault."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="nv-phone-record-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        patcher = mock.patch.dict(os.environ, {"NULAVIO_HOME": str(self.tmp / "home")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        folder = self.tmp / "profiles" / "cofre"
+        folder.mkdir(parents=True)
+        folder.with_name("cofre.vault").mkdir(mode=0o700)
+        self.box = storage.Container(folder)
+        self.record = phone_session.request_record(self.box)
+        self.session = phone_session.Session("unlock")
+        self.session.superseded = lambda: phone_session.is_replaced(self.box, self.session.id)  # as unlock() sets it
+
+    def test_a_record_larger_than_any_nulavio_writes_names_no_session(self):
+        # Read whole before, so a large one took that much memory; its text, stripped, named this session. Past
+        # RECORD_LIMIT it is not read whole and names no session: this request is no longer the pending one, and a
+        # later start replaces it with no notice to send.
+        later = phone_session.Session("unlock")
+        for name, text in ((self.session.id, self.session.id), ("a later session", later.id)):
+            with self.subTest(names=name):
+                phone_session.paths.write_private_file(self.record, text + " " * phone_session.RECORD_LIMIT)
+                self.assertFalse(phone_session.is_current_request(self.box, text))
+                self.assertFalse(phone_session.is_replaced(self.box, self.session.id))
+                self.assertEqual(self.session.handle({"action": "replaced"}), {"error": "bad-state"})
+        self.assertFalse(self.session.cancelled.is_set())
+        self.assertEqual(phone_session.claim_request(self.box, self.session.id), "")
+        self.assertTrue(phone_session.is_current_request(self.box, self.session.id))
+        # Up to the limit it is read as before.
+        phone_session.paths.write_private_file(self.record, later.id.ljust(phone_session.RECORD_LIMIT))
+        self.assertTrue(phone_session.is_current_request(self.box, later.id))
+
+    def test_a_replaced_notice_is_not_believed_when_the_record_holds_no_session_id(self):
+        # A record edited by hand names no request, so no request replaced this one: a notice sent by a start on a copy
+        # of the folder (which still names this session) is not believed. This helper still opens nothing while the
+        # record does not name it.
+        for text in ("edited by hand", "a-later-session", "A" * 21, "A" * 23, self.session.id[:-1] + "=", "A" * 21 + "+"):
+            with self.subTest(record=text):
+                phone_session.paths.write_private_file(self.record, text)
+                self.assertFalse(phone_session.is_replaced(self.box, self.session.id))
+                self.assertEqual(self.session.handle({"action": "replaced"}), {"error": "bad-state"})
+                self.assertFalse(phone_session.is_current_request(self.box, self.session.id))
+        self.assertFalse(self.session.cancelled.is_set())
+        # A record that names a later request is still believed.
+        later = phone_session.Session("unlock")
+        self.assertTrue(phone_session.is_session_id(later.id))
+        phone_session.claim_request(self.box, later.id)
+        self.assertEqual(self.session.handle({"action": "replaced"}), {"cancelled": True})
+        self.assertTrue(self.session.cancelled.is_set())
+
+
 @unittest.skipUnless(sodium.available() and storage.tools_available(), "needs gocryptfs, FUSE and libsodium")
 class PhoneSessionTest(unittest.TestCase):
     def setUp(self):
@@ -170,15 +297,15 @@ class PhoneSessionTest(unittest.TestCase):
         self.addCleanup(self.phone.close)
 
     def _cleanup(self):
-        for mountpoint in sorted(storage.mounted_paths()):
-            if mountpoint.startswith(str(self.tmp)):
-                subprocess.run(["fusermount3", "-u", "-z", mountpoint], check=False, capture_output=True)
+        unmount_under(self.tmp, storage.mounted_paths())
         for dirpath, _dirs, _files in os.walk(self.tmp):
             os.chmod(dirpath, 0o700)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def start(self, kind: str, request: dict, resolver=None) -> tuple[phone_session.Session, dict, threading.Thread]:
-        session = phone_session.Session(kind)
+    def start(
+        self, kind: str, request: dict, resolver=None, session=None
+    ) -> tuple[phone_session.Session, dict, threading.Thread]:
+        session = session or phone_session.Session(kind)
         first: dict = {}
         ready = threading.Event()
 
@@ -248,6 +375,58 @@ class PhoneSessionTest(unittest.TestCase):
         self.assertEqual(errors, [OSError])  # out of unlock(), to main(), which reports a session that failed
         self.assertNotEqual(session.state, "unlocked")
         self.assertFalse(profiles.container(self.prof).mounted())
+
+    def test_01aa_an_unlock_that_found_the_profile_open_leaves_it_open_when_its_watcher_cannot_start(self):
+        # #793, #802: another unlock opened the profile, and its watcher runs. This one's watcher cannot start: the
+        # session fails, and the profile is not locked under the unlock that opened it.
+        self.pair()
+        profiles.unlock(self.prof, password=PASSWORD).lock()  # the other unlock
+        errors = []
+        spawn = mock.patch("nulavio_launcher.vault.cli.spawn_autolock", side_effect=OSError(24, "Too many open files"))
+        hook = mock.patch.object(threading, "excepthook", lambda args: errors.append(args.exc_type))
+        with spawn, hook:
+            session, first, thread = self.start("unlock", {})
+            phone = self.phone.unlock(first["qr"])
+            thread.join(20)
+            phone.join(20)
+        self.assertEqual(errors, [OSError])
+        self.assertNotEqual(session.state, "unlocked")
+        self.assertTrue(profiles.container(self.prof).mounted())
+        profiles.lock(self.prof)
+
+    def test_01ab_an_unlock_that_waited_while_another_opened_the_profile_leaves_it_open_when_its_watcher_fails(self):
+        # #793 (since #783): the phone approved while the profile was locked, and the helper's mount waited at the
+        # state lock while another unlock opened it. It found the profile open: its watcher's failure locks nothing.
+        self.pair()
+        box = profiles.container(self.prof)
+        here = threading.current_thread()
+        armed, waiting, go = threading.Event(), threading.Event(), threading.Event()
+        real_lock = storage.Container._state_lock
+
+        def lock(container, *args, **kwargs):
+            if armed.is_set() and threading.current_thread() is not here:  # the helper's mount
+                waiting.set()
+                go.wait(20)
+            return real_lock(container, *args, **kwargs)
+
+        errors = []
+        spawn = mock.patch("nulavio_launcher.vault.cli.spawn_autolock", side_effect=OSError(24, "Too many open files"))
+        hook = mock.patch.object(threading, "excepthook", lambda args: errors.append(args.exc_type))
+        with mock.patch.object(storage.Container, "_state_lock", lock), spawn, hook:
+            session, first, thread = self.start("unlock", {})
+            armed.set()
+            phone = self.phone.unlock(first["qr"])
+            self.assertTrue(waiting.wait(20))
+            self.assertFalse(box.mounted())
+            profiles.unlock(self.prof, password=PASSWORD).lock()  # the other unlock, in this thread
+            go.set()
+            thread.join(30)
+            phone.join(20)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [OSError])
+        self.assertNotEqual(session.state, "unlocked")
+        self.assertTrue(box.mounted())
+        profiles.lock(self.prof)
 
     def test_01b_a_pairing_saved_but_not_recorded_says_so(self):
         # #177: the phone is paired (the key file is saved); the record inside the profile failed.
@@ -400,6 +579,34 @@ class PhoneSessionTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5)
         self.assertEqual(session.state, "cancelled")
         self.assertFalse(profiles.container(self.prof).mounted())
+        # #832: the phone is told before the desktop closes, so after the person approves it reads "cancelled",
+        # not a closed connection ("unreachable").
+        self.assertEqual(json.loads(read_line(conn) or b"null"), {"t": "error", "code": "cancelled"})
+
+    def test_06b_a_cancel_landing_between_the_two_reads_of_the_answer_wait_is_a_cancel(self):
+        # #832, third case, through unlock(): the helper ends "cancelled" and tells the phone, never failed with
+        # sas-mismatch.
+        self.pair()
+        holder = socket.socket()
+        holder.bind(("127.0.0.1", 0))
+        holder.listen(1)
+        self.addCleanup(holder.close)
+        address = ("127.0.0.1", holder.getsockname()[1])
+        session = phone_session.Session("unlock")
+        # set just before _answer(): its first look at `cancelled` is the next one
+        session.cancelled = CancelBetweenReads(session, "cancel", lambda: session.state == "approve-on-phone")
+        errors = []
+        with mock.patch.object(threading, "excepthook", lambda args: errors.append(args.exc_value)):
+            session, _first, thread = self.start("unlock", {"autolock": False}, lambda name: address, session)
+            conn, _ = holder.accept()  # connected, never answers
+            self.addCleanup(conn.close)
+            thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(session.cancelled.fired)
+        self.assertEqual(errors, [])
+        self.assertEqual(session.state, "cancelled")
+        self.assertEqual(json.loads(read_line(conn) or b"null"), {"t": "error", "code": "cancelled"})
+        self.assertFalse(profiles.container(self.prof).mounted())
 
     def test_06a_a_cancel_while_the_approved_unlock_waits_for_the_state_lock_opens_nothing(self):
         # #783 review, round 3: the phone approves while the profile is open and its auto-lock watcher is closing
@@ -440,6 +647,46 @@ class PhoneSessionTest(unittest.TestCase):
         self.assertEqual(self.phone.result, {"t": "error", "code": "cancelled"})
         self.assertFalse(profiles.container(self.prof).mounted())
 
+    def test_06c_a_cancel_while_the_approved_unlock_waits_for_the_state_lock_ends_it_at_once(self):
+        # #832, first case: the phone approves while a rekey or the auto-lock watcher holds the state lock. A cancel
+        # on the desktop ends the wait at once ("cancelled", the phone told), not when the lock is let go or after
+        # the mount's 120 s wait (failed/busy).
+        self.pair()
+        box = profiles.container(self.prof)
+        held, release, waiting = threading.Event(), threading.Event(), threading.Event()
+
+        def holder() -> None:
+            with box._state_lock():
+                held.set()
+                release.wait(60)
+
+        holding = threading.Thread(target=holder, daemon=True)
+        holding.start()
+        self.addCleanup(holding.join, 10)
+        self.addCleanup(release.set)
+        self.assertTrue(held.wait(20))
+        real_lock = storage.Container._state_lock
+
+        def lock(container, *args, **kwargs):
+            if sys._getframe(1).f_code.co_name == "mount":
+                waiting.set()  # the helper's mount, the phone's approval had, at the state lock the other thread holds
+            return real_lock(container, *args, **kwargs)
+
+        with mock.patch.object(storage.Container, "_state_lock", lock):
+            session, first, thread = self.start("unlock", {"autolock": False})
+            phone = self.phone.unlock(first["qr"])
+            self.assertTrue(waiting.wait(20))
+            started = time.monotonic()
+            session.handle({"action": "cancel"})
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+            self.assertLess(time.monotonic() - started, 5)
+            phone.join(20)
+        self.assertTrue(holding.is_alive())  # the lock is still held: the wait ended on the cancel
+        self.assertEqual(session.state, "cancelled")
+        self.assertEqual(self.phone.result, {"t": "error", "code": "cancelled"})
+        self.assertFalse(box.mounted())
+
     def test_07_a_second_unlock_request_leaves_the_first_unable_to_open_the_profile(self):
         # #669 (U-T19): one pending phone request per profile. These sessions serve no control socket, so the new
         # request cannot tell the first one to stop: only the profile's record of its pending request does. The
@@ -479,8 +726,9 @@ class PhoneSessionTest(unittest.TestCase):
         self.assertFalse(session.cancelled.is_set())
         self.assertEqual(session.state, "waiting-for-phone")
 
-        phone_session.claim_request(profiles.container(self.prof), "a-later-session")  # now it was replaced
-        phone_session._end_replaced(session.id, "a-later-session")
+        later = phone_session.Session("unlock").id  # a session id: a record that holds none is no replacement (#841)
+        phone_session.claim_request(profiles.container(self.prof), later)  # now it was replaced
+        phone_session._end_replaced(session.id, later)
         thread.join(10)
         self.assertFalse(thread.is_alive())
         self.assertEqual(session.state, "cancelled")
@@ -531,16 +779,16 @@ class PhoneSessionTest(unittest.TestCase):
     def test_07d_a_request_lock_that_is_not_a_private_file_is_refused(self):
         # #823 review (I9): something other than this user's regular file at the lock's place is not used.
         box = profiles.container(self.prof)
-        os.mkfifo(box.root / f"{phone_session.REQUEST_RECORD}.lock", 0o600)
+        os.mkfifo(request_lock(box), 0o600)
         with self.assertRaises(phone_session.paths.UnsafePathError):
             phone_session.claim_request(box, "a-session")
         self.assertFalse(phone_session.is_current_request(box, "a-session"))
-        self.assertFalse((box.root / phone_session.REQUEST_RECORD).exists())
+        self.assertFalse((phone_session.request_record(box)).exists())
 
     def test_07e_a_request_lock_with_a_broader_mode_is_made_private(self):
-        # #823 review, round 2 (I9): a lock file put back with 0644, say from a backup, is 0600 once it is used.
+        # #823 review, round 2 (I9): a lock file left with 0644, say by hand, is 0600 once it is used.
         box = profiles.container(self.prof)
-        lock = box.root / f"{phone_session.REQUEST_RECORD}.lock"
+        lock = request_lock(box)
         lock.touch()
         os.chmod(lock, 0o644)  # not through the open's mode: the umask would narrow that one
         phone_session.claim_request(box, "a-session")
@@ -551,7 +799,7 @@ class PhoneSessionTest(unittest.TestCase):
         # ever. The last check gives up and opens nothing; the claim fails, so the start answers storage-failed.
         box = profiles.container(self.prof)
         phone_session.claim_request(box, "a-session")
-        held = os.open(box.root / f"{phone_session.REQUEST_RECORD}.lock", os.O_RDWR)
+        held = os.open(request_lock(box), os.O_RDWR)
         self.addCleanup(os.close, held)
         phone_session.fcntl.flock(held, phone_session.fcntl.LOCK_EX)
         answers = []
@@ -577,8 +825,8 @@ class PhoneSessionTest(unittest.TestCase):
         self.pair()
         session, first, thread = self.start("unlock", {"autolock": False})
         box = profiles.container(self.prof)
-        record = box.root / phone_session.REQUEST_RECORD
-        aside = box.root / "phone-request.aside"
+        record = phone_session.request_record(box)
+        aside = record.with_name("aside")
         os.rename(record, aside)
         os.symlink(aside, record)  # not read: a link is refused
         self.assertEqual(session.handle({"action": "replaced"}), {"error": "bad-state"})
@@ -609,6 +857,7 @@ class PhoneSessionTest(unittest.TestCase):
         # the earlier start could answer with a QR already replaced, which nothing on main does.
         self.pair()
         box = profiles.container(self.prof)
+        record = phone_session.request_record(box)
         session = phone_session.Session("unlock")
         later = threading.Thread(target=phone_session.claim_request, args=(box, "a-later-session"), daemon=True)
         seen = []
@@ -618,7 +867,7 @@ class PhoneSessionTest(unittest.TestCase):
             if not shown.is_set():
                 later.start()
                 later.join(1.0)  # well under REQUEST_LOCK_WAIT: the later claim is still waiting, or done
-                seen.append((message.get("session"), phone_session._recorded(box)))  # no lock: it is held here
+                seen.append((message.get("session"), phone_session._recorded(record)))  # no lock: it is held here
                 shown.set()
 
         args = (session, {"path": str(self.prof.path), "autolock": False}, emit, self.phone.resolver)
@@ -630,7 +879,7 @@ class PhoneSessionTest(unittest.TestCase):
         thread.join(10)
         self.assertEqual(seen, [(session.id, session.id)])
         self.assertFalse(later.is_alive())
-        self.assertEqual(phone_session._recorded(box), "a-later-session")  # the later start still took its place
+        self.assertEqual(phone_session._recorded(record), "a-later-session")  # the later start still took its place
         self.assertFalse(box.mounted())
 
     def test_07j_a_request_lock_with_another_name_is_refused_and_left_as_it_is(self):
@@ -641,12 +890,93 @@ class PhoneSessionTest(unittest.TestCase):
         outside = self.tmp / "outside.sh"
         outside.write_text("#!/bin/sh\n")
         os.chmod(outside, 0o755)
-        os.link(outside, box.root / f"{phone_session.REQUEST_RECORD}.lock")
+        os.link(outside, request_lock(box))
         with self.assertRaises(phone_session.paths.UnsafePathError):
             phone_session.claim_request(box, "a-session")
         self.assertFalse(phone_session.is_current_request(box, "a-session"))
         self.assertEqual(outside.stat().st_mode & 0o777, 0o755)
-        self.assertFalse((box.root / phone_session.REQUEST_RECORD).exists())
+        self.assertFalse((phone_session.request_record(box)).exists())
+
+    def test_07l_one_profile_has_one_record_whichever_way_its_path_is_spelled(self):
+        # #844: the record is named after P.vault's resolved path, so a request made through a link to a folder above
+        # the profile (/home -> /var/home, say) replaces one made through the plain path, and the reverse.
+        box = profiles.container(self.prof)
+        linked = self.tmp / "linked-profiles"
+        os.symlink(box.root.parent, linked)
+        other = storage.Container(linked / self.prof.path.name)
+        self.assertEqual(phone_session.request_record(other), phone_session.request_record(box))
+        self.assertEqual(phone_session.claim_request(box, "a-session"), "")
+        self.assertEqual(phone_session.claim_request(other, "a-later-session"), "a-session")
+        self.assertFalse(phone_session.is_current_request(box, "a-session"))
+        self.assertTrue(phone_session.is_current_request(box, "a-later-session"))
+        self.assertNotIn(phone_session.request_record(box).parent, box.root.parents)  # not inside the profile's folders
+
+    def test_07m_a_qr_that_cannot_be_shown_puts_the_earlier_request_back(self):
+        # #844, item 5: a later start whose QR cannot be shown (the browser stopped reading the helper's answer) ends
+        # with storage-failed and no QR. The earlier request, still on the person's screen, is the pending one again:
+        # before, the record went on naming the start that failed, and approving the earlier QR opened nothing.
+        self.pair()
+        box = profiles.container(self.prof)
+        first_session, first, first_thread = self.start("unlock", {"autolock": False})
+        answers = []
+
+        def emit(message):
+            answers.append(message)
+            if "qr" in message:
+                raise BrokenPipeError(32, "Broken pipe")
+
+        phone_session.unlock(phone_session.Session("unlock"), {"path": str(self.prof.path), "autolock": False}, emit,
+                             self.phone.resolver)  # fmt: skip
+        self.assertEqual([sorted(message) for message in answers], [["expiry", "qr", "session"], ["error"]])
+        self.assertEqual(answers[-1], {"error": "storage-failed"})
+        self.assertTrue(phone_session.is_current_request(box, first_session.id))
+
+        phone = self.phone.unlock(first["qr"])
+        first_thread.join(20)
+        phone.join(20)
+        self.assertEqual(first_session.state, "unlocked")
+        self.assertTrue(box.mounted())
+        profiles.lock(self.prof)
+
+    def test_07n_a_first_request_whose_qr_cannot_be_shown_leaves_no_record(self):
+        # #844, item 5: with no earlier request, the failed one's record is removed, not left naming it.
+        box = profiles.container(self.prof)
+
+        def publish():
+            raise BrokenPipeError(32, "Broken pipe")
+
+        with self.assertRaises(BrokenPipeError):
+            phone_session.claim_request(box, "a-session", publish)
+        self.assertFalse(phone_session.request_record(box).exists())
+        self.assertFalse(phone_session.is_current_request(box, "a-session"))
+
+    def test_07k_a_backup_put_back_does_not_revive_a_replaced_request(self):
+        # #844, item 1: a backup of the profile's folder taken while request A waits, then request B, whose notice
+        # to A's helper does not arrive (these sessions serve no control socket), then the backup put back over the
+        # same locked profile within A's time. Approving A's QR opens nothing: the record of the pending request is
+        # not in the folder a backup copies. B still unlocks.
+        self.pair()
+        box = profiles.container(self.prof)
+        first_session, first, first_thread = self.start("unlock", {"autolock": False})
+        backup = self.tmp / "backup.vault"
+        shutil.copytree(box.root, backup)
+        second_session, second, second_thread = self.start("unlock", {"autolock": False})
+        os.rename(box.root, self.tmp / "replaced.vault")
+        shutil.copytree(backup, box.root)  # the whole folder put back, as the docs ask
+        phone = self.phone.unlock(first["qr"])
+        first_thread.join(20)
+        phone.join(20)
+        self.assertFalse(first_thread.is_alive())
+        self.assertEqual(first_session.state, "cancelled")
+        self.assertEqual(self.phone.result, {"t": "error", "code": "cancelled"})
+        self.assertFalse(box.mounted())
+
+        phone = self.phone.unlock(second["qr"])
+        second_thread.join(20)
+        phone.join(20)
+        self.assertEqual(second_session.state, "unlocked")
+        self.assertTrue(box.mounted())
+        profiles.lock(self.prof)
 
 
 @unittest.skipUnless(sodium.available() and storage.tools_available(), "needs gocryptfs, FUSE and libsodium")
@@ -663,9 +993,7 @@ class PhoneApiTest(unittest.TestCase):
 
     def _cleanup(self):
         tool = shutil.which("fusermount3") or "fusermount"  # what storage.tools_available() accepts
-        for mountpoint in sorted(storage.mounted_paths()):
-            if mountpoint.startswith(str(self.tmp)):
-                subprocess.run([tool, "-u", "-z", mountpoint], check=False, capture_output=True)
+        unmount_under(self.tmp, storage.mounted_paths(), tool)
         for dirpath, _dirs, _files in os.walk(self.tmp):
             os.chmod(dirpath, 0o700)
         shutil.rmtree(self.tmp, ignore_errors=True)

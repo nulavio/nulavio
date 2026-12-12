@@ -3,7 +3,7 @@
 
 import { localize, t } from "../lib/i18n.js";
 import { keyElements, nulavioKeys } from "../lib/keys.js";
-import { engineInSentence } from "../lib/names.js";
+import { engineHost, engineInSentence } from "../lib/names.js";
 import { providerName, providerStatus } from "../lib/providers.js";
 import { wireSettingsLinks } from "../lib/settings.js";
 import { chip, confirmDialog, errorText, h, settleRadioChanges, stateBadge } from "../lib/ui.js";
@@ -56,13 +56,16 @@ async function extension(id) {
   }
 }
 
-/* Whether uBlock Origin filters yet (NulavioPrivacy.filter, #898): false while it loads its lists, null when the
-   Shell cannot tell (then the add-on manager's word stands, as before). */
+/* uBlock Origin as the Shell reads it (NulavioPrivacy.filter): `ready`, whether it filters yet (#898), false while it
+   loads its lists and null when the Shell cannot tell (then the add-on manager's word stands, as before); and
+   `private`, whether it runs in private windows too and by whose choice (#1275), null when that cannot be read; and
+   `privateByPolicy`, whether the build's policy grants it that, readable before it is installed. */
 async function filtering() {
   try {
-    return (await browser.nulavioPrivacy?.filter())?.ready ?? null;
+    const filter = await browser.nulavioPrivacy?.filter();
+    return { ready: filter?.ready ?? null, private: filter?.private ?? null, privateByPolicy: filter?.privateByPolicy === true };
   } catch {
-    return null;
+    return { ready: null, private: null, privateByPolicy: false };
   }
 }
 
@@ -84,6 +87,65 @@ function showFilter(ublock, ready) {
   }
 }
 
+/* The first run's line that uBlock Origin runs in private windows too, which the person can only turn off in every
+   window at once (#1275). Shown only while the content filter's line says it is active and the engine says the build's
+   policy grants it (`private`: "policy"), as read with that line: on a new profile the policy installs uBlock Origin
+   seconds after the welcome is drawn, so the engine's word is the one of the line's latest reading, not of the first
+   frame. Under the welcome's facts once they are drawn, also when uBlock Origin arrived after them and they do not
+   list it; under "Tudo pronto"'s summary once it is drawn. One that comes while its card is shown is said in that
+   card's status line (readFilter()). firstRun() and fillSummary() call it once they have drawn.
+   Where the build's policy grants it (`privateByPolicy`, read before uBlock Origin is installed), the line keeps its
+   room while it is hidden (data-keep-room, pages.css), from the card's first frame: it comes in place, and nothing
+   around it moves in a card the person may be reading (ADR 0010, item 5). Once read, that room stays: the policy
+   does not change while the browser runs, and a reading that fails does not take it back.
+   The normal new tab says it too (#1369), under its one line of facts, while the line has not yet been on screen in
+   this profile (`privateUntold`, NulavioPrivacy.firstRun()): a person who leaves the welcome before uBlock Origin is
+   active ("Usar os padrões", "Configurar em 1 minuto" and "Começar a navegar" before it) meets it there, as every
+   way out of the first run ends on the normal new tab. Closing the tab records nothing, so the next new tab is the
+   first run's stage again, and the normal new tab says it once the person leaves that. Not while this tab is the
+   first run's stage (`firstRunHere`), and not in a tab that has already shown it in the welcome or "Tudo pronto". It
+   keeps no room: the new tab's line and details change with the filter's line anyway. Once a line is on screen in a
+   tab that is shown, that is recorded (seePrivate()), and the new tabs opened after it no longer say it; the one that
+   said it keeps it. */
+let filterPrivate = null;
+let filterPrivateRoom = false;
+let privateUntold = false;
+let firstRunHere = false;
+let privateSeenOn = null;
+const PRIVATE_NOTES = { "firstrun-welcome-filter-now": "firstrun-filter-private", "firstrun-filter-now": "firstrun-done-filter-private",
+  "filter-now": "here-filter-private" };
+function notePrivate() {
+  const on = filterPrivate === "policy" && document.querySelector('[data-status="filter"]').dataset.level === "ok";
+  const drawn = { "firstrun-filter-private": "#firstrun-facts li", "firstrun-done-filter-private": '[data-copy="filter"]' };
+  for (const [id, drawnBy] of Object.entries(drawn)) {
+    const note = document.getElementById(id);
+    note.hidden = !(on && document.querySelectorAll(drawnBy).length > 0);
+    if (filterPrivateRoom) {
+      note.dataset.keepRoom = "";
+    }
+  }
+  const here = privateUntold && !firstRunHere && (privateSeenOn === null || privateSeenOn === "here-filter-private");
+  document.getElementById("here-filter-private").hidden = !(on && here);
+  seePrivate();
+}
+
+/* The line counts as told once one of its copies is shown in a card on screen, in a tab the person is looking at
+   (#1369): recorded once per tab, never taken back. A tab in the background records it when it is shown (the
+   visibilitychange listener below). */
+function seePrivate() {
+  if (!privateUntold || privateSeenOn !== null || document.visibilityState !== "visible") {
+    return;
+  }
+  const shown = Object.values(PRIVATE_NOTES).find(id => {
+    const note = document.getElementById(id);
+    return !note.hidden && !note.closest("[hidden]");
+  });
+  if (shown) {
+    privateSeenOn = shown;
+    browser.nulavioPrivacy?.firstRunDone(["filter-private"]).catch(() => {});
+  }
+}
+
 /* One reading of the line, the only way it is read: a reading that ends after a newer one was shown is dropped, so
    a slow page read cannot put "loading" back over "active". A change after the first reading (the poll, an
    install, the first run reading again) is said once in the polite status line beside the details, and the summary
@@ -91,40 +153,102 @@ function showFilter(ublock, ready) {
    not said (SPA-23). The first run's welcome and "Tudo pronto" have their own status lines: the details' card is
    hidden meanwhile; the welcome says it only when it lists the filter's row. A reading for an add-on event (`newer`)
    drops every reading that started before it, also one that ends first: that one may have seen uBlock Origin before
-   it was disabled or removed (#945). A dropped reading ends only once a line is shown, so the page's own reading
-   (refresh(), then the summary, the ready mark and the welcome) never ends with the line unread (#977). */
+   it was disabled or removed (#945). A dropped reading ends once a line is shown, so the page's own reading
+   (refresh(), then the summary, the ready mark and the welcome) waits for the line (#977), for at most FILTER_WAIT
+   as filterSettled() does: an event's reading that never answers does not hold them (#1422). The newest
+   event's reading is `eventReading` until its answer comes: the line it is about to show replaces the one shown now,
+   so the page's startup waits for it (filterSettled(), #985). */
 let factsRead = false;
 let filterReads = 0;
 let filterShown = 0;
 let lineShown;
 const firstLine = new Promise(resolve => (lineShown = resolve));
+let eventReading = null;
 async function readFilter(newer = false) {
   const read = ++filterReads;
+  let answered = null;
   if (newer) {
     filterShown = read;
+    eventReading = { read, answer: new Promise(resolve => (answered = resolve)) };
   }
-  const [ublock, ready] = await Promise.all([extension(UBLOCK_ID), filtering()]);
+  const [ublock, filter] = await Promise.all([extension(UBLOCK_ID), filtering()]);
+  // What follows is synchronous: whoever waits for this answer runs once its line is shown (or it is dropped).
+  answered?.();
+  if (eventReading?.read === read) {
+    eventReading = null;
+  }
   if (read < filterShown) {
-    return firstLine;
+    // The page's own reading, dropped before any line was shown: wait for the one the newest event's reading shows,
+    // for as long as filterSettled() waits for it (FILTER_WAIT), then go on without it; that reading still shows it
+    // when it ends (#1422). Nobody waits for an event's dropped reading, so it starts no bound: one it started would
+    // count from its own drop and end the page's wait early. Once a line is shown there is nothing to wait for.
+    const unread = !newer && !document.querySelector('[data-status="filter"]').dataset.level;
+    return unread ? Promise.race([firstLine, filterSettled()]) : firstLine;
   }
   filterShown = read;
   const line = document.querySelector('[data-status="filter"]');
   const before = line.dataset.level ? line.textContent : null;
-  showFilter(ublock, ready);
+  const note = id => document.getElementById(PRIVATE_NOTES[id]);
+  const hiddenBefore = Object.keys(PRIVATE_NOTES).filter(id => note(id).hidden);
+  showFilter(ublock, filter.ready);
+  filterPrivate = filter.private;
+  filterPrivateRoom ||= filter.privateByPolicy;
+  notePrivate();
   lineShown();
+  // A private-window line that comes with this reading is said in its card's status line, after the line's change
+  // when that card lists the filter (#1275). One that goes is no longer said there: a status line left saying it
+  // would still be read as true, with uBlock Origin off or no longer granted private windows (#945).
+  const came = hiddenBefore.filter(id => !note(id).hidden);
+  const went = Object.keys(PRIVATE_NOTES).filter(id => !hiddenBefore.includes(id) && note(id).hidden);
   if (line.textContent === before) {
+    for (const id of came) {
+      document.getElementById(id).textContent = note(id).textContent;
+    }
+    for (const id of went) {
+      document.getElementById(id).textContent = "";
+    }
     return;
   }
   if (before !== null) {
+    const said = `${line.previousElementSibling.textContent}: ${line.textContent}`;
     const welcomeRow = document.querySelectorAll('[data-fact="filter"]').length > 0;
-    for (const id of ["filter-now", ...(welcomeRow ? ["firstrun-welcome-filter-now"] : []), "firstrun-filter-now"]) {
-      document.getElementById(id).textContent = `${line.previousElementSibling.textContent}: ${line.textContent}`;
+    for (const id of ["filter-now", "firstrun-welcome-filter-now", "firstrun-filter-now"]) {
+      const words = [...(id !== "firstrun-welcome-filter-now" || welcomeRow ? [said] : []),
+        ...(came.includes(id) ? [note(id).textContent] : [])];
+      if (words.length || went.includes(id)) {
+        document.getElementById(id).textContent = words.join(". ");
+      }
     }
   }
   // Also the first line shown, when the page's first reading was dropped for an event's (#945).
   if (factsRead) {
     summarise();
   }
+}
+
+/* The page's startup takes the line as an add-on event's reading leaves it: the summary, the ready mark and the
+   welcome's choice of rows wait for the newest such reading that is pending, and for one that comes meanwhile, so none
+   of them is drawn from a line that reading is about to replace (#985: uBlock Origin enabled, then disabled from
+   another window, while the new tab reads its facts). The wait is bounded: a wait ends after FILTER_WAIT ms, and a
+   reading it gave up on is not waited for again (the startup waits in several places), so one whose answer never comes
+   holds the startup once; the line then changes when it ends, as any later change does. */
+const FILTER_WAIT = 1000;
+async function filterSettled() {
+  if (!eventReading || eventReading.overdue) {
+    return;
+  }
+  let late = false;
+  let timer;
+  const bound = new Promise(resolve => (timer = setTimeout(() => {
+    late = true;
+    resolve();
+  }, FILTER_WAIT)));
+  while (eventReading && !eventReading.overdue) {
+    const waiting = eventReading;
+    await Promise.race([waiting.answer, bound]);
+    waiting.overdue = late;
+  }
+  clearTimeout(timer);
 }
 
 // A tab opened before the policy installed uBlock Origin (or while it is off) reads the line again when that changes.
@@ -135,6 +259,9 @@ for (const event of ["onInstalled", "onEnabled", "onDisabled", "onUninstalled"])
     }
   });
 }
+
+// A tab opened in the background tells the private-window line once it is looked at (#1369).
+document.addEventListener("visibilitychange", () => seePrivate());
 
 async function refresh() {
   // Every new tab reads these; they are independent, so they go out together
@@ -157,6 +284,9 @@ async function refresh() {
   if (active.length) show("passwords", active.map(name => t("passwordsProvider", [name])).join(", "), "ok");
   else if (engineSaving) show("passwords", t("passwordsEngine"), "ok");
   else show("passwords", t("passwordsNone"), "warn");
+  // An add-on event's reading that came while these were read (or that dropped the page's own reading) is about to
+  // replace the line: whoever summarises after refresh() waits for it (#985).
+  await filterSettled();
 }
 
 /* One line of facts (UX4): what needs attention, by name, or that the protections are on. No
@@ -228,7 +358,18 @@ async function showHere() {
 // UX3G N5: the label and the search use the same engine. The engine is read
 // only after the profile's first-run search migration has settled, and a
 // search made before then waits for it instead of guessing.
+// #934: the engine as the page shows it: with Nulavio Search its id, name, provider and the host its searches go to,
+// as `state()` gives them; without it, its name only.
 let shownEngine = null;
+// The engine in a sentence, as the placeholder names it.
+let shownWords = "";
+// #934: whether #search-error says that a search was refused because the engine changed, and so where searches go now.
+let saidEngineChanged = false;
+
+// Where searches go now, after a search was refused because the engine changed.
+function engineChangedText() {
+  return shownEngine ? t("searchEngineChanged", [shownWords]) : t("err_search_engine_changed");
+}
 
 // The engine the search goes to, and the keys of the curated providers: an engine that is not one of them is named
 // with the host its searches go to (#828).
@@ -249,14 +390,36 @@ async function defaultEngine() {
 
 async function showEngine() {
   const { engine, curated } = await defaultEngine();
-  // The search goes to the engine by the name the engine stores, never by the text shown.
-  shownEngine = engine?.name ?? null;
+  shownEngine = engine ?? null;
   const input = document.getElementById("search-input");
   // The engine names itself: isolated, so direction controls in its name do not reorder the words (#796), and with its
   // host when it is not a curated provider, so two engines whose names read the same are told apart (#828).
-  input.placeholder = shownEngine
-    ? t("searchWith", [engineInSentence(engine, { curated, withHost: (name, host) => t("engineNamedHost", [name, host]) })])
-    : t("searchPlaceholder");
+  shownWords = shownEngine
+    ? engineInSentence(shownEngine, { curated, withHost: (name, host) => t("engineNamedHost", [name, host]) })
+    : "";
+  input.placeholder = shownEngine ? t("searchWith", [shownWords]) : t("searchPlaceholder");
+  // #934: that host also on a line of its own under the field, tied to it: the placeholder can be cut where the form is
+  // narrow, and it goes away once something is typed. Not described by the line while it is hidden (a hidden element
+  // named by aria-describedby is still read).
+  const to = document.getElementById("search-to");
+  const host = shownEngine ? engineHost(shownEngine, curated) : "";
+  to.textContent = host ? t("chooseEngineHost", [host]) : "";
+  to.hidden = !host;
+  if (host) {
+    input.setAttribute("aria-describedby", "search-to");
+  } else {
+    input.removeAttribute("aria-describedby");
+  }
+  // #934: once a refused search said where searches go now, the engine changing again (in another window) rewrites
+  // that sentence with the line, so it never names an engine that searches no longer go to. The same words are not
+  // written again, so the alert is not read out again for nothing.
+  if (saidEngineChanged) {
+    const error = document.getElementById("search-error");
+    const said = engineChangedText();
+    if (error.textContent !== said) {
+      error.textContent = said;
+    }
+  }
 }
 const engineShown = showEngine().catch(() => {});
 
@@ -267,8 +430,31 @@ document.getElementById("search").addEventListener("submit", async event => {
     return;
   }
   await engineShown;
-  if (shownEngine) {
-    browser.search.search({ query: text, engine: shownEngine, disposition: "CURRENT_TAB" });
+  const error = document.getElementById("search-error");
+  error.textContent = "";
+  saidEngineChanged = false;
+  const shown = shownEngine;
+  if (browser.nulavioSearch && shown?.id) {
+    // #934: by the engine's id and the host shown, in the one privileged call that sends the search: it is sent only
+    // while the default engine is still that one, at that host. A search by name would go to whatever engine holds the
+    // name by then (replaced in another window, or its address changed).
+    try {
+      await browser.nulavioSearch.search({ id: String(shown.id), host: String(shown.host ?? ""), text });
+    } catch (e) {
+      // Nothing was sent. The label and the line are read again, and the words say where a search goes now; the text
+      // stays in the field, sent only when the person searches again. When that read fails, the page still shows the
+      // engine just refused, so the words say only that the engine changed, without naming one.
+      const read = await showEngine().then(() => true, () => false);
+      saidEngineChanged = /search-engine-changed/.test(String(e?.message));
+      if (!saidEngineChanged) {
+        error.textContent = errorText(e);
+      } else {
+        error.textContent = read ? engineChangedText() : t("err_search_engine_changed");
+      }
+    }
+  } else if (shown) {
+    // Without Nulavio Search: the engine by the name the engine stores, never by the text shown.
+    browser.search.search({ query: text, engine: shown.name, disposition: "CURRENT_TAB" });
   } else {
     browser.search.query({ text, disposition: "CURRENT_TAB" });
   }
@@ -667,6 +853,11 @@ async function firstRun() {
     return;
   }
   const start = await privacy.firstRun().catch(() => null);
+  // Whether the private-window line is still to be said (#1369): by the stage's cards while this tab is the first run,
+  // and by the normal new tab once it is not.
+  privateUntold = start?.privateUntold === true;
+  firstRunHere = Boolean(start?.active);
+  notePrivate();
   if (!start?.active) {
     return;
   }
@@ -741,6 +932,9 @@ async function firstRun() {
     // While a first-run card is the page's question, the search is not its main action.
     searchButton.classList.toggle("button--primary", !step);
     searchButton.classList.toggle("button--secondary", Boolean(step));
+    // The private-window line: told once a card that shows it is on screen; the normal new tab's copy once it ends.
+    firstRunHere = Boolean(step);
+    notePrivate();
   };
   const leave = () => {
     // A card shown again by "Voltar" and left as it was is not a question any more.
@@ -821,6 +1015,9 @@ async function firstRun() {
     profile.protection === "unlocked" ? "bandProtectedShort" : profile.protection === "plain" ? "bandUnprotected" : "bandProtectionUnknown";
   const fact = key => document.querySelector(`#status [data-status="${key}"]`);
   const factLine = key => `${fact(key).previousElementSibling.textContent}: ${fact(key).textContent}`;
+  // The filter's row is listed by the line as it is once no add-on event's reading is pending: an event that came
+  // while the first run's own state was read may be about to replace it (#985).
+  await filterSettled();
   document.getElementById("firstrun-facts").replaceChildren(
     // Tracking protection and HTTPS-Only are settings, read at once: listed as they are, also when one is off.
     // The content filter is installed in the first seconds of a new profile: listed here only once it is there,
@@ -830,6 +1027,9 @@ async function firstRun() {
       .map(key => h("li", { "data-level": fact(key).dataset.level, "data-fact": key, text: factLine(key) })),
     h("li", { "data-level": "ok", text: t("firstrunNothingSent") })
   );
+  // Under the facts: uBlock Origin runs in private windows too (#1275, notePrivate()). Not a fact of the list: it has
+  // no mark of its own.
+  notePrivate();
   // The band as it is in this window, drawn small: this profile, and its state in the band's own words.
   const band = (profile, state) => [chip(profile, "sm"), h("strong", { class: "miniwin__name", text: profile.name }), h("span", { class: "miniwin__state", text: state })];
   if (here) {
@@ -925,6 +1125,7 @@ async function firstRun() {
     document.getElementById("firstrun-summary").replaceChildren(
       ...rows.map(([name, value, copy]) => h("div", {}, h("dt", { text: name }), h("dd", { text: value, "data-copy": copy })))
     );
+    notePrivate(); // under the summary: said here also when uBlock Origin arrived after the welcome (#1275)
   }
 
   document.getElementById("firstrun-start").addEventListener("click", () => advance("welcome"));
@@ -1044,7 +1245,8 @@ showNulavioKeys().catch(e => console.error(e));
 // UX3G N1: paint once, in the final shape. The page stays invisible (pages.css)
 // until the first-run cards, the engine label and the "Você está em" line are
 // known, so nothing moves after the first frame; a slow API never holds it longer than 400 ms.
-const facts = Promise.allSettled([refresh(), showDns()]).then(() => {
+const facts = Promise.allSettled([refresh(), showDns()]).then(async () => {
+  await filterSettled(); // checked again once every fact is read: an event may have come while the DNS was read (#985)
   factsRead = true;
   summarise();
 });

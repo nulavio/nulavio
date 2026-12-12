@@ -47,6 +47,7 @@ ChromeUtils.defineLazyGetter(lazy, "ClipboardHelper", () =>
 ChromeUtils.defineESModuleGetters(lazy, {
   CustomizableUI: "moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs",
   NetUtil: "resource://gre/modules/NetUtil.sys.mjs",
+  NulavioAI: "resource://builtin-addons/nulavio-shell/modules/NulavioAI.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
 });
 
@@ -568,7 +569,8 @@ export const NulavioLayout = {
       setAdoptionMarkers(false);
       return "unavailable";
     }
-    const nonInteractive = Boolean(Services.prefs.getStringPref("nulavio.ai.workspace", ""))
+    // An agent's window by NulavioAI's test of the mark, never the pref alone: a killed bridge leaves it behind (#827).
+    const nonInteractive = Boolean(lazy.NulavioAI.workspaceAgentNow())
       || Services.prefs.getBoolPref("nulavio.profile.temporary", false);
     setAdoptionMarkers(!nonInteractive);
     scheduleInitialLateralCommit();
@@ -619,7 +621,7 @@ export const NulavioLayout = {
       }
     }
     const nonInteractive = lazy.PrivateBrowsingUtils.isWindowPrivate(win)
-      || Boolean(Services.prefs.getStringPref("nulavio.ai.workspace", ""))
+      || Boolean(await lazy.NulavioAI.workspaceAgent()) // not the pref alone (#827)
       || Services.prefs.getBoolPref("nulavio.profile.temporary", false);
     // QA B-3: a marker pinned by the administrator (autoconfig) is not a choice the person can
     // close, so it never shows the one-time card.

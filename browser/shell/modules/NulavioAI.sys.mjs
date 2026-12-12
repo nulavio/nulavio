@@ -10,16 +10,20 @@
 
    Permission requests: when a bridge needs the user ("ask"), it writes a
    request file. This module, in the user's Nulavio window, notices it, shows
-   the request page, and the user's answer goes back through the tools. In an
-   AI Workspace (pref nulavio.ai.workspace) it never shows or answers
-   requests, because the agent drives that window; it shows who does.
+   the request page, and the user's answer goes back through the tools. Where
+   an agent drives the window (workspaceAgent(): the engine's environment, or
+   the pref nulavio.ai.workspace, which counts alone only in an AI Workspace)
+   it never shows or answers requests; it shows who drives it. The Shell's
+   other readers of that state go by workspaceAgent() or workspaceAgentNow()
+   too, never by the pref alone (#827).
 
    Window states (UX1): in a window an agent drives, a bar the user cannot
    close names the agent, its level and where it acts (its AI Workspace, or
-   one of the user's own profiles: pref nulavio.ai.target), with "Parar
-   agente" (pauses that agent). The root element's nulavio-state attribute
-   carries "ai" and "ai-profile" for the theme. Raw automation, which had a
-   critical bar of its own, was removed (#463). */
+   one of the user's own profiles, by the name in pref
+   nulavio.ai.target.label), with "Parar agente" (pauses that agent). The
+   root element's nulavio-state attribute carries "ai" and "ai-profile" for
+   the theme. Raw automation, which had a critical bar of its own, was
+   removed (#463). */
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
@@ -37,6 +41,8 @@ const WORKSPACE_PREF = "nulavio.ai.workspace";
 const WORKSPACE_ENV = "NULAVIO_AI_WORKSPACE"; // launcher/nulavio_launcher/ai/workspace.py WORKSPACE_ENV
 const TARGET_PREF = "nulavio.ai.target";
 const TARGET_LABEL_PREF = "nulavio.ai.target.label";
+// What a bridge writes in one of the user's profiles while its agent drives it (workspace.py TEMPORARY_PREFS).
+const TEMPORARY_PREFS = ["remote.prefs.recommended", WORKSPACE_PREF, TARGET_PREF, TARGET_LABEL_PREF];
 const BAR = "nulavio-ai-workspace";
 const BAR_TEXT_KEYS = ["text", "pausedText", "failedText", "stopLabel"]; // lib/agent-texts.js
 const STATE_ATTR = "nulavio-state";
@@ -189,25 +195,62 @@ class AI {
   #runWatch = null;
   #filesTimer = null;
 
-  /** The agent driving this window, if any. "agent:pid" (one of the user's profiles, opened for an agent)
-      counts only while that bridge process lives; a bare agent id is an AI Workspace. */
-  async workspaceAgent() {
-    // The environment first: the bridge sets it and nothing in the browser can change it, so resetting
-    // the pref in about:config does not turn an agent's window back into an ordinary one (audit A6).
-    // The pref carries the same value and still counts on its own (it can only add the restriction).
+  /** What marks this engine as an agent's, read at once: {id, pid}, or null. The environment first: the bridge sets
+      it and nothing in the browser can change it, so resetting the pref in about:config does not turn an agent's
+      window back into an ordinary one (audit A6). The pref carries the same value and still counts on its own (it
+      can only add the restriction), but "agent:pid" (one of the user's profiles, opened for an agent) counts only in
+      the engine that bridge started, which has it in its environment: the same pref left in prefs.js by a bridge
+      that was killed is read again by later ordinary runs, where it must not count (audit A13, #827). */
+  #mark() {
     const fromEnv = Services.env.get(WORKSPACE_ENV);
     const value = fromEnv || Services.prefs.getStringPref(WORKSPACE_PREF, "");
     if (!value) {
-      return "";
+      return null;
     }
     const [id, pid] = value.split(":");
-    // "agent:pid" (one of the user's profiles, opened for an agent) counts only in the engine that
-    // bridge started (it sets the environment) and while the bridge lives. The same pref left in
-    // prefs.js is read again by later ordinary runs, where a reused PID must not count (audit A13).
-    if (pid && !(fromEnv && /^\d+$/.test(pid) && (await IOUtils.exists(`/proc/${pid}`)))) {
+    if (pid && !(fromEnv && /^\d+$/.test(pid))) {
+      return null;
+    }
+    return { id, pid };
+  }
+
+  /** The agent driving this window, if any. "agent:pid" (one of the user's profiles, opened for an agent)
+      counts only in the engine that bridge started and while that bridge process lives; a bare agent id is an
+      AI Workspace. */
+  async workspaceAgent() {
+    const mark = this.#mark();
+    if (!mark) {
+      return "";
+    }
+    if (mark.pid && !(await IOUtils.exists(`/proc/${mark.pid}`))) {
       return ""; // the agent's session ended: an ordinary window again
     }
-    return id;
+    return mark.id;
+  }
+
+  /** workspaceAgent() for the readers that cannot wait for it (a quick action's isUnsupported, the first run, the
+      layout's adoption): the same test of the mark, without the look for the bridge's process. An engine a bridge
+      started counts as the agent's even once that bridge is gone; it ends with it (parent-death signal), so this errs
+      only toward withholding what an agent's window does not offer. */
+  workspaceAgentNow() {
+    return this.#mark()?.id ?? "";
+  }
+
+  /** At the Shell's start, in an engine no bridge started: the four values a bridge that was killed while it drove
+      this profile left in it (R36, #827; launcher/nulavio_launcher/ai/workspace.py TEMPORARY_PREFS) go, so the
+      engine saves a prefs.js without them. Only with that bridge's "agent:pid" mark: an AI Workspace keeps its own,
+      and remote.prefs.recommended without the mark is not the Bridge's. True when they were taken out. */
+  async clearStaleMarks() {
+    if (Services.env.get(WORKSPACE_ENV) || !Services.prefs.getStringPref(WORKSPACE_PREF, "").includes(":")
+        || (await this.workspaceAgent())) {
+      return false;
+    }
+    for (const name of TEMPORARY_PREFS) {
+      if (Services.prefs.prefHasUserValue(name) && !Services.prefs.prefIsLocked(name)) {
+        Services.prefs.clearUserPref(name);
+      }
+    }
+    return true;
   }
 
   overview() {
@@ -389,33 +432,60 @@ class AI {
     for (const path of await IOUtils.getChildren(dir)) {
       const name = PathUtils.filename(path);
       if (!name.endsWith(".json")) {
-        continue;
+        continue; // also a request its bridge has not published yet (`<id>.tmp`, #838)
       }
       const id = name.slice(0, -5);
       if (!ID_RE.test(id) || this.#shown.has(id) || (await IOUtils.exists(PathUtils.join(dir, `${id}.seen`)))) {
         continue;
       }
-      if (await this.#placedByARun(path)) {
+      // A bridge gives up on a request no window took within a few seconds and removes it. One still here
+      // after its time was left by a bridge killed before its clean-up (#850), and one that cannot be read or
+      // says no time is no request either: neither gets a page, and their files go.
+      const body = await IOUtils.readJSON(path).catch(() => null);
+      const expires = Date.parse(body?.expires);
+      if (!Number.isFinite(expires) || expires <= Date.now()) {
+        await this.#forget(id);
+        continue;
+      }
+      if (await this.#placedByARun(path, body)) {
         continue; // the assistant's own task shows it, in its panel or its window (#onRunEvent)
+      }
+      if (!(await IOUtils.exists(path))) {
+        continue; // the call that asked ended since the read, and its bridge removed it: no marker for it (#838)
       }
       // First Nulavio window to see it takes it; the bridge then waits for the answer.
       if (!(await this.#claim(id))) {
         continue; // another Nulavio instance took it
+      }
+      if (!(await IOUtils.exists(path))) {
+        // The call that asked ended between the listing and the claim, and its bridge removed the request:
+        // the marker would stay for no one, and its page would only say it expired (#863).
+        await IOUtils.remove(PathUtils.join(dir, `${id}.seen`), { ignoreAbsent: true }).catch(console.error);
+        continue;
       }
       this.#shown.add(id);
       this.#open(`ai/request.html?id=${id}`);
     }
   }
 
+  /** Remove a request's files, in the bridge's own order (registry._remove_request): one not published yet
+      (#838), the answer and once more at the end, then the bridge's acknowledgement of an answer it took (#1328). */
+  async #forget(id) {
+    const dir = this.#requestsDir();
+    for (const suffix of [".tmp", ".answer", ".json", ".seen", ".answer", ".taken"]) {
+      await IOUtils.remove(PathUtils.join(dir, `${id}${suffix}`), { ignoreAbsent: true }).catch(console.error);
+    }
+  }
+
   /** A request the assistant's running task is about to place itself (its event follows within moments).
       Only for a task of this browser, the assistant's own agent, and for a short while: after that the
       watcher shows it like any other, so a request is never left without a page. */
-  async #placedByARun(path) {
+  async #placedByARun(path, body) {
     const tasks = [...this.#runs.values()].filter(run => run.kind === "task" && run.state === "running");
     if (!tasks.length) {
       return false;
     }
-    const [body, info] = await Promise.all([IOUtils.readJSON(path).catch(() => null), IOUtils.stat(path).catch(() => null)]);
+    const info = await IOUtils.stat(path).catch(() => null);
     const young = info && Date.now() - info.lastModified < PLACE_GRACE_MS;
     return Boolean(young && body?.client === "nulavio-assistant" && tasks.some(run => run.agentId === body.agent_id));
   }
@@ -517,8 +587,21 @@ class AI {
     return this.#assistant({ op: "allow-profile", allowed: Boolean(allowed) });
   }
 
-  assistantForget() {
-    return this.#assistant({ op: "forget" });
+  // The removal stops when the system keyring cannot confirm the API key is gone (#1324): before the agent is revoked
+  // or the settings are dropped. Its keyring codes are its own here (#1375): their words say the assistant was not
+  // removed and what to do, which the Vault's words for the same codes do not.
+  async assistantForget() {
+    try {
+      return await this.#assistant({ op: "forget" });
+    } catch (e) {
+      if (e?.code === "keyring-clear-failed") {
+        fail("forget-keyring-clear-failed");
+      }
+      if (e?.code === "keyring-unavailable") {
+        fail("forget-keyring-unavailable");
+      }
+      throw e;
+    }
   }
 
   /** The page the user may include now: the selected tab of `win`, as {tabId, url, title} (no text). */
@@ -1185,11 +1268,15 @@ class AI {
     }
   }
 
-  /** Where the agent driving this window acts: its AI Workspace, or one of the user's own profiles (by name). */
+  /** Where the agent driving this window acts: its AI Workspace, or one of the user's own profiles (by name); null
+      where no agent does. The kind goes by the same mark as workspaceAgent(): "agent:pid" is only ever written into
+      one of the user's profiles, a bare id into an AI Workspace. */
   workspaceTarget() {
-    // Without the pref (an older launcher), "agent:pid" is only ever written into one of the user's profiles.
-    const legacy = Services.prefs.getStringPref(WORKSPACE_PREF, "").includes(":") ? "profile" : "workspace";
-    const kind = Services.prefs.getStringPref(TARGET_PREF, legacy) === "profile" ? "profile" : "workspace";
+    const mark = this.#mark();
+    if (!mark) {
+      return null;
+    }
+    const kind = mark.pid ? "profile" : "workspace";
     return { kind, profile: kind === "profile" ? Services.prefs.getStringPref(TARGET_LABEL_PREF, "") : null };
   }
 

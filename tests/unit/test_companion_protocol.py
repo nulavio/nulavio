@@ -20,6 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 import nv1_vectors
+from fuse_cleanup import unmount_under
 from nulavio_launcher.vault import link, phone_session, profiles, sodium, storage
 from nulavio_launcher.vault.core import b64e
 from nulavio_launcher.vault.phone import DesktopIdentity, request_signing_input
@@ -90,9 +91,7 @@ class CompanionProtocolTest(unittest.TestCase):
         self.phone.new("Pixel de teste é")
 
     def _cleanup(self):
-        for mountpoint in sorted(storage.mounted_paths()):
-            if mountpoint.startswith(str(self.tmp)):
-                subprocess.run(["fusermount3", "-u", "-z", mountpoint], check=False, capture_output=True)
+        unmount_under(self.tmp, storage.mounted_paths())
         for dirpath, _dirs, _files in os.walk(self.tmp):
             os.chmod(dirpath, 0o700)
         shutil.rmtree(self.tmp, ignore_errors=True)

@@ -420,7 +420,11 @@
       display: none;
     }
     /* The protection state is never cut; a long profile name ends in an
-       ellipsis and keeps its full name in the chip's tooltip and label. */
+       ellipsis and keeps its full name in the chip's tooltip and label.
+       #1100: the clip is the name's own box, and under the row's tight line
+       height that box is shorter than the face's descent, so it cut the «g»
+       of «Banking» flat. The name takes the font's own line height: its box
+       grows by a few pixels inside the 24px chip, the band keeps its height. */
     #nulavio-band[nv-neutral]:not([nv-named]) .nv-band-protection {
       flex: none;
       white-space: nowrap;
@@ -434,6 +438,7 @@
       overflow-wrap: normal;
       white-space: nowrap;
       text-overflow: ellipsis;
+      line-height: normal;
     }
   }
 }
@@ -767,6 +772,7 @@
       font-weight: var(--nv-font-weight-medium);
       overflow: hidden;
       text-overflow: ellipsis; /* a long subdomain is the part that gives way: the registrable part never does */
+      line-height: normal; /* #1100: the clip keeps the descenders of «shopping.» or «my.» whole, as the name's does */
     }
     .nv-band-origin-host {
       flex: none;
