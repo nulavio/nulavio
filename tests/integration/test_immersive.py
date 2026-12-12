@@ -1878,6 +1878,303 @@ class ImmersiveTest(unittest.TestCase):
             self.m.set_context("content")
         self.assertTrue(returned, "the first return after activation must reach the address field")
 
+    def test_33_immersive_edge_reveals_titles_directly_and_restores_expand_on_hover(self):
+        """#1489: in Immersive with vertical tabs and expand-on-hover (Foco), touching the edge shows tab titles
+        directly at full width without a 50 px icon-only stage or a second delay. Preferences stay untouched,
+        leaving Immersive restores expand-on-hover (unless the user changed sidebar.visibility while in Immersive),
+        and a manually collapsed Lateral launcher also opens directly with titles and returns collapsed on exit."""
+        before = self.m.chrome(f"return {LAYOUT}.state(window).then(state => state.preset);")
+        self.addCleanup(self.apply_preset, before)
+        self.addCleanup(self.rest_pointer)
+        self.addCleanup(self.m.chrome, "Services.prefs.clearUserPref('sidebar.position_start');")
+
+        launcher_state = """
+            const r = document.getElementById("sidebar-container").getBoundingClientRect();
+            const page = document.getElementById("tabbrowser-tabbox").getBoundingClientRect();
+            const label = gBrowser.selectedTab.querySelector(".tab-label");
+            const lr = label ? label.getBoundingClientRect() : null;
+            return {
+              hover: document.documentElement.hasAttribute("sidebar-expand-on-hover"),
+              expanded: SidebarController.getUIState().launcherExpanded,
+              visibility: Services.prefs.getStringPref("sidebar.visibility"),
+              vertical: Services.prefs.getBoolPref("sidebar.verticalTabs"),
+              width: Math.round(r.width),
+              left: Math.round(r.left),
+              right: Math.round(r.right),
+              labelWidth: lr ? Math.round(lr.width) : 0,
+              page: [Math.round(page.left), Math.round(page.right)],
+            };
+        """
+
+        # Start outside Immersive in Foco (expand-on-hover): collapsed icon column, native hover active.
+        self.m.chrome("Services.prefs.setBoolPref('nulavio.layout.immersive', false);")
+        self.assertTrue(harness.wait_until(lambda: not self.window()["on"], 8))
+        self.apply_preset("focus")
+        self.rest_pointer()
+        self.assertTrue(
+            harness.wait_until(
+                lambda: (s := self.m.chrome(launcher_state))["hover"] and not s["expanded"] and s["width"] < 80, 8
+            ),
+            self.m.chrome(launcher_state),
+        )
+
+        # Turn Immersive on: expand-on-hover pauses without editing prefs, launcher is ready at full width.
+        self.m.chrome("Services.prefs.setBoolPref('nulavio.layout.immersive', true); gBrowser.selectedBrowser.focus();")
+        self.assertTrue(harness.wait_until(lambda: self.window()["on"] and self.m.chrome(STILL), 8))
+        rest = self.m.chrome(launcher_state)
+        self.assertEqual((rest["visibility"], rest["vertical"]), ("expand-on-hover", True), rest)
+        self.assertFalse(rest["hover"], f"expand-on-hover stayed active in Immersive: {rest}")
+        self.assertTrue(rest["expanded"], f"launcher stayed collapsed in Immersive: {rest}")
+        self.assertGreaterEqual(rest["width"], 200, rest)
+        self.assertEqual(self.m.chrome(f"return {LAYOUT}.state(window).then(s => s.preset);"), "focus")
+
+        # Touch the edge and record every frame: full width with titles from the first visible frame, zero page shift.
+        self.addCleanup(self.m.chrome, "if (window.nvTrace) window.nvTrace.on = false;")
+        self.m.chrome(TRACE)
+        self.m.chrome(EDGE)
+        self.assertTrue(
+            harness.wait_until(lambda: self.m.chrome(PARTS)["tabs"]["shown"] and self.m.chrome(STILL), 6),
+            self.m.chrome(PARTS),
+        )
+        shown = self.m.chrome(launcher_state)
+        frames = self.trace_end()
+        narrow_frames = [f["tabs"] for f in frames if visible(f["tabs"]) and (f["tabs"][2] - f["tabs"][0]) < 150]
+        self.assertEqual(narrow_frames, [], f"icon-only preview appeared before titles: {narrow_frames[:3]}")
+        self.assertGreaterEqual(shown["width"], 200, shown)
+        self.assertGreater(shown["labelWidth"], 20, f"tab title not visible on edge hover: {shown}")
+        self.assertEqual(shown["page"], rest["page"], "page shifted on edge hover")
+
+        # Leave Immersive: Foco's native expand-on-hover and collapsed icon strip return intact.
+        self.rest_pointer()
+        self.m.chrome("Services.prefs.setBoolPref('nulavio.layout.immersive', false);")
+        self.assertTrue(harness.wait_until(lambda: not self.window()["on"], 8))
+        self.assertTrue(
+            harness.wait_until(
+                lambda: (s := self.m.chrome(launcher_state))["hover"] and not s["expanded"] and s["width"] < 80, 8
+            ),
+            self.m.chrome(launcher_state),
+        )
+        self.assertEqual(self.m.chrome("return Services.prefs.getStringPref('sidebar.visibility');"), "expand-on-hover")
+
+        # If the user switches sidebar.visibility to always-show while in Immersive, exiting keeps always-show.
+        self.m.chrome("Services.prefs.setBoolPref('nulavio.layout.immersive', true); gBrowser.selectedBrowser.focus();")
+        self.assertTrue(harness.wait_until(lambda: self.window()["on"], 8))
+        self.m.chrome("Services.prefs.setStringPref('sidebar.visibility', 'always-show');")
+        self.m.chrome("Services.prefs.setBoolPref('nulavio.layout.immersive', false);")
+        self.assertTrue(harness.wait_until(lambda: not self.window()["on"], 8))
+        self.assertTrue(
+            harness.wait_until(
+                lambda: (s := self.m.chrome(launcher_state))["expanded"] and not s["hover"] and s["width"] >= 200, 8
+            ),
+            self.m.chrome(launcher_state),
+        )
+
+        # Manually collapsed Lateral launcher also opens directly with titles in Immersive and restores collapsed on exit.
+        self.apply_preset("lateral")
+        self.m.chrome("SidebarController._state.launcherExpanded = false;")
+        self.assertTrue(harness.wait_until(lambda: not self.m.chrome(launcher_state)["expanded"], 5))
+        self.m.chrome("Services.prefs.setBoolPref('nulavio.layout.immersive', true); gBrowser.selectedBrowser.focus();")
+        self.assertTrue(
+            harness.wait_until(lambda: self.window()["on"] and self.m.chrome(launcher_state)["expanded"], 8),
+            self.m.chrome(launcher_state),
+        )
+        self.m.chrome("Services.prefs.setBoolPref('nulavio.layout.immersive', false);")
+        self.assertTrue(
+            harness.wait_until(lambda: not self.window()["on"] and not self.m.chrome(launcher_state)["expanded"], 8),
+            self.m.chrome(launcher_state),
+        )
+
+    def test_34_same_side_panels_stay_visible_and_clickable_from_the_tab_list(self):
+        """#1489: opening Customize, History or Bookmarks on the same side (including from the launcher's footer
+        buttons) yields the tab list immediately so the panel's title, controls, content and close button stay
+        visible and clickable with no collapsed icon column intercepting clicks. Checked on both sides, in a narrow
+        window, with Pin (docked side by side), with reduced motion, and with keyboard/edge access to tabs."""
+        before = self.m.chrome(f"return {LAYOUT}.state(window).then(state => state.preset);")
+        size = self.m.chrome("return [window.outerWidth, window.outerHeight];")
+        self.addCleanup(self.apply_preset, before)
+        self.addCleanup(self.m.chrome, "window.resizeTo(arguments[0], arguments[1]);", size)
+        self.addCleanup(self.m.chrome, "SidebarController.hide();")
+        self.addCleanup(self.m.chrome, "Services.prefs.clearUserPref('sidebar.position_start');")
+        self.addCleanup(self.m.chrome, "Services.prefs.clearUserPref('ui.prefersReducedMotion');")
+        self.addCleanup(self.m.chrome, f"Services.prefs.clearUserPref('{OPPOSITE}');")
+        self.addCleanup(lambda: self.m.chrome(PIN)["pressed"] == "true" and self.m.chrome(PRESS_PIN))
+        self.addCleanup(self.rest_pointer)
+
+        click_tool = """
+            const sm = document.querySelector("sidebar-main");
+            const btn = sm?.shadowRoot?.querySelector(`moz-button[view="${arguments[0]}"]`);
+            if (!btn) return false;
+            btn.click();
+            return true;
+        """
+        panel_hits = """
+            const sc = document.getElementById("sidebar-container");
+            const sb = document.getElementById("sidebar-box");
+            const ph = document.getElementById("sidebar-panel-header");
+            const closeBtn = ph?.shadowRoot?.querySelector("moz-button");
+            const sbr = sb.getBoundingClientRect();
+            const scr = sc.getBoundingClientRect();
+            const cbr = closeBtn?.getBoundingClientRect();
+            const hit = (x, y) => {
+              const el = document.elementFromPoint(
+                Math.min(innerWidth - 2, Math.max(2, x)),
+                Math.min(innerHeight - 2, Math.max(2, y))
+              );
+              return Boolean(el && sb.contains(el) && !sc.contains(el));
+            };
+            const overlap =
+              sc.checkVisibility() &&
+              scr.right > 1 &&
+              scr.left < innerWidth - 1 &&
+              minOverlap(scr, sbr);
+            function minOverlap(a, b) {
+              return Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1
+                && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
+            }
+            return {
+              current: SidebarController.currentID,
+              launcher: [Math.round(scr.left), Math.round(scr.right), Math.round(scr.width)],
+              panel: [Math.round(sbr.left), Math.round(sbr.right), Math.round(sbr.width)],
+              overlap,
+              titleHit: hit(sbr.left + 32, sbr.top + 28),
+              leftControlHit: hit(sbr.left + 24, sbr.top + 110),
+              bodyHit: hit(sbr.left + sbr.width / 2, sbr.top + 160),
+              closeHit: cbr ? hit(cbr.left + cbr.width / 2, cbr.top + cbr.height / 2) : hit(sbr.right - 24, sbr.top + 28),
+              closeSpot: cbr ? [Math.round(cbr.left + cbr.width / 2), Math.round(cbr.top + cbr.height / 2)] : null,
+              origin: document.querySelector("#nulavio-band .nv-band-origin")?.checkVisibility() ?? false,
+            };
+        """
+
+        def reveal_edge(start: bool) -> None:
+            w, h = self.m.chrome("return [innerWidth, innerHeight];")
+            x = 2 if start else w - 2
+            self.m.set_context("chrome")
+            try:
+                move = {"type": "pointerMove", "duration": 20, "origin": "viewport", "x": x, "y": h // 2}
+                pointer = {"type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"}, "actions": [move]}
+                self.m.send("WebDriver:PerformActions", {"actions": [pointer]})
+            finally:
+                self.m.set_context("content")
+            self.assertTrue(
+                harness.wait_until(lambda: self.m.chrome(PARTS)["tabs"]["shown"] and self.m.chrome(STILL), 6),
+                self.m.chrome(PARTS),
+            )
+            self.m.set_context("chrome")
+            try:
+                inside = {
+                    "type": "pointerMove",
+                    "duration": 20,
+                    "origin": "viewport",
+                    "x": 60 if start else w - 60,
+                    "y": h // 2,
+                }
+                pointer = {"type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"}, "actions": [inside]}
+                self.m.send("WebDriver:PerformActions", {"actions": [pointer]})
+            finally:
+                self.m.set_context("content")
+
+        page_span = (
+            "const r = document.getElementById('tabbrowser-tabbox').getBoundingClientRect();"
+            "return [Math.round(r.left), Math.round(r.right)];"
+        )
+        side = "return document.documentElement.hasAttribute('sidebar-positionend');"
+        self.m.chrome("window.resizeTo(1440, 900);")
+        for preset in ("focus", "lateral"):
+            self.apply_preset(preset)
+            for start in (True, False):
+                self.m.chrome("Services.prefs.setBoolPref('sidebar.position_start', arguments[0]);", [start])
+                self.assertTrue(harness.wait_until(lambda s=start: self.m.chrome(side) is not s and self.m.chrome(STILL), 8))
+                for view in ("viewCustomizeSidebar", "viewHistorySidebar", "viewBookmarksSidebar"):
+                    with self.subTest(preset=preset, start=start, view=view):
+                        self.m.chrome("SidebarController.hide();")
+                        self.rest_pointer_at(start)
+                        self.assertTrue(
+                            harness.wait_until(lambda: not self.m.chrome(PARTS)["tabs"]["shown"] and self.m.chrome(STILL), 6)
+                        )
+                        reveal_edge(start)
+                        self.assertTrue(self.m.chrome(click_tool, [view]), f"tool button {view} not found")
+                        self.assertTrue(
+                            harness.wait_until(
+                                lambda v=view: (
+                                    self.m.chrome("return SidebarController.currentID;") == v
+                                    and not self.m.chrome(PARTS)["tabs"]["shown"]
+                                    and self.m.chrome(STILL)
+                                ),
+                                8,
+                            ),
+                            (preset, start, view, self.m.chrome(PARTS)),
+                        )
+                        hits = self.m.chrome(panel_hits)
+                        self.assertFalse(hits["overlap"], hits)
+                        self.assertTrue(
+                            hits["titleHit"] and hits["leftControlHit"] and hits["bodyHit"] and hits["closeHit"], hits
+                        )
+                        self.assertTrue(hits["origin"], "origin disappeared from the band")
+                        # Tabs remain reachable via the 4 px edge without shifting the page.
+                        page_before = self.m.chrome(page_span)
+                        reveal_edge(start)
+                        self.assertGreaterEqual(self.m.chrome(panel_hits)["launcher"][2], 200)
+                        page_during = self.m.chrome(page_span)
+                        self.assertEqual(page_during, page_before, "revealing tabs shifted the page")
+                        self.rest_pointer_at(start)
+                        self.assertTrue(
+                            harness.wait_until(lambda: not self.m.chrome(PARTS)["tabs"]["shown"] and self.m.chrome(STILL), 6)
+                        )
+                        # Real click on the panel's close button closes it.
+                        spot = self.m.chrome(panel_hits)["closeSpot"]
+                        self.assertIsNotNone(spot)
+                        self.m.chrome(CLICK_AT, [spot])
+                        self.assertTrue(harness.wait_until(lambda: not self.m.chrome("return SidebarController.isOpen;"), 6))
+
+        # Pin with Customize open on both sides: tab list docks beside the panel with zero overlap.
+        self.apply_preset("focus")
+        for start in (True, False):
+            with self.subTest(pinned=True, start=start):
+                self.m.chrome("Services.prefs.setBoolPref('sidebar.position_start', arguments[0]);", [start])
+                self.assertTrue(harness.wait_until(lambda s=start: self.m.chrome(side) is not s and self.m.chrome(STILL), 8))
+                self.rest_pointer_at(start)
+                self.m.chrome("SidebarController.show('viewCustomizeSidebar');")
+                self.assertTrue(
+                    harness.wait_until(lambda: self.m.chrome("return SidebarController.currentID;") == "viewCustomizeSidebar", 8)
+                )
+                self.m.chrome(PRESS_PIN)
+                self.assertTrue(harness.wait_until(lambda: self.m.chrome(PARTS)["tabs"]["shown"] and self.m.chrome(STILL), 6))
+                hits = self.m.chrome(panel_hits)
+                self.assertFalse(hits["overlap"], f"pinned tabs covered the panel: {hits}")
+                self.assertGreaterEqual(hits["launcher"][2], 200, hits)
+                self.assertTrue(hits["titleHit"] and hits["leftControlHit"] and hits["bodyHit"] and hits["closeHit"], hits)
+                self.m.chrome(PRESS_PIN + "gBrowser.selectedBrowser.focus();")
+                self.assertTrue(harness.wait_until(lambda: not self.m.chrome(PARTS)["tabs"]["shown"], 6))
+                self.m.chrome("SidebarController.hide();")
+
+        # Narrow window (760x700) + reduced motion: opening Customize from the list yields immediately.
+        self.m.chrome("Services.prefs.setBoolPref('sidebar.position_start', true);")
+        self.m.chrome("Services.prefs.setIntPref('ui.prefersReducedMotion', 1);")
+        self.m.chrome("window.resizeTo(760, 700);")
+        self.assertTrue(
+            harness.wait_until(lambda: self.m.chrome("return matchMedia('(prefers-reduced-motion: reduce)').matches;"), 5)
+        )
+        self.rest_pointer_at(True)
+        reveal_edge(True)
+        self.assertTrue(self.m.chrome(click_tool, ["viewCustomizeSidebar"]))
+        self.assertTrue(
+            harness.wait_until(
+                lambda: (
+                    self.m.chrome("return SidebarController.currentID;") == "viewCustomizeSidebar"
+                    and not self.m.chrome(PARTS)["tabs"]["shown"]
+                ),
+                6,
+            )
+        )
+        hits = self.m.chrome(panel_hits)
+        self.assertFalse(hits["overlap"], hits)
+        self.assertTrue(hits["titleHit"] and hits["leftControlHit"] and hits["bodyHit"] and hits["closeHit"], hits)
+        self.assertTrue(hits["origin"], hits)
+        # Keyboard focus in #sidebar-container still brings the tab list back cleanly.
+        self.m.chrome("SidebarController.sidebarMain.focusButtonGroup();")
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome(PARTS)["tabs"]["shown"], 5), self.m.chrome(PARTS))
+        self.m.chrome("SidebarController.hide(); gBrowser.selectedBrowser.focus();")
+
     def apply_preset(self, preset: str):
         layout = f"const d = arguments[arguments.length - 1]; {LAYOUT}.apply(window, arguments[0]).then(d, e => d(String(e)));"
         self.m.set_context("chrome")
