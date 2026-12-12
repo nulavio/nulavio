@@ -521,6 +521,25 @@ class SiteTest(unittest.TestCase):
                 if unqualified_server_figure(label, value):
                     unqualified.append(f"{page}: {label}: {value}")
         self.assertEqual(unqualified, [])
+        # #1276 (item 3, maintainer decision 2026-12-11): the DNS paragraph on the engineering pages keeps
+        # its claim specific to DNS instead of a broad "Nulavio receives nothing either way".
+        dns_copy = {
+            "pt-BR": (
+                "As consultas DNS vão para o resolvedor escolhido. O Nulavio não opera um resolvedor.",
+                "O Nulavio não recebe nada em nenhum dos casos.",
+            ),
+            "en-US": (
+                "DNS queries go to the selected resolver. Nulavio does not operate a resolver.",
+                "Nulavio receives nothing either way.",
+            ),
+        }
+        for page, locale in DOCUMENT.items():
+            with self.subTest(page=page, claim="s4-4"):
+                dns = next(n for n in self.tree(page).all("div") if n.attrs.get("id") == "s4-4")
+                text = " ".join(dns.text().split())
+                expected, retired = dns_copy[locale]
+                self.assertIn(expected, text)
+                self.assertNotIn(retired, text)
 
     def test_the_server_claim_check_reads_each_sentence_as_meant(self):
         refused = [
