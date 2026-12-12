@@ -124,10 +124,11 @@ async function act(action, finding) {
     const said = t(action === "undo" ? "guardUndone" : "guardKept");
     announce(left.length ? said : `${said} ${t("guardAllReviewed")}`); // the last one: the review is over
   } catch (e) {
-    announce(errorText(e), "error");
     // An undo that could do only part of it (one of the two search engines, #896) leaves its finding saying what is
     // still changed: the card says that now, not what it said before the click.
     await redraw();
+    // Redrawing the last card can announce "All reviewed". The write error must be the final announcement.
+    announce(errorText(e), "error");
   }
 }
 

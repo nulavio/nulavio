@@ -1046,11 +1046,69 @@ class GuardSearchUndoTest(unittest.TestCase):
         self.assertIsNone(case["found"])
         self.assertEqual(case["record"], self.WAS)
 
+    def test_a_successful_setter_can_leave_a_different_effective_default(self):
+        click = self.out["fallback"]["clicks"][0]
+        self.assertEqual(click.get("error"), "search-restore-default")
+        self.assertEqual(click["engine"], {"default": "C", "private": "B"})
+        self.assertEqual(click["saved"], {"before": self.WAS, "after": click["engine"]})
+
+    def test_linked_defaults_stay_linked(self):
+        click = self.out["linked"]["clicks"][0]
+        self.assertFalse(click["split"])
+        self.assertEqual(click["set"], [["default", "A", "user"]])
+        self.assertEqual(click["left"], 0)
+        self.assertEqual(click["engine"], {"default": "A", "private": "A"})
+
+    def test_a_disabled_feature_cannot_replace_the_regular_engine_with_the_private_one(self):
+        click = self.out["gated"]["clicks"][0]
+        self.assertEqual(click["engine"], {"default": "A", "private": "A"})
+        self.assertEqual(click["error"], "search-restore-private")
+        self.assertEqual(click["saved"], {"before": self.WAS, "after": click["engine"]})
+
+    def test_a_linked_regular_restore_preserves_an_already_correct_private_default(self):
+        click = self.out["coupledRegularOnly"]["clicks"][0]
+        self.assertEqual(click["engine"], {"default": "C", "private": "C"})
+        self.assertEqual(click["error"], "search-restore-default")
+        self.assertEqual(click["set"], [])
+
+    def test_a_second_external_change_preserves_the_original_target_in_each_context(self):
+        self.assertEqual(self.out["nextChange"], {"before": self.WAS, "after": {"default": "C", "private": "E"}})
+        self.assertEqual(self.out["nextClick"]["saved"], {"before": self.WAS, "after": {"default": "C", "private": "B"}})
+        self.assertIsNone(self.out["voluntary"])
+
+    def test_a_setter_failure_records_the_verified_defaults(self):
+        click = self.out["rejected"]["clicks"][0]
+        self.assertEqual(click["error"], "search-restore-private")
+        self.assertEqual(click["saved"], {"before": self.WAS, "after": {"default": "A", "private": "D"}})
+
+    def test_a_failed_record_write_recovers_from_the_last_durable_record(self):
+        for key, code, expected in [
+            ("diskPartial", "search-save-default", {"before": self.WAS, "after": {"default": "C", "private": "B"}}),
+            ("diskFullRestore", "search-save-restored", None),
+        ]:
+            with self.subTest(key=key):
+                failed = self.out[key]["failed"]
+                self.assertEqual(failed["error"], code)
+                self.assertEqual(failed["saved"], {"before": self.WAS, "after": self.NOW})
+                self.assertEqual(failed["finding"], expected)
+                self.assertEqual(self.out[key]["reopened"], expected)
+
+    def test_first_read_after_failed_start_compares_against_the_saved_baseline(self):
+        self.assertEqual(self.out["deferred"], {"before": self.WAS, "after": self.NOW})
+
+    def test_an_unavailable_service_keeps_a_recoverable_card(self):
+        case = self.out["unavailable"]
+        self.assertEqual(case["error"], "search-unreadable")
+        self.assertEqual(case["saved"], {"before": self.WAS, "after": self.NOW})
+
+    def test_a_legacy_card_without_a_previous_reading_is_retired(self):
+        self.assertEqual(self.out["legacy"], {"card": None, "record": self.NOW})
+
     def test_the_card_names_the_private_default_and_the_page_shows_what_is_left(self):
         review = (SHELL / "guard" / "review.js").read_text(encoding="utf-8")
         self.assertIn('t("guardSearchPrivate", [change("private")])', review)
-        catch = review[review.index('  } catch (e) {\n    announce(errorText(e), "error");') :]
-        self.assertIn("await redraw();", catch[: catch.index("\n}\n")])
+        catch = review.split("async function act(", 1)[1].split("} catch (e) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(catch.index("await redraw();"), catch.index('announce(errorText(e), "error");'))
         for name in ("en", "pt_BR"):
             words = locale(name)
             for key in ("err_engine_gone_default", "err_engine_gone_private", "guardSearchPrivate"):
