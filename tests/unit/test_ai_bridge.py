@@ -9759,8 +9759,15 @@ class AssistantForgetKeyringTest(Home):
                     self.assertIn(words, detail)
                     self.assertIn("tente de novo" if locale.startswith("pt") else "then try again", detail)
                     self.assertNotIn("\n", detail)
+                    pt = locale.startswith("pt")
+                    label = "detalhes" if pt else "details"
                     if tool == no_service:
-                        self.assertIn(self.NO_SERVICE, detail)
+                        self.assertIn("bloqueado" if pt else "locked", detail)
+                        self.assertIn(f"({label}: {self.NO_SERVICE})", detail)
+                    else:
+                        self.assertIn("secret-tool", detail)
+                        self.assertIn("a tempo" if pt else "in time", detail)
+                        self.assertNotIn(f"({label}:", detail)
                     self.assertTrue(assistant.state()["configured"])
                     self.assertFalse(registry.get(state["agent"]["id"]).get("revoked"))
 

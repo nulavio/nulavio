@@ -385,10 +385,12 @@ FORGET_KEYRING_EN = {
 }
 FORGET_KEYRING_PT = {
     "keyring-clear-failed": "O assistente não foi removido e as configurações foram mantidas. O chaveiro do sistema "
-    "não confirmou que a chave de API do assistente foi apagada. Desbloqueie ou inicie o chaveiro do sistema e tente de novo.",
+    "não confirmou que a chave de API do assistente foi apagada. Ele pode estar bloqueado ou fora de execução "
+    "nesta sessão. Desbloqueie ou inicie o chaveiro do sistema e tente de novo.",
     "keyring-unavailable": "O assistente não foi removido e as configurações foram mantidas. O chaveiro do sistema "
-    "está indisponível. Verifique se o chaveiro do sistema está instalado e em execução. Responda ao pedido de "
-    "desbloqueio, se houver, e tente de novo.",
+    "está indisponível. O secret-tool não foi encontrado ou o chaveiro não respondeu a tempo. "
+    "Verifique se o chaveiro do sistema está instalado e em execução. Responda ao pedido de desbloqueio, "
+    "se houver, e tente de novo.",
 }
 
 
