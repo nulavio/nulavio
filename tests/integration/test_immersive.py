@@ -2180,14 +2180,22 @@ class ImmersiveTest(unittest.TestCase):
         self.m.chrome("Services.prefs.setIntPref('ui.prefersReducedMotion', 1);")
         self.m.chrome("window.resizeTo(760, 700);")
         self.assertTrue(
-            harness.wait_until(lambda: self.m.chrome("return matchMedia('(prefers-reduced-motion: reduce)').matches;"), 5)
+            harness.wait_until(
+                lambda: (
+                    self.m.chrome("return innerWidth === 760 && matchMedia('(prefers-reduced-motion: reduce)').matches;")
+                    and not self.m.chrome(side)
+                    and self.m.chrome(STILL)
+                ),
+                5,
+            )
         )
         self.rest_pointer_at(True)
+        reveal_edge(True)
         self.m.chrome("window.focus();")
         self.assertTrue(harness.wait_until(lambda: self.m.chrome("return document.hasFocus();"), 5))
-        reveal_edge(True)
         self.assertTrue(self.m.chrome("return SidebarController.sidebarMain.focusButtonGroup();"))
-        self.assertTrue(self.m.chrome("return document.getElementById('sidebar-container').matches(':focus-within');"))
+        list_focus = "return document.hasFocus() && document.getElementById('sidebar-container').matches(':focus-within');"
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome(list_focus), 5), self.m.chrome(FOCUS))
         self.assertTrue(self.m.chrome(click_tool, ["viewCustomizeSidebar"]))
         self.assertTrue(
             harness.wait_until(
