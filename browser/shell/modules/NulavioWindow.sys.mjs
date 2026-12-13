@@ -22,6 +22,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   NulavioProfiles: "resource://builtin-addons/nulavio-shell/modules/NulavioProfiles.sys.mjs",
   NulavioRouting: "resource://builtin-addons/nulavio-shell/modules/NulavioRouting.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+  SidebarManager: "moz-src:///browser/components/sidebar/SidebarManager.sys.mjs",
   profileLockState: "resource://builtin-addons/nulavio-shell/modules/NulavioVaultState.sys.mjs",
 });
 const sheets = Cc["@mozilla.org/content/style-sheet-service;1"].getService(Ci.nsIStyleSheetService);
@@ -188,6 +189,7 @@ class WindowUI {
   #actionError = false;
   #startPageChecked = false;
   #read = false; // a refresh has read the profile's state once: until then a new row is left as built (#599)
+  #restoreSidebarRemoval = null;
 
   start() {
     if (this.#started) {
@@ -499,6 +501,52 @@ class WindowUI {
     };
   }
 
+  // #1490: in Firefox 161+, SidebarManager.onWidgetRemoved("sidebar-button") forces
+  // sidebar.verticalTabs = false and calls closeAllSidebars() when sidebar-button leaves
+  // every toolbar area (Bugzilla 1970015). In Immersive, vertical tabs are revealed by the
+  // side edge, keyboard focus and the band's pin, so removing the redundant button keeps
+  // them and marks Firefox's own introduced pref so a first-session removal survives restart.
+  // Done here rather than as an engine patch (ADR 0009 decision 7; same pattern as #ownPagesIdentity).
+  #keepVerticalTabsOnButtonRemoval() {
+    let manager;
+    try {
+      manager = lazy.SidebarManager;
+    } catch {
+      return null;
+    }
+    const native = manager?.onWidgetRemoved;
+    if (typeof native !== "function") {
+      return null;
+    }
+    const own = Object.getOwnPropertyDescriptor(manager, "onWidgetRemoved");
+    const guarded = async function (aWidgetId, ...rest) {
+      if (aWidgetId === "sidebar-button" && Services.prefs.getBoolPref(PREF_IMMERSIVE, false)) {
+        await Promise.resolve();
+        if (!lazy.CustomizableUI.getPlacementOfWidget(aWidgetId)) {
+          if (Services.prefs.getBoolPref(PREF_IMMERSIVE, false)) {
+            if (!Services.prefs.prefIsLocked("browser.toolbarbuttons.introduced.sidebar-button")) {
+              Services.prefs.setBoolPref("browser.toolbarbuttons.introduced.sidebar-button", true);
+            }
+            return;
+          }
+          return native.call(this, aWidgetId, ...rest);
+        }
+        return;
+      }
+      return native.call(this, aWidgetId, ...rest);
+    };
+    manager.onWidgetRemoved = guarded;
+    return () => {
+      if (manager.onWidgetRemoved === guarded) {
+        if (own) {
+          Object.defineProperty(manager, "onWidgetRemoved", own);
+        } else {
+          delete manager.onWidgetRemoved;
+        }
+      }
+    };
+  }
+
   /** For each new browser window, before CustomizableUI builds its toolbars: the band's toolbar. */
   prepareWindow(win) {
     const doc = win.document;
@@ -550,6 +598,9 @@ class WindowUI {
       return;
     }
     const doc = win.document;
+    if (!this.#restoreSidebarRemoval) {
+      this.#restoreSidebarRemoval = this.#keepVerticalTabsOnButtonRemoval();
+    }
     const sheet = this.#loadSheet(win);
     // The toolbar is usually there already (prepareWindow); a window that was open before the
     // Shell started gets it now. Registering a toolbar CustomizableUI already built does nothing.
@@ -2227,6 +2278,8 @@ class WindowUI {
     for (const win of this.#windows.keys()) {
       this.#detach(win);
     }
+    this.#restoreSidebarRemoval?.();
+    this.#restoreSidebarRemoval = null;
     Services.catMan.deleteCategoryEntry(EARLY_WINDOW, EARLY_ENTRY, false);
     lazy.CustomizableUI.destroyWidget(WIDGET);
     lazy.CustomizableUI.unregisterArea(AREA);
