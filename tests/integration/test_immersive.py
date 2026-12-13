@@ -1895,7 +1895,7 @@ class ImmersiveTest(unittest.TestCase):
             const lr = label ? label.getBoundingClientRect() : null;
             return {
               hover: document.documentElement.hasAttribute("sidebar-expand-on-hover"),
-              expanded: SidebarController.getUIState().launcherExpanded,
+              expanded: SidebarController._state.launcherExpanded,
               visibility: Services.prefs.getStringPref("sidebar.visibility"),
               vertical: Services.prefs.getBoolPref("sidebar.verticalTabs"),
               width: Math.round(r.width),
@@ -1944,7 +1944,8 @@ class ImmersiveTest(unittest.TestCase):
         self.assertGreater(shown["labelWidth"], 20, f"tab title not visible on edge hover: {shown}")
         self.assertEqual(shown["page"], rest["page"], "page shifted on edge hover")
 
-        # Leave Immersive: Foco's native expand-on-hover and collapsed icon strip return intact.
+        # Escape during Immersive must not consume the first native hover on return to Foco.
+        self.m.chrome("SidebarController.collapseOnEscape();")
         self.rest_pointer()
         self.m.chrome("Services.prefs.setBoolPref('nulavio.layout.immersive', false);")
         self.assertTrue(harness.wait_until(lambda: not self.window()["on"], 8))
@@ -1955,6 +1956,16 @@ class ImmersiveTest(unittest.TestCase):
             self.m.chrome(launcher_state),
         )
         self.assertEqual(self.m.chrome("return Services.prefs.getStringPref('sidebar.visibility');"), "expand-on-hover")
+
+        tracking = "return MousePosTracker._listeners.has(SidebarController) && !SidebarController._activeViewTransition;"
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome(tracking), 5))
+        self.m.chrome(EDGE)
+        self.assertTrue(
+            harness.wait_until(lambda: self.m.chrome(launcher_state)["expanded"] and self.m.chrome(tracking), 5),
+            self.m.chrome(launcher_state),
+        )
+        self.m.chrome(AWAY)
+        self.assertTrue(harness.wait_until(lambda: not self.m.chrome(launcher_state)["expanded"], 5))
 
         # If the user switches sidebar.visibility to always-show while in Immersive, exiting keeps always-show.
         self.m.chrome("Services.prefs.setBoolPref('nulavio.layout.immersive', true); gBrowser.selectedBrowser.focus();")
@@ -1978,11 +1989,17 @@ class ImmersiveTest(unittest.TestCase):
             harness.wait_until(lambda: self.window()["on"] and self.m.chrome(launcher_state)["expanded"], 8),
             self.m.chrome(launcher_state),
         )
+        self.assertGreaterEqual(self.m.chrome(launcher_state)["width"], 200)
+        # The last-window backup and session restore use this snapshot, even before the window unloads.
+        self.assertFalse(self.m.chrome("return SidebarController.getUIState().launcherExpanded;"))
         self.m.chrome("Services.prefs.setBoolPref('nulavio.layout.immersive', false);")
         self.assertTrue(
             harness.wait_until(lambda: not self.window()["on"] and not self.m.chrome(launcher_state)["expanded"], 8),
             self.m.chrome(launcher_state),
         )
+
+        self.m.chrome("SidebarController._state.launcherExpanded = true;")
+        self.assertTrue(self.m.chrome("return SidebarController.getUIState().launcherExpanded;"))
 
     def test_34_same_side_panels_stay_visible_and_clickable_from_the_tab_list(self):
         """#1489: opening Customize, History or Bookmarks on the same side (including from the launcher's footer
@@ -2155,7 +2172,11 @@ class ImmersiveTest(unittest.TestCase):
             harness.wait_until(lambda: self.m.chrome("return matchMedia('(prefers-reduced-motion: reduce)').matches;"), 5)
         )
         self.rest_pointer_at(True)
+        self.m.chrome("window.focus();")
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome("return document.hasFocus();"), 5))
         reveal_edge(True)
+        self.assertTrue(self.m.chrome("return SidebarController.sidebarMain.focusButtonGroup();"))
+        self.assertTrue(self.m.chrome("return document.getElementById('sidebar-container').matches(':focus-within');"))
         self.assertTrue(self.m.chrome(click_tool, ["viewCustomizeSidebar"]))
         self.assertTrue(
             harness.wait_until(
@@ -2170,10 +2191,43 @@ class ImmersiveTest(unittest.TestCase):
         self.assertFalse(hits["overlap"], hits)
         self.assertTrue(hits["titleHit"] and hits["leftControlHit"] and hits["bodyHit"] and hits["closeHit"], hits)
         self.assertTrue(hits["origin"], hits)
+        panel_focus = "return document.getElementById('sidebar-box').contains(document.activeElement);"
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome(panel_focus), 5), self.m.chrome(FOCUS))
         # Keyboard focus in #sidebar-container still brings the tab list back cleanly.
-        self.m.chrome("SidebarController.sidebarMain.focusButtonGroup();")
+        self.assertTrue(self.m.chrome("return SidebarController.sidebarMain.focusButtonGroup();"))
         self.assertTrue(harness.wait_until(lambda: self.m.chrome(PARTS)["tabs"]["shown"], 5), self.m.chrome(PARTS))
         self.m.chrome("SidebarController.hide(); gBrowser.selectedBrowser.focus();")
+
+    def test_35_a_same_side_panel_takes_priority_over_background_tab_notifications(self):
+        """#1489: a background tab can announce itself, but cannot obscure a panel being opened or already open."""
+        before = self.m.chrome(f"return {LAYOUT}.state(window).then(state => state.preset);")
+        self.addCleanup(self.apply_preset, before)
+        self.addCleanup(self.m.chrome, f"Services.prefs.clearUserPref('{OPPOSITE}');")
+        self.addCleanup(self.m.chrome, "SidebarController.hide(); gBrowser.selectedBrowser.focus();")
+        self.addCleanup(
+            self.m.chrome, "for (const tab of window.nvOpened ?? []) gBrowser.removeTab(tab); delete window.nvOpened;"
+        )
+        self.m.chrome(f"Services.prefs.setBoolPref('{OPPOSITE}', false);")
+        self.apply_preset("focus")
+        self.rest_pointer()
+        add = "(window.nvOpened ??= []).push(gBrowser.addTrustedTab('about:blank'));"
+        self.m.chrome(add)
+        self.assertTrue(harness.wait_until(lambda: self.window()["hold"] == "tabs" and self.m.chrome(PARTS)["tabs"]["shown"], 5))
+        self.m.chrome("SidebarController.show('viewHistorySidebar');")
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome("return SidebarController.isOpen;"), 5))
+        self.assertNotIn("tabs", self.window()["hold"] or "")
+        delays = """
+            return document.getElementById('sidebar-container').getAnimations()
+              .filter(a => a.transitionProperty === 'translate').map(a => a.effect.getTiming().delay);
+        """
+        self.assertFalse(any(self.m.chrome(delays)), "the background notification delayed the exit")
+        self.assertTrue(harness.wait_until(lambda: not self.m.chrome(PARTS)["tabs"]["shown"], 5))
+        # Queue the observation behind the TabOpen handler's own next-turn decision.
+        self.addCleanup(self.m.chrome, "delete window.nvChecked;")
+        self.m.chrome(add + "window.nvChecked = false; window.setTimeout(() => window.nvChecked = true, 0);")
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome("return window.nvChecked;"), 5))
+        self.assertNotIn("tabs", self.window()["hold"] or "")
+        self.assertFalse(self.m.chrome(PARTS)["tabs"]["shown"])
 
     def apply_preset(self, preset: str):
         layout = f"const d = arguments[arguments.length - 1]; {LAYOUT}.apply(window, arguments[0]).then(d, e => d(String(e)));"
