@@ -529,6 +529,11 @@ async function applyPreset(target, preset, ticket) {
         // Showing the launcher affects only its expansion/visibility, keeping
         // open panels, widths, position, tools and tab/group data intact.
         showLauncher(sidebar._state, preset === "lateral");
+        if (preset === "lateral") {
+          // Selecting Lateral explicitly replaces a temporary Immersive expansion even
+          // when neither native preference changes. Only notify windows we actually updated.
+          Services.obs.notifyObservers(w, "nulavio-lateral-selected");
+        }
         // The engine drops a hover toggle that a later one superseded (_expandOnHoverToggleID).
         await sidebar.toggleExpandOnHover(preset === "focus");
         if (!current()) {

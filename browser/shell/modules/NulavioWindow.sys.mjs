@@ -48,7 +48,7 @@ const SHELL = "shell@nulavio.net";
 const HTML = "http://www.w3.org/1999/xhtml";
 // nulavio-ai-agent-files-changed: the driving agent's registry or the emergency stop changed (NulavioAI).
 const TOPICS = ["browser-delayed-startup-finished", "nulavio-ai-window-changed", "nulavio-guard-changed",
-  "nulavio-ai-agent-files-changed", "nulavio-ai-activity-changed"];
+  "nulavio-ai-agent-files-changed", "nulavio-ai-activity-changed", "nulavio-lateral-selected"];
 // Fixed paths only. Query strings, fragments, titles and page text never name a trusted surface.
 const SURFACES = Object.freeze({
   "/newtab/newtab.html": "newtabTitle",
@@ -245,6 +245,10 @@ class WindowUI {
   }
 
   observe(win, topic, data) {
+    if (topic === "nulavio-lateral-selected") {
+      this.#forgetSavedLauncher(this.#windows.get(win));
+      return;
+    }
     if (topic === "nsPref:changed" && data === PREF_HIDE_TITLE) {
       this.#pageTitle(true);
       return;
@@ -255,8 +259,7 @@ class WindowUI {
       for (const window of this.#windows.keys()) {
         const state = this.#windows.get(window);
         if (state?.savedLauncher && (!vertical || visibility !== state.savedLauncher.visibility)) {
-          state.savedLauncher.restoreSnapshot?.();
-          state.savedLauncher = null;
+          this.#forgetSavedLauncher(state);
         }
         this.#syncImmersiveLauncher(window);
       }
@@ -1398,10 +1401,16 @@ class WindowUI {
     }
   }
 
+  #forgetSavedLauncher(state) {
+    if (state?.savedLauncher) {
+      state.savedLauncher.restoreSnapshot?.();
+      state.savedLauncher = null;
+    }
+  }
+
   #restoreImmersiveLauncher(win, state) {
     const saved = state.savedLauncher;
-    saved?.restoreSnapshot?.();
-    state.savedLauncher = null;
+    this.#forgetSavedLauncher(state);
     const sidebar = win.SidebarController;
     if (!saved || win.closed || !sidebar?._state || sidebar.uninitializing) {
       return;
