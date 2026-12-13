@@ -452,13 +452,16 @@
   }
 }
 
-/* #138: "Perguntar ao assistente" is never offered in a private window. The menus API sets an item's
+/* #138: the assistant and cross-profile link actions stay hidden in private windows. The menus API sets an item's
    visibility for every window at once, and the Shell could only change it once the menu was already
    on screen (menus.onShown), so a private window showed the item until the event page had run. This
-   window's own sheet holds before the menu's first frame and after any rebuild of its items. The id
-   is the engine's for the Shell's item "nulavio-ask-selection" (ext-menus.js, elementId). */
+   window's own sheet holds before the menu's first frame and after any rebuild of its items. The ids
+   are assigned by the engine (ext-menus.js, elementId). */
 @-moz-document url("chrome://browser/content/browser.xhtml") {
   :root[privatebrowsingmode] #contentAreaContextMenu #shell_nulavio_net-menuitem-_nulavio-ask-selection {
+    display: none;
+  }
+  :root[privatebrowsingmode] #contentAreaContextMenu #shell_nulavio_net-menuitem-_nulavio-open-link-in {
     display: none;
   }
 }
