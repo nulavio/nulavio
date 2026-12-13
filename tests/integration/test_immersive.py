@@ -2001,6 +2001,17 @@ class ImmersiveTest(unittest.TestCase):
         self.m.chrome("SidebarController._state.launcherExpanded = true;")
         self.assertTrue(self.m.chrome("return SidebarController.getUIState().launcherExpanded;"))
 
+        # An explicit Lateral selection applies even when the two sidebar prefs already match.
+        self.m.chrome("SidebarController._state.launcherExpanded = false;")
+        self.m.chrome("Services.prefs.setBoolPref('nulavio.layout.immersive', true); gBrowser.selectedBrowser.focus();")
+        self.assertTrue(harness.wait_until(lambda: self.window()["on"] and self.m.chrome(launcher_state)["expanded"], 8))
+        self.assertFalse(self.m.chrome("return SidebarController.getUIState().launcherExpanded;"))
+        self.assertEqual(self.apply_preset("lateral")["preset"], "lateral")
+        self.assertTrue(self.m.chrome("return SidebarController.getUIState().launcherExpanded;"))
+        self.m.chrome("Services.prefs.setBoolPref('nulavio.layout.immersive', false);")
+        self.assertTrue(harness.wait_until(lambda: not self.window()["on"] and self.m.chrome(STILL), 8))
+        self.assertTrue(self.m.chrome(launcher_state)["expanded"])
+
     def test_34_same_side_panels_stay_visible_and_clickable_from_the_tab_list(self):
         """#1489: opening Customize, History or Bookmarks on the same side (including from the launcher's footer
         buttons) yields the tab list immediately so the panel's title, controls, content and close button stay
