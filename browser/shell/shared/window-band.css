@@ -540,9 +540,10 @@
       block-size: var(--nulavio-band-size);
       border-block-end: 1px solid var(--nv-color-border-subtle);
     }
-    /* Over the page the nav-bar no longer has the window frame behind it. Paint the theme's
-       frame here, with its toolbar tint only when the nav-bar isn't the titlebar. */
-    #nav-bar {
+    /* Over the page the revealed toolbars (#TabsToolbar, #nav-bar, #toolbar-menubar,
+       #PersonalToolbar, #notifications-toolbar) no longer have the window frame behind them.
+       Paint the theme's frame here, with its toolbar tint only when a bar isn't the titlebar. */
+    #navigator-toolbox > toolbar.browser-toolbar:not(#nulavio-band) {
       --nulavio-frame-fill: var(--toolbox-background-color);
       --nulavio-toolbar-tint: image(var(--toolbar-background-color));
       /* GTK can supply a translucent frame colour. Canvas stays opaque beneath the theme. */
