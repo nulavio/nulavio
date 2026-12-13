@@ -740,12 +740,40 @@
     }
     #browser:has(> #nulavio-immersive-edge:hover) > #sidebar-container,
     &[nulavio-immersive-hold~="tabs"] #sidebar-container,
-    #sidebar-container:is(:hover, :focus-within, :has([open]:not([open="false"]))) {
+    &:not([nulavio-immersive-tabs-yield]) #sidebar-container:is(:hover, :focus-within),
+    #sidebar-container:has([open]:not([open="false"])) {
       translate: 0;
       pointer-events: auto;
       view-transition-name: sidebar-launcher; /* the engine's own (sidebar.css) */
       box-shadow: var(--nv-elevation-3); /* only while it is over the page: out of view it casts nothing on it */
       --nulavio-list-slide: translate var(--nv-motion-duration-fast) var(--nv-motion-easing-enter);
+    }
+    /* #1489: opening a same-side panel from the tab list yields the list at once so the panel is
+       immediately visible and clickable, without the 600 ms hover hold. */
+    &[nulavio-immersive-tabs-yield] #sidebar-container {
+      --nulavio-list-slide: translate var(--nv-motion-duration-fast) var(--nv-motion-easing-exit);
+    }
+    /* #1489: when pinned with a same-side panel open, keep the tab list in flow beside the panel so
+       both stay fully visible and clickable without covering each other. Below 32 rem a narrow
+       window cannot fit both columns side by side without clipping the panel. */
+    @media (min-width: 32rem) {
+      &:not([nulavio-panel-opposite]):has(#nulavio-band .nv-band-pin[aria-pressed="true"]) #browser:has(> #sidebar-box[sidebar-panel-open]) {
+        > #nulavio-immersive-edge {
+          display: none;
+        }
+        > #sidebar-container {
+          position: static;
+          inset: auto;
+          margin-block-start: var(--nulavio-immersive-toolbar-size, 0px);
+          translate: none;
+          pointer-events: auto;
+          box-shadow: none;
+          transition: none;
+        }
+        > #sidebar-box {
+          margin-inline: 0;
+        }
+      }
     }
 
     /* The site, in the middle of the band: the registrable part in the band's text colour, the rest quieter. */

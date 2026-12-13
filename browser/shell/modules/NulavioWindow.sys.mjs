@@ -48,7 +48,7 @@ const SHELL = "shell@nulavio.net";
 const HTML = "http://www.w3.org/1999/xhtml";
 // nulavio-ai-agent-files-changed: the driving agent's registry or the emergency stop changed (NulavioAI).
 const TOPICS = ["browser-delayed-startup-finished", "nulavio-ai-window-changed", "nulavio-guard-changed",
-  "nulavio-ai-agent-files-changed", "nulavio-ai-activity-changed"];
+  "nulavio-ai-agent-files-changed", "nulavio-ai-activity-changed", "nulavio-lateral-selected"];
 // Fixed paths only. Query strings, fragments, titles and page text never name a trusted surface.
 const SURFACES = Object.freeze({
   "/newtab/newtab.html": "newtabTitle",
@@ -78,6 +78,10 @@ const STILL_PANELS = Object.freeze(
 );
 // ADR 0009: the toolbar and the tab list hide; the band stays and carries the origin.
 const PREF_IMMERSIVE = "nulavio.layout.immersive";
+// #1489: in Immersive with vertical tabs, expand-on-hover is paused without editing prefs so the
+// edge reveals tab titles directly; the window's prior expansion state comes back on exit.
+const PREF_SIDEBAR_VISIBILITY = "sidebar.visibility";
+const PREF_SIDEBAR_VERTICAL = "sidebar.verticalTabs";
 // #1198: a brush across the band gets no return interval. Someone who paused to use the toolbar
 // can cross a strip of page and re-enter the controls directly, without visiting the band again.
 const TOOLBAR_DWELL_MS = 160;
@@ -225,6 +229,8 @@ class WindowUI {
     Services.prefs.addObserver(PREF_IMMERSIVE, this);
     Services.prefs.addObserver(PREF_FIRSTRUN, this);
     Services.prefs.addObserver(PREF_HIDE_TITLE, this);
+    Services.prefs.addObserver(PREF_SIDEBAR_VISIBILITY, this);
+    Services.prefs.addObserver(PREF_SIDEBAR_VERTICAL, this);
     this.#pageTitle(false);
     this.#unsubscribe = lazy.NulavioProfiles.subscribe(() => this.refresh());
     for (const win of Services.wm.getEnumerator("navigator:browser")) {
@@ -239,8 +245,24 @@ class WindowUI {
   }
 
   observe(win, topic, data) {
+    if (topic === "nulavio-lateral-selected") {
+      this.#forgetSavedLauncher(this.#windows.get(win));
+      return;
+    }
     if (topic === "nsPref:changed" && data === PREF_HIDE_TITLE) {
       this.#pageTitle(true);
+      return;
+    }
+    if (topic === "nsPref:changed" && (data === PREF_SIDEBAR_VISIBILITY || data === PREF_SIDEBAR_VERTICAL)) {
+      const vertical = Services.prefs.getBoolPref(PREF_SIDEBAR_VERTICAL, false);
+      const visibility = Services.prefs.getStringPref(PREF_SIDEBAR_VISIBILITY, "");
+      for (const window of this.#windows.keys()) {
+        const state = this.#windows.get(window);
+        if (state?.savedLauncher && (!vertical || visibility !== state.savedLauncher.visibility)) {
+          this.#forgetSavedLauncher(state);
+        }
+        this.#syncImmersiveLauncher(window);
+      }
       return;
     }
     if (topic === "nsPref:changed") {
@@ -664,9 +686,39 @@ class WindowUI {
     const opened = event => this.#backgroundTab(win, event.target);
     win.gBrowser.tabContainer.addEventListener("TabOpen", opened);
     // ...and a side panel just opened on the other side of the page is shown for a moment there, as a tab opened in
-    // the background is (#346).
+    // the background is (#346); on the same side, the tab list yields at once so the panel stays operable (#1489).
+    const sidebarContainer = doc.getElementById("sidebar-container");
+    const sidebarBox = doc.getElementById("sidebar-box");
+    const panelShow = () => this.#yieldTabsForPanel(win);
+    sidebarBox?.addEventListener("sidebar-show", panelShow);
     const panelShown = () => this.#panelShown(win);
     win.addEventListener("SidebarShown", panelShown);
+    const edgeEnter = () => this.#clearTabsYield(win);
+    edge.addEventListener("mouseenter", edgeEnter);
+    const tabsTransitionEnd = event => {
+      if (event.target === sidebarContainer && event.propertyName === "translate") {
+        this.#maybeClearTabsYield(win);
+      }
+    };
+    const tabsFocusIn = () => this.#onTabsFocusIn(win);
+    const tabsMouseLeave = () => this.#maybeClearTabsYield(win);
+    sidebarContainer?.addEventListener("transitionend", tabsTransitionEnd);
+    sidebarContainer?.addEventListener("focusin", tabsFocusIn);
+    sidebarContainer?.addEventListener("mouseleave", tabsMouseLeave);
+    // #1489: pause native expand-on-hover and keep vertical tabs expanded while Immersive is active,
+    // without touching user prefs; restore on exit, fullscreen, customize mode or block.
+    const launcherObserver = new win.MutationObserver(() => this.#syncImmersiveLauncher(win));
+    launcherObserver.observe(doc.documentElement, {
+      attributes: true,
+      attributeFilter: ["sidebar-expand-on-hover", "inFullscreen", "inDOMFullscreen", "customizing"],
+    });
+    if (sidebarContainer) {
+      launcherObserver.observe(sidebarContainer, {
+        attributes: true,
+        attributeFilter: ["sidebar-launcher-expanded", "hidden"],
+      });
+    }
+    win.SidebarController?.promiseInitialized?.then(() => this.#windows.has(win) && this.#syncImmersiveLauncher(win)).catch(() => {});
     // ...and the keyboard in that panel. The panel's page is a document of its own, so the chrome's :focus-within does
     // not see the keyboard there (window-band.css); the window root sees focus move in every document of the window.
     const panelFocus = () => win.setTimeout(() => this.#panelFocusHold(win), 0);
@@ -776,7 +828,10 @@ class WindowUI {
     const pointerReturn = this.#toolbarPointerReturn(win, bar.parentNode);
     const menuItem = this.#addViewMenuItem(win);
     this.#windows.set(win, { bar, compact, fullscreen, line, sheet, progress, header, unload, pointer, screenObserver, identityObserver, edge,
-      popup, sharing, deviceIcons, opened, drag, dialog, downloads, notices, sizes, outside, pointerReturn, menuItem, panelEdge, panelShown, panelFocus, sides, holds: new Map(), on: false, named: false, noticeTimer: null, safety: null, restoreGroupPalette: this.#groupPalette(win),
+      popup, sharing, deviceIcons, opened, drag, dialog, downloads, notices, sizes, outside, pointerReturn, menuItem, panelEdge, panelShow, panelShown,
+      panelFocus, sides, sidebarContainer, sidebarBox, edgeEnter, tabsTransitionEnd, tabsFocusIn, tabsMouseLeave, launcherObserver,
+      savedLauncher: null, syncingLauncher: false, yieldingFocus: false, yieldTimer: null,
+      holds: new Map(), on: false, named: false, noticeTimer: null, safety: null, restoreGroupPalette: this.#groupPalette(win),
       restoreIdentity: this.#ownPagesIdentity(win) });
     this.#downloadHold(win);
     this.#noticeHold(win);
@@ -1161,6 +1216,10 @@ class WindowUI {
       state.on = on;
     }
     root.toggleAttribute("nulavio-immersive", state.on);
+    if (!state.on) {
+      this.#clearTabsYield(win);
+    }
+    this.#syncImmersiveLauncher(win);
     const pin = win.document.querySelector(".nv-band-pin"); // also where customizing put the band's widget
     if (!wanted && pin && state.holds.delete(pin)) {
       pin.setAttribute("aria-pressed", "false"); // the mode turned off: a pin does not wait for the next time
@@ -1193,6 +1252,7 @@ class WindowUI {
     const pinned = !state.holds.has(pin);
     if (pinned) {
       state.holds.set(pin, "tabs toolbar");
+      this.#clearTabsYield(win);
     } else {
       state.holds.delete(pin);
     }
@@ -1214,6 +1274,10 @@ class WindowUI {
         return;
       }
       const part = win.gBrowser.tabContainer.getAttribute("orient") === "vertical" ? "tabs" : "toolbar";
+      // A notification must not take a same-side panel away from the person using it.
+      if (part === "tabs" && win.SidebarController?.isOpen && !win.document.documentElement.hasAttribute("nulavio-panel-opposite")) {
+        return;
+      }
       state.holds.set(tab, part);
       this.#applyImmersive(win);
       win.setTimeout(() => {
@@ -1226,11 +1290,15 @@ class WindowUI {
 
   /** #346: a side panel on the other side of the page (#527) has its own edge in Immersive. One just opened (the
       assistant's key, a launcher button, a menu) comes into view for a moment, as a tab opened in the background does,
-      and stays while the pointer or the keyboard is in it. */
+      and stays while the pointer or the keyboard is in it. On the same side (#1489), the tab list yields at once. */
   #panelShown(win) {
     const state = this.#windows.get(win);
     const root = win.document.documentElement;
-    if (!state || !root.hasAttribute("nulavio-immersive") || !root.hasAttribute("nulavio-panel-opposite")) {
+    if (!state || !root.hasAttribute("nulavio-immersive")) {
+      return;
+    }
+    if (!root.hasAttribute("nulavio-panel-opposite")) {
+      this.#yieldTabsForPanel(win);
       return;
     }
     const box = win.document.getElementById("sidebar-box");
@@ -1242,6 +1310,223 @@ class WindowUI {
         this.#applyImmersive(win);
       }
     }, BACKGROUND_TAB_MS);
+  }
+
+  /** #1489: whether Immersive is actively hiding vertical tabs in this window (not fullscreen, customize or blocked). */
+  #immersiveActiveForLauncher(win, state) {
+    const root = win.document.documentElement;
+    return Boolean(
+      state?.on
+        && !root.hasAttribute("inFullscreen")
+        && !root.hasAttribute("inDOMFullscreen")
+        && !root.hasAttribute("customizing")
+        && Services.prefs.getBoolPref(PREF_SIDEBAR_VERTICAL, false)
+    );
+  }
+
+  // The last window backup, SessionStore and newly opened windows all read this per-window
+  // snapshot. The expanded strip is temporary, even if the window closes before Immersive ends.
+  #preserveCollapsedLauncher(model) {
+    const own = Object.getOwnPropertyDescriptor(model, "getProperties");
+    const native = model.getProperties;
+    function snapshot() {
+      return { ...native.call(this), launcherExpanded: false };
+    }
+    model.getProperties = snapshot;
+    return () => {
+      if (model.getProperties === snapshot) {
+        if (own) {
+          Object.defineProperty(model, "getProperties", own);
+        } else {
+          delete model.getProperties;
+        }
+      }
+    };
+  }
+
+  /** #1489: in Immersive with vertical tabs, pause native expand-on-hover and keep the launcher expanded so
+      touching the edge reveals titles directly without the narrow icon stage; restore the saved state on exit
+      without writing any preference. */
+  #syncImmersiveLauncher(win) {
+    const state = this.#windows.get(win);
+    const sidebar = win.SidebarController;
+    if (!state || state.syncingLauncher || win.closed || !sidebar?._state || sidebar.uninitializing) {
+      return;
+    }
+    const root = win.document.documentElement;
+    const doc = win.document;
+    const active = this.#immersiveActiveForLauncher(win, state);
+    const visibility = Services.prefs.getStringPref(PREF_SIDEBAR_VISIBILITY, "");
+    state.syncingLauncher = true;
+    try {
+      if (active) {
+        if (!sidebar._state.launcherExpandable) {
+          return;
+        }
+        const hoverOn = root.hasAttribute("sidebar-expand-on-hover");
+        const collapsed = sidebar._state.launcherVisible && !sidebar._state.launcherExpanded;
+        if (!hoverOn && !collapsed) {
+          return;
+        }
+        if (!state.savedLauncher) {
+          state.savedLauncher = {
+            visibility,
+            expandOnHover: hoverOn,
+            expanded: Boolean(sidebar._state.launcherExpanded),
+            restoreSnapshot: hoverOn ? null : this.#preserveCollapsedLauncher(sidebar._state),
+          };
+        } else if (hoverOn) {
+          state.savedLauncher.visibility = visibility;
+          state.savedLauncher.expandOnHover = true;
+          state.savedLauncher.expanded = false;
+        }
+        sidebar.mouseEnterTask?.disarm?.();
+        sidebar._state.launcherHoverActive = false;
+        doc.getElementById("sidebar-box")?.removeAttribute("sidebar-launcher-hovered");
+        doc.getElementById("tabbrowser-tabbox")?.removeAttribute("sidebar-launcher-hovered");
+        if (hoverOn) {
+          sidebar.toggleExpandOnHover(false);
+        }
+        if (sidebar._state.launcherVisible && !sidebar._state.launcherExpanded) {
+          sidebar._state.launcherExpanded = true;
+        }
+        sidebar.updateToolbarButton?.();
+      } else if (state.savedLauncher) {
+        this.#restoreImmersiveLauncher(win, state);
+      }
+    } catch (e) {
+      console.error("Nulavio band: launcher state", e);
+    } finally {
+      state.syncingLauncher = false;
+    }
+  }
+
+  #forgetSavedLauncher(state) {
+    if (state?.savedLauncher) {
+      state.savedLauncher.restoreSnapshot?.();
+      state.savedLauncher = null;
+    }
+  }
+
+  #restoreImmersiveLauncher(win, state) {
+    const saved = state.savedLauncher;
+    this.#forgetSavedLauncher(state);
+    const sidebar = win.SidebarController;
+    if (!saved || win.closed || !sidebar?._state || sidebar.uninitializing) {
+      return;
+    }
+    if (!Services.prefs.getBoolPref(PREF_SIDEBAR_VERTICAL, false) || !sidebar._state.launcherExpandable) {
+      return;
+    }
+    const visibility = Services.prefs.getStringPref(PREF_SIDEBAR_VISIBILITY, "");
+    if (saved.expandOnHover && visibility === "expand-on-hover") {
+      if (sidebar._state.launcherExpanded) {
+        sidebar._state.launcherExpanded = false;
+      }
+      // Escape can still collapse the native launcher while its mouse tracker is paused.
+      // There was no listener to see the pointer leave, so start a fresh hover cycle.
+      sidebar._escapedWhileHovered = false;
+      sidebar._mouseLeftSinceEscape = false;
+      sidebar.toggleExpandOnHover(true);
+    } else if (!saved.expanded && visibility === saved.visibility && sidebar._state.launcherExpanded) {
+      sidebar._state.launcherExpanded = false;
+    }
+    sidebar.updateToolbarButton?.();
+  }
+
+  #tabsOffscreen(win, container) {
+    const box = container.getBoundingClientRect();
+    return box.width === 0 || box.right <= 1 || box.left >= win.innerWidth - 1;
+  }
+
+  #clearTabsYield(win) {
+    const state = this.#windows.get(win);
+    if (state?.yieldTimer) {
+      win.clearTimeout(state.yieldTimer);
+      state.yieldTimer = null;
+    }
+    win.document.documentElement.removeAttribute("nulavio-immersive-tabs-yield");
+  }
+
+  #maybeClearTabsYield(win) {
+    const state = this.#windows.get(win);
+    const root = win.document.documentElement;
+    if (!state || !root.hasAttribute("nulavio-immersive-tabs-yield")) {
+      return;
+    }
+    const container = state.sidebarContainer;
+    if (!container || (!container.matches(":hover, :focus-within") && this.#tabsOffscreen(win, container))) {
+      this.#clearTabsYield(win);
+    }
+  }
+
+  #onTabsFocusIn(win) {
+    const state = this.#windows.get(win);
+    if (state && !state.yieldingFocus) {
+      this.#clearTabsYield(win);
+    }
+  }
+
+  /** #1489: opening a same-side panel from the tab list yields the list at once and hands keyboard focus
+      to the panel so its title, controls, content and close button are immediately visible and clickable. */
+  #yieldTabsForPanel(win) {
+    const state = this.#windows.get(win);
+    const doc = win.document;
+    const root = doc.documentElement;
+    if (!state || !state.on || !root.hasAttribute("nulavio-immersive") || root.hasAttribute("nulavio-panel-opposite")) {
+      return;
+    }
+    // Cancel only background-tab announcements. A drag, menu or explicit pin keeps its own hold.
+    let announced = false;
+    for (const [node, part] of state.holds) {
+      if (part === "tabs" && node.localName === "tab") {
+        state.holds.delete(node);
+        announced = true;
+      }
+    }
+    const pinned = doc.querySelector("#nulavio-band .nv-band-pin")?.getAttribute("aria-pressed") === "true";
+    if (announced) {
+      // Select the fast exit *before* removing the hold. A layout read in between would
+      // start the ordinary delayed departure and keep its delay for this transition.
+      if (!pinned) {
+        root.setAttribute("nulavio-immersive-tabs-yield", "");
+      }
+      this.#applyImmersive(win);
+    }
+    if (pinned) {
+      return;
+    }
+    const container = state.sidebarContainer;
+    if (!container || container.hidden) {
+      return;
+    }
+    const focusedInTabs = container.contains(doc.activeElement);
+    const shown = !this.#tabsOffscreen(win, container) || container.matches(":hover");
+    if (!announced && !focusedInTabs && !shown) {
+      return;
+    }
+    root.setAttribute("nulavio-immersive-tabs-yield", "");
+    if (focusedInTabs) {
+      state.yieldingFocus = true;
+      try {
+        const target = win.SidebarController?.browser ?? doc.getElementById("sidebar");
+        if (target?.focus) {
+          target.focus();
+        } else {
+          doc.activeElement?.blur?.();
+        }
+      } finally {
+        state.yieldingFocus = false;
+      }
+    }
+    win.clearTimeout(state.yieldTimer);
+    state.yieldTimer = win.setTimeout(() => {
+      if (this.#windows.get(win) === state) {
+        state.yieldTimer = null;
+        this.#maybeClearTabsYield(win);
+      }
+    }, 260);
+    win.requestAnimationFrame(() => win.requestAnimationFrame(() => this.#windows.get(win) === state && this.#maybeClearTabsYield(win)));
   }
 
   /** #346: the keyboard in the side panel (its page, or the panel's own header) holds the panel on its own edge in view,
@@ -1304,6 +1589,7 @@ class WindowUI {
     if (!this.#windows.has(win) || !root.hasAttribute("nulavio-immersive")) {
       return;
     }
+    this.#clearTabsYield(win);
     root.toggleAttribute("nulavio-immersive-entering", true);
     win.requestAnimationFrame(() => win.requestAnimationFrame(() => root.removeAttribute("nulavio-immersive-entering")));
     this.#applyImmersive(win); // the panel's holds count only with the panel on the other side
@@ -1814,6 +2100,16 @@ class WindowUI {
       return;
     }
     this.#windows.delete(win);
+    state.launcherObserver.disconnect();
+    if (state.savedLauncher) {
+      this.#restoreImmersiveLauncher(win, state);
+    }
+    win.clearTimeout(state.yieldTimer);
+    state.sidebarBox?.removeEventListener("sidebar-show", state.panelShow);
+    state.edge.removeEventListener("mouseenter", state.edgeEnter);
+    state.sidebarContainer?.removeEventListener("transitionend", state.tabsTransitionEnd);
+    state.sidebarContainer?.removeEventListener("focusin", state.tabsFocusIn);
+    state.sidebarContainer?.removeEventListener("mouseleave", state.tabsMouseLeave);
     state.pointerReturn.detach();
     state.restoreGroupPalette();
     state.restoreIdentity();
@@ -1855,7 +2151,7 @@ class WindowUI {
     }
     state.sides.disconnect();
     for (const name of ["nulavio-immersive", "nulavio-immersive-off", "nulavio-immersive-hold", "nulavio-immersive-two-lines",
-      "nulavio-immersive-entering", "nulavio-stage"]) {
+      "nulavio-immersive-entering", "nulavio-immersive-tabs-yield", "nulavio-stage"]) {
       win.document.documentElement.removeAttribute(name);
     }
     if (state.sheet) {
@@ -2026,6 +2322,8 @@ class WindowUI {
     Services.prefs.removeObserver(PREF_IMMERSIVE, this);
     Services.prefs.removeObserver(PREF_FIRSTRUN, this);
     Services.prefs.removeObserver(PREF_HIDE_TITLE, this);
+    Services.prefs.removeObserver(PREF_SIDEBAR_VISIBILITY, this);
+    Services.prefs.removeObserver(PREF_SIDEBAR_VERTICAL, this);
     lazy.CustomizableUI.removeListener(this);
     for (const action of QUICK_ACTIONS) {
       try {

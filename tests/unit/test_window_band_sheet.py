@@ -93,5 +93,30 @@ class PrivateWindowMenuTest(unittest.TestCase):
         self.assertRegex(self.BACKGROUND, r"info\.menuItemId === ASK_MENU && tab && !tab\.incognito")
 
 
+class ImmersiveSidebar1489Test(unittest.TestCase):
+    """#1489: Immersive pauses expand-on-hover without writing prefs, yields the tab list when a same-side
+    panel opens, and docks the list beside the panel when pinned."""
+
+    def test_yield_and_pinned_dock_rules_preserve_opposite_panel_and_tokens(self):
+        code = re.sub(r"/\*.*?\*/", "", SHEET, flags=re.S)
+        self.assertIn("&:not([nulavio-immersive-tabs-yield]) #sidebar-container:is(:hover, :focus-within)", code)
+        self.assertRegex(
+            code,
+            r"&\[nulavio-immersive-tabs-yield\] #sidebar-container \{\s*"
+            r"--nulavio-list-slide: translate var\(--nv-motion-duration-fast\) var\(--nv-motion-easing-exit\);",
+        )
+        self.assertIn(
+            '&:not([nulavio-panel-opposite]):has(#nulavio-band .nv-band-pin[aria-pressed="true"]) '
+            "#browser:has(> #sidebar-box[sidebar-panel-open])",
+            code,
+        )
+
+    def test_launcher_sync_never_writes_sidebar_prefs_and_cleans_up(self):
+        self.assertNotRegex(WINDOW, r"Services\.prefs\.(set|clear)\w*\(\s*PREF_SIDEBAR_")
+        self.assertIn("sidebar.toggleExpandOnHover(false);", WINDOW)
+        self.assertIn("sidebar.toggleExpandOnHover(true);", WINDOW)
+        self.assertIn('"nulavio-immersive-tabs-yield"', WINDOW)
+
+
 if __name__ == "__main__":
     unittest.main()
