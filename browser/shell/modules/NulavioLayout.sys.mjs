@@ -21,6 +21,7 @@ export const PREF_IMMERSIVE = "nulavio.layout.immersive";
 export const ADOPTED_LAUNCHER_WIDTH = 224;
 const PRESETS = Object.freeze({ lateral: "always-show", top: "hide-on-close", focus: "expand-on-hover" });
 const SIDEBAR_PREFS = ["sidebar.verticalTabs", "sidebar.visibility", "sidebar.revamp"];
+const LATERAL_SELECTED = "nulavio-lateral-selected";
 const OBSERVED_PREFS = [...SIDEBAR_PREFS, PREF_CHOICE_PENDING];
 // Note: SidebarManager.init() automatically writes sidebar.visibility="hide-on-close"
 // when verticalTabs is false, so "hide-on-close" in memory alone is not a prior-session signal.
@@ -532,7 +533,7 @@ async function applyPreset(target, preset, ticket) {
         if (preset === "lateral") {
           // Selecting Lateral explicitly replaces a temporary Immersive expansion even
           // when neither native preference changes. Only notify windows we actually updated.
-          Services.obs.notifyObservers(w, "nulavio-lateral-selected");
+          Services.obs.notifyObservers(w, LATERAL_SELECTED);
         }
         // The engine drops a hover toggle that a later one superseded (_expandOnHoverToggleID).
         await sidebar.toggleExpandOnHover(preset === "focus");
@@ -763,6 +764,11 @@ export const NulavioLayout = {
     const changed = () => {
       if (active) listener();
     };
+    // A temporary Immersive expansion can become permanent without a DOM
+    // mutation. Read the saved state after the window observer has updated it.
+    const onLateralSelected = win => {
+      if (win === currentWin) win.queueMicrotask(changed);
+    };
     const onWindowUnload = () => {
       unsubscribe();
     };
@@ -822,6 +828,7 @@ export const NulavioLayout = {
         currentBrowser = null;
       }
       detachWindow();
+      Services.obs.removeObserver(onLateralSelected, LATERAL_SELECTED);
       for (const pref of OBSERVED_PREFS) Services.prefs.removeObserver(pref, changed);
     }
     if (currentBrowser) {
@@ -834,6 +841,7 @@ export const NulavioLayout = {
     } else {
       attachWindow(initialWin);
     }
+    Services.obs.addObserver(onLateralSelected, LATERAL_SELECTED);
     for (const pref of OBSERVED_PREFS) Services.prefs.addObserver(pref, changed);
     return unsubscribe;
   },
