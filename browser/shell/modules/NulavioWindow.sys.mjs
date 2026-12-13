@@ -255,6 +255,7 @@ class WindowUI {
       for (const window of this.#windows.keys()) {
         const state = this.#windows.get(window);
         if (state?.savedLauncher && (!vertical || visibility !== state.savedLauncher.visibility)) {
+          state.savedLauncher.restoreSnapshot?.();
           state.savedLauncher = null;
         }
         this.#syncImmersiveLauncher(window);
@@ -1270,6 +1271,10 @@ class WindowUI {
         return;
       }
       const part = win.gBrowser.tabContainer.getAttribute("orient") === "vertical" ? "tabs" : "toolbar";
+      // A notification must not take a same-side panel away from the person using it.
+      if (part === "tabs" && win.SidebarController?.isOpen && !win.document.documentElement.hasAttribute("nulavio-panel-opposite")) {
+        return;
+      }
       state.holds.set(tab, part);
       this.#applyImmersive(win);
       win.setTimeout(() => {
@@ -1316,6 +1321,26 @@ class WindowUI {
     );
   }
 
+  // The last window backup, SessionStore and newly opened windows all read this per-window
+  // snapshot. The expanded strip is temporary, even if the window closes before Immersive ends.
+  #preserveCollapsedLauncher(model) {
+    const own = Object.getOwnPropertyDescriptor(model, "getProperties");
+    const native = model.getProperties;
+    function snapshot() {
+      return { ...native.call(this), launcherExpanded: false };
+    }
+    model.getProperties = snapshot;
+    return () => {
+      if (model.getProperties === snapshot) {
+        if (own) {
+          Object.defineProperty(model, "getProperties", own);
+        } else {
+          delete model.getProperties;
+        }
+      }
+    };
+  }
+
   /** #1489: in Immersive with vertical tabs, pause native expand-on-hover and keep the launcher expanded so
       touching the edge reveals titles directly without the narrow icon stage; restore the saved state on exit
       without writing any preference. */
@@ -1345,6 +1370,7 @@ class WindowUI {
             visibility,
             expandOnHover: hoverOn,
             expanded: Boolean(sidebar._state.launcherExpanded),
+            restoreSnapshot: hoverOn ? null : this.#preserveCollapsedLauncher(sidebar._state),
           };
         } else if (hoverOn) {
           state.savedLauncher.visibility = visibility;
@@ -1374,6 +1400,7 @@ class WindowUI {
 
   #restoreImmersiveLauncher(win, state) {
     const saved = state.savedLauncher;
+    saved?.restoreSnapshot?.();
     state.savedLauncher = null;
     const sidebar = win.SidebarController;
     if (!saved || win.closed || !sidebar?._state || sidebar.uninitializing) {
@@ -1387,6 +1414,10 @@ class WindowUI {
       if (sidebar._state.launcherExpanded) {
         sidebar._state.launcherExpanded = false;
       }
+      // Escape can still collapse the native launcher while its mouse tracker is paused.
+      // There was no listener to see the pointer leave, so start a fresh hover cycle.
+      sidebar._escapedWhileHovered = false;
+      sidebar._mouseLeftSinceEscape = false;
       sidebar.toggleExpandOnHover(true);
     } else if (!saved.expanded && visibility === saved.visibility && sidebar._state.launcherExpanded) {
       sidebar._state.launcherExpanded = false;
@@ -1436,7 +1467,24 @@ class WindowUI {
     if (!state || !state.on || !root.hasAttribute("nulavio-immersive") || root.hasAttribute("nulavio-panel-opposite")) {
       return;
     }
-    if (doc.querySelector("#nulavio-band .nv-band-pin")?.getAttribute("aria-pressed") === "true") {
+    // Cancel only background-tab announcements. A drag, menu or explicit pin keeps its own hold.
+    let announced = false;
+    for (const [node, part] of state.holds) {
+      if (part === "tabs" && node.localName === "tab") {
+        state.holds.delete(node);
+        announced = true;
+      }
+    }
+    const pinned = doc.querySelector("#nulavio-band .nv-band-pin")?.getAttribute("aria-pressed") === "true";
+    if (announced) {
+      // Select the fast exit *before* removing the hold. A layout read in between would
+      // start the ordinary delayed departure and keep its delay for this transition.
+      if (!pinned) {
+        root.setAttribute("nulavio-immersive-tabs-yield", "");
+      }
+      this.#applyImmersive(win);
+    }
+    if (pinned) {
       return;
     }
     const container = state.sidebarContainer;
@@ -1445,7 +1493,7 @@ class WindowUI {
     }
     const focusedInTabs = container.contains(doc.activeElement);
     const shown = !this.#tabsOffscreen(win, container) || container.matches(":hover");
-    if (!focusedInTabs && !shown) {
+    if (!announced && !focusedInTabs && !shown) {
       return;
     }
     root.setAttribute("nulavio-immersive-tabs-yield", "");
