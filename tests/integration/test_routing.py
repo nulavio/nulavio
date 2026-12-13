@@ -202,15 +202,18 @@ class RoutingTest(unittest.TestCase):
             ),
             timeout=10,
         )
-        self.assertTrue(shown, "the link menu has no 'Open link in profile' item")
-        target = self.m.chrome(
-            f"const item = {menu_item};"
-            "const choice = [...item.querySelectorAll('menuitem')].find(i => i.getAttribute('label') === arguments[0]);"
-            "if (!choice) { return [...item.querySelectorAll('menuitem')].map(i => i.getAttribute('label')); }"
-            "choice.click(); document.getElementById('contentAreaContextMenu').hidePopup(); return 'clicked';",
-            [profile],
-        )
-        self.assertEqual(target, "clicked")
+        try:
+            self.assertTrue(shown, "the link menu has no 'Open link in profile' item")
+            target = self.m.chrome(
+                f"const item = {menu_item};"
+                "const choice = [...item.querySelectorAll('menuitem')].find(i => i.getAttribute('label') === arguments[0]);"
+                "if (!choice) { return [...item.querySelectorAll('menuitem')].map(i => i.getAttribute('label')); }"
+                "choice.click(); document.getElementById('contentAreaContextMenu').hidePopup(); return 'clicked';",
+                [profile],
+            )
+            self.assertEqual(target, "clicked")
+        finally:
+            self.m.chrome("document.getElementById('contentAreaContextMenu')?.hidePopup();")
 
     # -- the decision engine (pure, on the engine's PSL and IDN) -------------
 
@@ -817,25 +820,37 @@ class RoutingTest(unittest.TestCase):
         self.assertFalse(any("/page/from-menu" in u for u in self.own_tabs()))
 
     def test_14b_link_menu_comes_back_after_a_private_window(self):
-        # Hidden in a private window. The engine leaves hidden items out of onShown's
-        # menuIds, so the item once stayed hidden in every window after that.
+        # Like the assistant's selection item (#138), this must be hidden from the first frame in
+        # this window. Changing the global menu after onShown can both flash it and hide it elsewhere.
+        visibility = """
+          const popup = document.getElementById("contentAreaContextMenu");
+          const item = popup.querySelector("[id$='-menuitem-_nulavio-open-link-in']");
+          return [PrivateBrowsingUtils.isWindowPrivate(window), popup.state,
+                  item ? !item.hidden && getComputedStyle(item).display !== "none" : null];
+        """
         main = self.m.send("WebDriver:GetWindowHandle")["value"]
-        harness.open_private_window(self.m)  # ready before the navigation below (#1364, #1418)
+        harness.open_private_window(self.m)
         try:
             self.m.navigate(self.server.url("/links"))
             self.m.context_click("#go")
-            self.assertTrue(harness.wait_until(self.m.menu_open))
-            time.sleep(1)
-            self.assertIsNone(self.m.menu_entries("nulavio-open-link-in"), "offered in a private window")
-            self.m.close_menu()
+            try:
+                self.assertTrue(harness.wait_until(self.m.menu_open))
+                self.assertEqual(self.m.chrome(visibility), [True, "open", False])
+                time.sleep(1)
+                self.assertEqual(self.m.chrome(visibility), [True, "open", False])
+            finally:
+                self.m.close_menu()
         finally:
             self.m.send("WebDriver:CloseWindow")
             self.m.switch_to(main)
         self.m.navigate(self.server.url("/links"))
         self.m.context_click("#go")
-        entries = harness.wait_until(lambda: self.m.menu_entries("nulavio-open-link-in") or None, timeout=10)
-        self.assertIn("Trabalho", entries or [], "'Open link in profile' did not come back")
-        self.m.close_menu()
+        try:
+            self.assertTrue(harness.wait_until(self.m.menu_open))
+            self.assertEqual(self.m.chrome(visibility), [False, "open", True])
+            self.assertIn("Trabalho", self.m.menu_entries("nulavio-open-link-in") or [])
+        finally:
+            self.m.close_menu()
 
     def test_14c_link_menu_says_why_it_opened_nothing(self):
         """#1067: a refusal of "Open link in profile" other than `locked` was only logged, and the click did nothing.
@@ -889,6 +904,20 @@ class RoutingTest(unittest.TestCase):
         add-on or not, keeping its menu meanwhile. A click on the menu then wakes a fresh page that never built it:
         the item itself must say which profile it names, or the link goes nowhere."""
         work = self.others["Trabalho"]
+        # Earlier link-menu tests can still be rebuilding the menu after a profile changes. Establish that the
+        # persistent parent-side menu exists before stopping the event page, or this would test an incomplete build.
+        self.m.navigate(self.server.url("/links"))
+
+        def rebuilt() -> bool:
+            self.m.context_click("#go")
+            try:
+                self.assertTrue(harness.wait_until(self.m.menu_open))
+                entries = self.m.menu_entries("nulavio-open-link-in") or []
+                return "Trabalho" in entries and "Parado" not in entries
+            finally:
+                self.m.close_menu()
+
+        self.assertTrue(harness.wait_until(rebuilt, 10), "link menu not rebuilt before suspending the Shell")
         stopped = (
             "const ext = WebExtensionPolicy.getByID('shell@nulavio.net').extension;"
             " if (ext.backgroundState !== 'stopped') { await ext.terminateBackground(); }"
