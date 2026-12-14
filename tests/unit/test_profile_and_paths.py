@@ -1688,6 +1688,7 @@ class ProfileTest(TempHome):
         prof = self.make()
         box = mock.Mock()
         box.mounted.return_value = True
+        box._look_at_mountpoint.return_value = storage.MountLook([], None, None)  # nothing hides P (#992)
         tool = self.hold_parentlock(prof.path)
         self.lock_naming(prof, 999999999, made=time.time())  # the crashed engine's link: no such process here
         self.assertEqual(prof.running_pid(), tool.pid)  # in use
@@ -1709,6 +1710,7 @@ class ProfileTest(TempHome):
 
         box = mock.Mock()
         box.mounted.return_value = True
+        box._look_at_mountpoint.return_value = storage.MountLook([], None, None)  # nothing hides P (#992)
         with (
             mock.patch.object(profiles, "_container", return_value=(box, False)),
             mock.patch.object(profiles, "_plain", return_value=False),
