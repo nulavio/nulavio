@@ -383,8 +383,9 @@ def reached_mount_id(handle: int) -> bytes | None:
 
 class _MountRow(NamedTuple):
     """A row of the mount table at P: mount id, parent id, the root of the mount in its file system, type and source
-    (the source as the table writes it, neither unescaped nor decoded), and the device of its file system
-    ("major:minor"), which a FUSE program cannot choose as it chooses its type and source (#1496)."""
+    (the source as the table writes it, neither unescaped nor decoded), the device of its file system ("major:minor"),
+    which a FUSE program cannot choose as it chooses its type and source (#1496), and its super options, which the
+    kernel writes (user_fuse(), #1496 review)."""
 
     mount: bytes
     parent: bytes
@@ -392,6 +393,19 @@ class _MountRow(NamedTuple):
     kind: bytes
     source: bytes
     dev: bytes = b""
+    options: bytes = b""
+
+
+def user_fuse(kind: bytes | None, options: bytes) -> bool:
+    """Whether a mount of the mount table, by its type and super options, is a FUSE file system mounted by this user
+    (#1496 review): type `fuse`, `fuseblk` or `fuse.<subtype>`, with `user_id=<os.getuid()>` one of its super options,
+    which the kernel writes from the uid that mounted it (fusermount's caller), not the FUSE program. In the
+    launcher's mount namespace it is the only file system the user's own processes can mount over a folder of theirs
+    without root (TB6): fusermount, setuid root, is what mounts it. `fuseblk` is the same FUSE mount on a block
+    device (ntfs-3g, say): mounted by root (udisks) it carries user_id=0 and is not the user's."""
+    if kind is None or not (kind in (b"fuse", b"fuseblk") or kind.startswith(b"fuse.")):
+        return False
+    return b"user_id=" + str(os.getuid()).encode() in options.split(b",")
 
 
 class MountLook(NamedTuple):
@@ -402,6 +416,11 @@ class MountLook(NamedTuple):
     rows: list[_MountRow]
     reached: bytes | None
     reached_kind: bytes | None
+    reached_options: bytes = b""  # that mount's super options, when the table has a row of it (#1496 review)
+
+    def reached_user_fuse(self) -> bool:
+        """Whether the mount a handle on P reaches is a FUSE file system mounted by this user (user_fuse())."""
+        return self.reached is not None and user_fuse(self.reached_kind, self.reached_options)
 
     def visible(self) -> _MountRow | None:
         """The mount visible at P: the one a handle on P reached when it is a row there (_reached_row), else the
@@ -424,7 +443,12 @@ class MountLook(NamedTuple):
             return True
         covered = {row.parent for row in self.rows}
         tops = [row for row in self.rows if row.mount not in covered]
-        return any(one.parent != other.parent and one[2:] != other[2:] for one in tops for other in tops)
+        return any(one.parent != other.parent and _same_mount(one) != _same_mount(other) for one in tops for other in tops)
+
+
+def _same_mount(row: _MountRow) -> tuple[bytes, bytes, bytes, bytes]:
+    """What one mount shows at every place it is mounted (MountLook.hidden()): its root, type, source and device."""
+    return row.root, row.kind, row.source, row.dev
 
 
 def _visible_row(rows: list[_MountRow]) -> _MountRow | None:
@@ -663,16 +687,17 @@ class Container:
                     reached = reached_mount_id(held)
                 finally:
                     os.close(held)
-        rows, kind = [], None
+        rows, kind, options = [], None, b""
         for line in mountinfo_lines(strict=strict_table):
             before, _, after = line.partition(b" - ")
             head, fields = before.split(b" "), after.split(b" ")
             if len(head) > 4 and len(fields) > 1:
+                said = fields[2] if len(fields) > 2 else b""
                 if unescape_mount_field(head[4]) == str(target):
-                    rows.append(_MountRow(head[0], head[1], head[3], fields[0], fields[1], head[2]))
+                    rows.append(_MountRow(head[0], head[1], head[3], fields[0], fields[1], head[2], said))
                 if head[0] == reached:
-                    kind = fields[0]
-        return MountLook(rows, reached, kind)
+                    kind, options = fields[0], said
+        return MountLook(rows, reached, kind, options)
 
     def load_vault(self) -> Vault:
         self.check_root()

@@ -9851,6 +9851,34 @@ class UnreadableEngineLockTest(StorageCase):
                 with mock.patch.object(storage, "mountinfo_lines", return_value=rows):
                     self.assertEqual((bool(engine()), engine.deferring), expected)
 
+    def test_a_mount_table_that_cannot_be_read_at_the_look_before_the_lock_is_not_an_unreadable_lock(self):
+        """#1496 review: since #1496 _Engine looks at the stack at P before every read of the engine's lock. A mount
+        table that cannot be read at that look (ENOMEM) went through the branch for a lock that cannot be read, and
+        after the grace period logged `vault.autolock-unreadable-lock` with ENOMEM, although the lock was never read.
+        It is still waited as one (the watcher's own looks then read the table again, #1059), but logged as what it
+        is, `vault.autolock-mount-unreadable`, once per period; and the lock is not read."""
+        box = mock.Mock()
+        enomem = OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+        box._look_at_mountpoint.side_effect = enomem
+        prof = mock.Mock()
+        prof.name = "table"
+        prof.running_pid.side_effect = AssertionError("the lock is read after a look that failed")
+        clock = [100.0]
+        with (
+            mock.patch.object(profiles.time, "monotonic", lambda: clock[0]),
+            mock.patch.object(log, "event", lambda name, **fields: self.events.append((name, fields))),
+        ):
+            engine = profiles._Engine(prof, box, grace=10.0)
+            answers = []
+            for at in (100.0, 105.0, 111.0, 112.0):
+                clock[0] = at
+                answers.append((bool(engine()), engine.deferring))
+        self.assertEqual(answers, [(True, True), (True, True), (False, False), (False, False)])
+        prof.running_pid.assert_not_called()
+        self.assertEqual(self.unreadable_events(), [])
+        tables = [fields for name, fields in self.events if name == "vault.autolock-mount-unreadable"]
+        self.assertEqual(tables, [{"profile": "table", "code": "ENOMEM"}])
+
     def test_a_volume_whose_daemon_died_is_detached_at_once(self):
         """ENOTCONN through the profile's own volume alone at P: its gocryptfs daemon is gone and nothing in it can be
         used, so no grace period is waited (as recover_interrupted() takes it, #1043 review, round 3)."""
@@ -11887,16 +11915,18 @@ class VisibleVolumeTest(StorageCase):
         with self._table(cases["a stacked bind with its peer"][0], reached=b"42"):
             self.assertIn("more than once", profiles.container(prof).own_volume_refusal())
 
-    def _cover_parent(self, prof: profile.Profile) -> Path:
-        """Mount a gocryptfs volume of another folder over P's parent folder, with a folder named as P in it: the
-        rows at P stay in the mount table, and a path lookup of P reaches that folder in the cover."""
+    def _cover_parent(self, prof: profile.Profile, *, height: int = 1) -> Path:
+        """Mount a gocryptfs volume of another folder over P's parent folder (`height` 1) or a folder higher up, with a
+        folder named as P in it at P's place: the rows at P stay in the mount table, and a path lookup of P reaches
+        that folder in the cover."""
         cover, cover_vault = self.new_container("cover")
-        parent = prof.path.parent
-        cover._gocryptfs(["-q", "-nonempty", str(cover.cipher), str(parent)], storage.storage_password(cover_vault))
-        self.addCleanup(subprocess.run, ["fusermount3", "-u", "-z", str(parent)], check=False, capture_output=True)
-        self.assertIn(str(parent.resolve()), storage.mounted_paths())
-        (parent / prof.path.name).mkdir(mode=0o700)
-        return parent / prof.path.name
+        above = prof.path.parents[height - 1]
+        cover._gocryptfs(["-q", "-nonempty", str(cover.cipher), str(above)], storage.storage_password(cover_vault))
+        self.addCleanup(subprocess.run, ["fusermount3", "-u", "-z", str(above)], check=False, capture_output=True)
+        self.assertIn(str(above.resolve()), storage.mounted_paths())
+        prof.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        prof.path.mkdir(mode=0o700)
+        return prof.path
 
     def test_a_volume_hidden_by_a_file_system_mounted_over_a_folder_above_it_is_not_the_visible_volume(self):
         # Case 2: the profile's volume is open at P and another file system is mounted over P's parent folder. The
@@ -11998,16 +12028,17 @@ class VisibleVolumeTest(StorageCase):
                     self.assertEqual(table, rows)  # nothing was unmounted
                     self.assertIn("vault.lock-other-mount", [call.args[0] for call in event.call_args_list])
 
-    def _lock_bare_covered(self, *, refused: bool) -> None:
-        # #1496, route 2: nothing mounted at P and a file system mounted over P's parent folder, with a P and a P.vault
-        # in it. The bare-folder route of a lock (#1073) read the engine's lock through the cover and with --force
-        # signalled the engine it named. There is no row at P to compare with what a handle on P reaches: P's parent
-        # folder is the top of that file system, which the lock now refuses before it reads anything at P.
+    def _lock_bare_covered(self, *, refused: bool, height: int = 1) -> None:
+        # #1496, route 2: nothing mounted at P and a file system mounted over P's parent folder, or a folder higher up
+        # (#1496 review: whoever mounts the cover chooses its height), with a P and a P.vault in it. The bare-folder
+        # route of a lock (#1073) read the engine's lock through the cover and with --force signalled the engine it
+        # named. There is no row at P to compare with what a handle on P reaches; the mount it reaches is a FUSE file
+        # system mounted by the user, which the lock now refuses before it reads anything at P, at any height.
         prof, _ = self.encrypted_profile()
         box = storage.Container(prof.path)
         self.assertFalse(box.mounted())
         key_file = box.vault_path.read_bytes()
-        self._cover_parent(prof)
+        self._cover_parent(prof, height=height)
         if refused:
             os.symlink(self.tmp / "nowhere", box.root)
         else:
@@ -12023,12 +12054,70 @@ class VisibleVolumeTest(StorageCase):
         self.assertEqual(ctx.exception.code, "storage-failed")
         self.assertIn("above", str(ctx.exception))
         self.assertNotIn("Unmount", str(ctx.exception))  # no step to take by hand: it may be an interrupted protection
+        # Only what holds (#1496 review): settling an interrupted protection, which runs first, may read through P.
+        self.assertNotIn("nothing was read", str(ctx.exception))
+        self.assertIn("not said to be locked", str(ctx.exception))
 
     def test_a_lock_of_a_bare_folder_refuses_a_file_system_mounted_over_its_parent_folder(self):
         self._lock_bare_covered(refused=False)
 
     def test_a_lock_of_a_bare_folder_with_the_vault_folder_refused_refuses_a_cover_over_its_parent_folder(self):
         self._lock_bare_covered(refused=True)
+
+    def test_a_lock_of_a_bare_folder_refuses_a_file_system_mounted_over_a_folder_higher_up(self):
+        # #1496 review: the cover over P's grandparent folder. No row at P's parent, and handles on P and on its parent
+        # both reach the cover, so the check of P's parent alone passed and the lock read the engine's lock through it.
+        self._lock_bare_covered(refused=False, height=2)
+
+    def test_a_lock_of_a_bare_folder_goes_by_whether_the_mount_it_reaches_is_a_fuse_file_system_of_the_users(self):
+        # #1496 review: with nothing at P, a FUSE file system mounted by the user (type fuse, fuseblk or fuse.*, its
+        # super options naming the user's own uid) that a handle on P reaches, or one at P's parent folder, is refused,
+        # at any height: in the launcher's mount namespace it is the only cover the user's processes can make over a
+        # folder of theirs (TB6). Any other file system there, one mounted at the profiles folder itself (a disk of
+        # its own) or a FUSE one mounted by root, is the file system P is on: the lock reads the engine's lock as
+        # before, and with no engine the profile is locked.
+        prof, _ = self.encrypted_profile()
+        uid = str(os.getuid()).encode()
+        parent, higher = mount_field(prof.path.parent), mount_field(prof.path.parent.parent)
+
+        def row(mount: bytes, at: bytes, kind: bytes, options: bytes, parent_id: bytes = b"1") -> bytes:
+            return mount + b" " + parent_id + b" 0:77 / " + at + b" rw,nosuid - " + kind + b" src " + options
+
+        user = b"rw,user_id=" + uid + b",group_id=" + uid
+        cases = [
+            ("ext4 at the profiles folder", [row(b"60", parent, b"ext4", b"rw")], b"60", False),
+            ("tmpfs at the profiles folder", [row(b"60", parent, b"tmpfs", b"rw,mode=700")], b"60", False),
+            ("a FUSE file system of root's", [row(b"60", parent, b"fuseblk", b"rw,user_id=0,group_id=0")], b"60", False),
+            ("the user's FUSE at the profiles folder", [row(b"60", parent, b"fuse.sshfs", user)], b"60", True),
+            ("the user's FUSE higher up", [row(b"61", higher, b"fuse.gocryptfs", user)], b"61", True),
+            ("the user's plain fuse higher up", [row(b"61", higher, b"fuse", user)], b"61", True),
+            ("the user's fuseblk higher up", [row(b"61", higher, b"fuseblk", user)], b"61", True),
+            (
+                "the user's FUSE at the profiles folder, under another file system",
+                [row(b"60", parent, b"fuse.sshfs", user), row(b"62", parent, b"ext4", b"rw", b"60")],
+                b"62",
+                True,
+            ),
+        ]
+        if os.getuid() != 0:
+            # user_id is a whole option: a uid that merely starts or ends with the user's is someone else's
+            cases.append(("another uid", [row(b"61", higher, b"fuse.sshfs", b"rw,user_id=" + uid + b"0")], b"61", False))
+        for name, rows, reached, refused in cases:
+            with (
+                self.subTest(name),
+                self._table(rows, reached=reached) as table,
+                mock.patch.object(profile.Profile, "running_pid", autospec=True, return_value=None) as read,
+                mock.patch.object(profile.Profile, "may_signal", side_effect=AssertionError("signalled")),
+            ):
+                if refused:
+                    with self.assertRaises(profiles.OtherFileSystem) as ctx:
+                        profiles.lock(prof, force=True)
+                    self.assertEqual(ctx.exception.code, "storage-failed")
+                    read.assert_not_called()
+                else:
+                    profiles.lock(prof, force=True)  # locked: no engine on the bare folder
+                    read.assert_called_once()
+                self.assertEqual(table, rows)
 
     def test_a_lock_of_a_bare_folder_refuses_when_its_folder_is_not_on_its_parents_mount(self):
         # #1496, route 2, fail-closed: with no row at P, a handle on P must reach the mount a handle on P's parent

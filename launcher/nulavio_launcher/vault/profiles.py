@@ -438,19 +438,21 @@ class HiddenVolume(OtherFileSystem):
     """A lock request or the watcher, on a profile whose folder P a path lookup reaches through another file system,
     one mounted over a folder above P (#992, #1496): "storage-failed", as OtherFileSystem, naming the file system the
     lookup reaches. The engine's lock is read through P and an unmount runs at P, so the lock would have read, and with
-    --force signalled, the engine of whatever profile that file system has there, or run fusermount on it; it reads
-    nothing, signals nothing and unmounts nothing. Raised before the engine's lock is read, with P.vault refused or not
-    (#1496): the volume's row at P while the lookup reaches none of the rows there (_refuse_hidden), a mount at P inside
-    such a file system over the volume (MountLook.hidden()), and, with nothing mounted at P, a folder P that may not be
-    the profile's own (_bare_folder_or_refuse, `bare`: its words give no step to take by hand, as that state can be a
-    protection that stopped before its mount)."""
+    --force signalled, the engine of whatever profile that file system has there, or run fusermount on it; from the
+    refusal on it reads nothing at P, signals nothing and unmounts nothing. Raised before the engine's lock is read by
+    the lock or the watcher, with P.vault refused or not (#1496): the volume's row at P while the lookup reaches none
+    of the rows there (_refuse_hidden), a mount at P inside such a file system over the volume (MountLook.hidden()),
+    and, with nothing mounted at P, a folder P that may not be the profile's own (_bare_folder_or_refuse, `bare`: its
+    words give no step to take by hand, as that state can be a protection that stopped before its mount, and do not
+    say that nothing was read at P: settling an interrupted protection and the bare folder's repair, which _container()
+    runs first, may have read the lock through it, #1496 review)."""
 
     def __init__(self, name: str, types: list[str], *, bare: bool = False):
         if bare:
             said = (
                 f"profile '{printable(name)}': nothing is mounted at its folder, and its folder is reached through another "
-                f"file system ({', '.join(types)}) mounted above it, so it may not be the profile's own folder; nothing "
-                "was read there and no engine was signalled, and the profile was not said to be locked"
+                f"file system ({', '.join(types)}) mounted above it, so it may not be the profile's own folder; no engine "
+                "was signalled, and the profile was not said to be locked"
             )
         else:
             said = (
@@ -488,17 +490,20 @@ def _look_or_refuse(box: Container, prof: profile.Profile) -> storage.MountLook:
 
 def _bare_folder_or_refuse(box: Container, prof: profile.Profile) -> None:
     """With nothing mounted at P, before a lock reads the engine's lock on the bare folder (#1073): raise HiddenVolume
-    (`bare`) when P may be reached through a file system mounted over a folder above it (#1496). With no row at P there
-    is nothing to compare with the mount a handle on P reaches (#992), so P's parent folder stands in, read the same
-    way (Container._look_at_mountpoint at P's parent, which reads the table and a handle's mount id and nothing
-    through it): a row of the mount table at P's parent folder (a file system mounted there, visible or hidden by
-    another one above it), a handle on P on another mount than a handle on P's parent, and a mount id that cannot be
-    read for either are each refused. Fail-closed, and it costs one honest layout: a profile whose parent folder is
-    itself the top of a file system (a profile at the top of a USB stick, or a profiles folder that is a disk of its
-    own) is refused on this route too, as the table cannot tell that from a cover. A cover over a folder higher up,
-    with no mount point between it and P, is not told apart from the file system P is on. Nothing at P (gone) is a
-    locked profile, as before; the table read strictly, as every look of a lock (#1050). Something mounted at P since
-    the lock's own look is refused as _look_or_refuse() would refuse it."""
+    (`bare`) when P may be reached through a file system mounted over a folder above it (#1496). With no row at P
+    there is nothing to compare with the mount a handle on P reaches (#992), and a cover may be at any height above P,
+    chosen by whoever mounts it (#1496 review). So it goes by what that mount is, read from the table and a handle's
+    mount id and nothing through it (Container._look_at_mountpoint, at P and at P's parent): a FUSE file system
+    mounted by this user (storage.user_fuse()), which in the launcher's mount namespace is the only cover the user's
+    own processes can make without root (TB6), is refused when a handle on P reaches it or it is mounted at P's parent
+    folder (visible there or under another file system); so are a handle on P on another mount than a handle on P's
+    parent and a mount id that cannot be read for either. Any other file system P is on (one mounted at the profiles
+    folder itself, a FUSE one of root's) is P's own, as before. What it costs and what it does not see: a protected
+    profile whose folder is inside a FUSE file system of the user's is refused on this route too, and a cover made by
+    root or inside a user namespace the launcher runs in (tmpfs, a bind mount) is not told from the file system P is
+    on (residual-risks.md, R95). Nothing at P (gone) is a locked profile, as before; the table read strictly, as every
+    look of a lock (#1050). Something mounted at P since the lock's own look is refused as _look_or_refuse() would
+    refuse it."""
     try:
         held = os.open(box.mountpoint, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except (FileNotFoundError, NotADirectoryError):
@@ -515,9 +520,15 @@ def _bare_folder_or_refuse(box: Container, prof: profile.Profile) -> None:
     if look.rows:
         _refuse_hidden(prof, look)
         return
-    if above.rows or look.reached is None or above.reached is None or look.reached != above.reached:
-        kind = look.reached_kind or above.reached_kind
-        types = [_mount_type(kind)] if kind else ["?"]
+    kind = None
+    if look.reached is None or above.reached is None or look.reached != above.reached:
+        kind = look.reached_kind or above.reached_kind or b"?"
+    elif look.reached_user_fuse():
+        kind = look.reached_kind
+    else:
+        kind = next((row.kind for row in above.rows if storage.user_fuse(row.kind, row.options)), None)
+    if kind is not None:
+        types = [_mount_type(kind)] if kind != b"?" else ["?"]
         log.event("vault.lock-other-mount", profile=prof.name, types=types, bare=True)
         raise HiddenVolume(prof.name, types, bare=True)
 
@@ -646,38 +657,55 @@ class _Engine:
     Before every read of the engine's lock, which goes through P, the stack at P is looked at, as a lock request looks
     since #992, with P.vault refused or not (#1496): a volume hidden by a file system mounted over a folder above P, or
     a mount at P inside one, raises HiddenVolume, and nothing is read or unmounted. A mount table that cannot be read
-    then is a lock that cannot be read (the grace period, and the watcher's own looks after it, #1059); a link loop at
-    P raises storage.UnresolvedFolder (#1109). With nothing mounted at P the lock is read as before: there is no volume
-    to follow or unmount, and the watcher signals nothing."""
+    then is waited as a lock that cannot be read (the grace period, and the watcher's own looks after it, #1059), with
+    the lock not read, and logged as what it is, `vault.autolock-mount-unreadable`, once per period (#1496 review); a
+    link loop at P raises storage.UnresolvedFolder (#1109). With nothing mounted at P the lock is read as before: there
+    is no volume to follow or unmount, and the watcher signals nothing."""
 
     def __init__(self, prof: profile.Profile, box: Container, *, grace: float):
         self.prof, self.box, self.grace = prof, box, grace
         self.since: float | None = None  # the first look that could not read the lock, since the last live engine
         self.deferring = False  # the last answer was an engine only because the lock could not be read
         self.logged = False
+        self.table_logged = False  # `vault.autolock-mount-unreadable` logged in this period (#1496 review)
 
     def __call__(self) -> bool:
         self.deferring = False
         try:
-            _refuse_hidden(self.prof, self.box._look_at_mountpoint(strict_table=True))
+            look = self.box._look_at_mountpoint(strict_table=True)
+        except OSError as exc:
+            # The table, not the lock, could not be read (#1496 review): waited as a lock that cannot be read, and
+            # logged as what it is, once per period, as the watcher's own looks log it (_MountTable).
+            if not self.table_logged:
+                self.table_logged = True
+                log.event("vault.autolock-mount-unreadable", profile=self.prof.name,
+                          code=errno.errorcode.get(exc.errno or 0, "OSError"))  # fmt: skip
+            return self._unread(None)
+        _refuse_hidden(self.prof, look)
+        try:
             pid = self.prof.running_pid(strict=True)
         except OSError as exc:
             if exc.errno == errno.ENOTCONN and self.box.volume_alone():
                 return False
-            now = time.monotonic()
-            if self.since is None:
-                self.since = now
-            if now - self.since < self.grace:
-                self.deferring = True
-                return True
-            if not self.logged:
-                self.logged = True
-                log.event("vault.autolock-unreadable-lock", profile=self.prof.name,
-                          code=errno.errorcode.get(exc.errno or 0, type(exc).__name__))  # fmt: skip
-            return False
+            return self._unread(exc)
         if pid:
-            self.since, self.logged = None, False
+            self.since, self.logged, self.table_logged = None, False, False
             return True
+        return False
+
+    def _unread(self, exc: OSError | None) -> bool:
+        """An engine for one grace period from the first look that could not read the lock (or the table before it),
+        then none; `vault.autolock-unreadable-lock` logged once per period, for the lock only (`exc`)."""
+        now = time.monotonic()
+        if self.since is None:
+            self.since = now
+        if now - self.since < self.grace:
+            self.deferring = True
+            return True
+        if exc is not None and not self.logged:
+            self.logged = True
+            log.event("vault.autolock-unreadable-lock", profile=self.prof.name,
+                      code=errno.errorcode.get(exc.errno or 0, type(exc).__name__))  # fmt: skip
         return False
 
 
