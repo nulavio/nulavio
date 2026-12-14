@@ -515,7 +515,7 @@ def unlock(session: Session, request: dict, emit, resolver: link.Resolver = link
                         if request.get("autolock", True):
                             _watch(prof, found_open, channel)
                         # Sealed under this request's key: the phone says "unlocked" only for this line (#649), sent
-                        # only once the watcher that locks the profile again runs (#1497).
+                        # only once the watcher that locks the profile again has been started (#1497).
                         _send_quietly(channel, coordinator.phone.unlocked_message(req_id))
                 elif state in (State.WAITING_FOR_PHONE, State.WAITING_FOR_BIOMETRIC):
                     _send_quietly(channel, {"t": "error", "code": "bad-signature"})  # not the paired phone: keep waiting
