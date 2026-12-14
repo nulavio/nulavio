@@ -635,11 +635,12 @@ class Container:
         self, *, strict_table: bool = False, strict_path: bool = False
     ) -> list[tuple[bytes, bytes, bytes, bytes]]:
         """The mount table's rows at the profile's directory: (mount id, parent id, type, source), in its order. The
-        source is the table's field as it is, neither unescaped nor decoded: only _own_source() compares it (for
-        serves_own_volume(), an unlock of the open profile and the undo of a protection, #801), and gocryptfs_mounted()
-        reads the type alone (#996 review, round 3). `strict_table`: a mount table that cannot be read raises;
-        `strict_path`: so does a directory that cannot be resolved (mount_kinds()). A link loop at the directory raises
-        UnresolvedFolder either way (resolved_folder, #1109)."""
+        source is the table's field as it is, neither unescaped nor decoded. Its one reader, gocryptfs_mounted(), reads
+        the type alone (#996 review, round 3); the looks that compare the source with _own_source() (an unlock, the
+        open profile, the undo of a protection, #801, #1512) read P through _look_at_mountpoint(), with the mount a
+        handle on P reaches. `strict_table`: a mount table that cannot be read raises; `strict_path`: so does a
+        directory that cannot be resolved, as mount_kinds() asks of _look_at_mountpoint(). A link loop at the directory
+        raises UnresolvedFolder either way (resolved_folder, #1109)."""
         target = str(resolved_folder(self.mountpoint, strict=strict_path))
         at_target = []
         for line in mountinfo_lines(strict=strict_table):
