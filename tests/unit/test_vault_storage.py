@@ -8080,25 +8080,30 @@ class InterruptedMigrationTest(StorageCase):
     def test_nulavio_run_does_not_ask_for_the_password_past_an_entry_refused_beside_the_profile(self):
         # #1121 review: an entry put at P.plaintext-migrating between `nulavio run`'s first look and the keyring's
         # unlock was said, then "asking for the password instead": the password was read, then refused at the same
-        # check, and with no terminal the run ended with a second message to unlock in a terminal. Said once now.
+        # check, and with no terminal the run ended with a second message to unlock in a terminal. Said once now. So is
+        # a file system mounted inside the staged folder ("storage-failed", named with its words since the #991 review).
         prof = profile.create("keyed")
         envelope = mock.Mock(method="os-keyring")
         password = mock.Mock(method="password")
         box = mock.Mock()
         box.load_vault.return_value.envelopes.return_value = [envelope, password]
-        refused = storage.UnsafeStaging("a link", self.staging(prof.path))
-        stderr = io.StringIO()
-        with (
-            mock.patch.object(vault_cli.profiles, "container", return_value=box),
-            mock.patch.object(vault_cli.profiles, "unlock", side_effect=refused) as unlock,
-            mock.patch.object(vault_cli, "keyring"),
-            mock.patch.object(vault_cli, "read_secret") as read_secret,
-            contextlib.redirect_stderr(stderr),
-            self.assertRaises(storage.UnsafeStaging) as ctx,
+        for refused in (
+            storage.UnsafeStaging("a link", self.staging(prof.path)),
+            storage.UnsafeStaging(storage.MOUNTED_INSIDE, self.staging(prof.path), known=False),
         ):
-            vault_cli.unlock_for_run(prof)
-        self.assertIs(ctx.exception, refused)
-        self.assertEqual((unlock.call_count, read_secret.call_count, stderr.getvalue()), (1, 0, ""))
+            with self.subTest(refused.what):
+                stderr = io.StringIO()
+                with (
+                    mock.patch.object(vault_cli.profiles, "container", return_value=box),
+                    mock.patch.object(vault_cli.profiles, "unlock", side_effect=refused) as unlock,
+                    mock.patch.object(vault_cli, "keyring"),
+                    mock.patch.object(vault_cli, "read_secret") as read_secret,
+                    contextlib.redirect_stderr(stderr),
+                    self.assertRaises(storage.UnsafeStaging) as ctx,
+                ):
+                    vault_cli.unlock_for_run(prof)
+                self.assertIs(ctx.exception, refused)
+                self.assertEqual((unlock.call_count, read_secret.call_count, stderr.getvalue()), (1, 0, ""))
 
 
 INTERRUPTED_REKEY = """

@@ -293,7 +293,7 @@ def unlock_for_run(prof: profile.Profile, *, password_stdin: bool = False):
             return profiles.unlock(prof, keyring=keyring())
         except VaultError as exc:
             # An entry refused beside the profile refuses the password the same way: said once (#1121 review).
-            if "password" not in methods or names_entry(exc):
+            if "password" not in methods or exc.code in STAGING_CODES or names_entry(exc):
                 raise
             _err(f"{refusal(exc, exc.code)}; asking for the password instead")
     if "password" not in methods:
