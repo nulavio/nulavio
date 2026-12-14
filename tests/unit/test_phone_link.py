@@ -401,6 +401,8 @@ class PhoneSessionTest(unittest.TestCase):
         self.assertEqual(errors, [OSError])  # out of unlock(), to main(), which reports a session that failed
         self.assertNotEqual(session.state, "unlocked")
         self.assertFalse(profiles.container(self.prof).mounted())
+        # #1497: the phone is told the unlock failed, not "unlocked" for a profile that was locked again.
+        self.assertEqual((self.phone.result, self.phone.outcome), ({"t": "error", "code": "failed"}, None))
 
     def test_01aa_an_unlock_that_found_the_profile_open_leaves_it_open_when_its_watcher_cannot_start(self):
         # #793, #802: another unlock opened the profile, and its watcher runs. This one's watcher cannot start: the
@@ -418,6 +420,7 @@ class PhoneSessionTest(unittest.TestCase):
         self.assertEqual(errors, [OSError])
         self.assertNotEqual(session.state, "unlocked")
         self.assertTrue(profiles.container(self.prof).mounted())
+        self.assertEqual((self.phone.result, self.phone.outcome), ({"t": "error", "code": "failed"}, None))  # #1497
         profiles.lock(self.prof)
 
     def test_01ab_an_unlock_that_waited_while_another_opened_the_profile_leaves_it_open_when_its_watcher_fails(self):
@@ -452,6 +455,30 @@ class PhoneSessionTest(unittest.TestCase):
         self.assertEqual(errors, [OSError])
         self.assertNotEqual(session.state, "unlocked")
         self.assertTrue(box.mounted())
+        self.assertEqual((self.phone.result, self.phone.outcome), ({"t": "error", "code": "failed"}, None))  # #1497
+        profiles.lock(self.prof)
+
+    def test_01ac_the_phone_is_told_unlocked_only_once_the_lock_watcher_runs(self):
+        # #1497: the sealed "ok" went out right after the mount, before the watcher was started; a watcher that then
+        # could not start locked the profile again under a phone that already said "unlocked".
+        self.pair()
+        steps = []
+        real_message = phone_session.PhoneUnlock.unlocked_message
+
+        def message(unlock, req_id):
+            steps.append("ok")
+            return real_message(unlock, req_id)
+
+        spawn = mock.patch("nulavio_launcher.vault.cli.spawn_autolock", side_effect=lambda _prof: steps.append("watcher"))
+        with spawn, mock.patch.object(phone_session.PhoneUnlock, "unlocked_message", message):
+            session, first, thread = self.start("unlock", {})
+            phone = self.phone.unlock(first["qr"])
+            thread.join(20)
+            phone.join(20)
+        self.assertEqual(steps, ["watcher", "ok"])
+        self.assertEqual(session.state, "unlocked")
+        self.assertEqual(self.phone.outcome, "unlocked")
+        self.assertTrue(profiles.container(self.prof).mounted())
         profiles.lock(self.prof)
 
     def test_01b_a_pairing_saved_but_not_recorded_says_so(self):
