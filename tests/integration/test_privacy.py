@@ -28,7 +28,7 @@ import harness
 import settings_page
 
 PRIVACY = 'ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioPrivacy.sys.mjs").NulavioPrivacy'
-ALLOW_LIST = 'ChromeUtils.importESModule("resource://gre/modules/ContentBlockingAllowList.sys.mjs").ContentBlockingAllowList'
+ALLOW_LIST = harness.CONTENT_BLOCKING_ALLOW_LIST
 BLOCKED_TRACKING = 0x00001000  # nsIWebProgressListener.STATE_BLOCKED_TRACKING_CONTENT
 
 

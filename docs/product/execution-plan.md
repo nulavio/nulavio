@@ -134,7 +134,7 @@ The maintainer accepted the recommendations below, with the Android changes note
 ## UX redesign programme (from 2026-10-27)
 
 The maintainer's brief: make the experience and look of Nulavio exceptional, with its own coherent identity on every surface, without weakening any protection.
-- **Engine target:** Firefox 161.0.1.
+- **Engine target:** Firefox 162.0.
 - **Inputs:** the [audit](../design/audit-2026-10-27.md) (107 findings) and the [direction](../design/visual-directions.md): Farol, with Maré's organisation and Névoa's flows.
 - **Done means:** each slice ends with tests green, a commit on `main`, a push, and CI green on the full SHA. Nothing is "done" while it is only a mockup.
 

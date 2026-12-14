@@ -410,11 +410,13 @@ pale/text and hover roles remain distinct for native action consumers. Token
 values, colour names and Fluent resources are unchanged. The native group list
 uses the same ink variables.
 
-D-UX16 filters both the unavailable native radio **and** its adjacent label.
-Hiding only the label was reproduced as an invisible keyboard destination.
-The selected native legacy radio is deliberately an explicit current-value
-exception: its original localized name, tooltip, neutral swatch and checked
-state remain visible/accessible until the user chooses an available colour.
+Through Firefox 161, D-UX16 hides both the unavailable native radio and its
+adjacent label so the keyboard cannot land on an invisible option. Firefox
+162 uses a visual picker whose arrow keys skip disabled items. While its
+panel is open, the Shell disables only the hidden choices and restores them
+when the panel closes or the theme changes.
+A selected legacy colour keeps its original localized name, tooltip, neutral
+swatch and checked state until the user chooses an available colour.
 Opening or dismissing the editor preserves the stored colour. Once replaced,
 that legacy colour disappears from the choices and cannot be reached with the
 arrows. No group data is migrated, renamed or rewritten.

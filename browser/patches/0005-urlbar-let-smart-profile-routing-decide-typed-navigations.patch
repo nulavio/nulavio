@@ -17,17 +17,17 @@ Upstream: not applicable (product feature).
 ---
 --- a/browser/components/urlbar/UrlbarParentController.sys.mjs
 +++ b/browser/components/urlbar/UrlbarParentController.sys.mjs
-@@ -31,6 +31,9 @@
+@@ -27,6 +27,9 @@
+     "moz-src:///browser/components/search/BrowserSearchTelemetry.sys.mjs",
+   ContainerCreationPanel:
      "chrome://browser/content/usercontext/ContainerCreationPanel.mjs",
-   ExtensionUtils: "resource://gre/modules/ExtensionUtils.sys.mjs",
-   Interactions: "moz-src:///browser/components/places/Interactions.sys.mjs",
 +  NulavioUrlbarRouting:
 +    "resource:///modules/nulavio/NulavioUrlbarRouting.sys.mjs",
 +  PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
    ProvidersManager:
      "moz-src:///browser/components/urlbar/UrlbarProvidersManager.sys.mjs",
    SearchService: "moz-src:///toolkit/components/search/SearchService.sys.mjs",
-@@ -1036,6 +1039,23 @@
+@@ -1090,6 +1093,23 @@
      }
      params.postData = postData;
  

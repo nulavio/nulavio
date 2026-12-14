@@ -1622,7 +1622,7 @@ function life(answers, group) {
         }
         for (const each of gone) { menus.delete(each); }
       },
-      onClicked: clicked, onShown: listener,
+      onClicked: clicked, onShown: listener, onHidden: listener,
     },
     nulavioProfiles: { list: () => new Promise(resolve => lists.push(resolve)), onChanged: listener },
     nulavioRouting: {

@@ -431,18 +431,63 @@ class WindowUI {
     }
     const own = Object.getOwnPropertyDescriptor(editor, "nextUnusedColor");
     const native = own?.get || Object.getOwnPropertyDescriptor(Object.getPrototypeOf(editor), "nextUnusedColor").get;
+    const reserved = ["orange", "purple", "red"];
+    const contrast = win.matchMedia("(forced-colors), (prefers-contrast)");
+    const filtered = () => Services.prefs.getBoolPref("nulavio.horizon.enabled", true)
+      && !win.document.documentElement.hasAttribute("lwtheme") && !contrast.matches;
     const get = () => {
-      if (!Services.prefs.getBoolPref("nulavio.horizon.enabled", true)
-          || win.document.documentElement.hasAttribute("lwtheme")
-          || win.matchMedia("(forced-colors), (prefers-contrast)").matches) {
+      if (!filtered()) {
         return native.call(editor);
       }
-      const colors = editor.constructor.COLORS.filter(color => !["orange", "purple", "red"].includes(color));
+      const colors = editor.constructor.COLORS.filter(color => !reserved.includes(color));
       const used = new Set(win.gBrowser.getAllTabGroups().map(group => group.color));
       return colors.find(color => !used.has(color)) || colors[Math.floor(Math.random() * colors.length)];
     };
     Object.defineProperty(editor, "nextUnusedColor", { configurable: true, get });
+
+    // Since Gecko 162 the native picker navigates by disabled state, even for
+    // items hidden by CSS. Leave its checked legacy value and key handling alone.
+    const disabled = new Set();
+    const update = () => {
+      const filter = filtered();
+      for (const item of editor.querySelectorAll("moz-visual-picker-item")) {
+        if (filter && reserved.includes(item.value) && !item.checked) {
+          if (!item.disabled) {
+            item.disabled = true;
+            disabled.add(item);
+          }
+        } else if (disabled.delete(item)) {
+          item.disabled = false;
+        }
+      }
+    };
+    const theme = new win.MutationObserver(update);
+    let active = false;
+    const opened = event => {
+      if (active || event.target !== editor.panel || !editor.querySelector("moz-visual-picker-item")) return;
+      active = true;
+      update();
+      theme.observe(win.document.documentElement, { attributes: true, attributeFilter: ["lwtheme"] });
+      contrast.addEventListener("change", update);
+      Services.prefs.addObserver("nulavio.horizon.enabled", update);
+      editor.addEventListener("change", update);
+    };
+    const closed = event => {
+      if (!active || (event && event.target !== editor.panel)) return;
+      active = false;
+      theme.disconnect();
+      contrast.removeEventListener("change", update);
+      Services.prefs.removeObserver("nulavio.horizon.enabled", update);
+      editor.removeEventListener("change", update);
+      for (const item of disabled) item.disabled = false;
+      disabled.clear();
+    };
+    editor.addEventListener("popupshowing", opened);
+    editor.addEventListener("popuphidden", closed);
     return () => {
+      editor.removeEventListener("popupshowing", opened);
+      editor.removeEventListener("popuphidden", closed);
+      closed();
       if (Object.getOwnPropertyDescriptor(editor, "nextUnusedColor")?.get === get) {
         if (own) {
           Object.defineProperty(editor, "nextUnusedColor", own);

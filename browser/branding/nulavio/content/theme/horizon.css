@@ -91,6 +91,20 @@
     --sidebar-expanded-launcher-width: var(--nv-size-sidebar-launcherExpanded);
   }
 
+  /* Motion map (#319): a tab closing in the vertical list is gone at once, by
+     decision: an exit would hold the next close button under the pointer, where
+     a second click lands. From engine 162 on, it shrinks the closing tab's
+     height over --sidebar-motion-duration-exit (tabs.css,
+     [height-animating]:not([fadein])). Zero here, on the tab only, so no
+     transition starts and the engine removes the tab at its next frame, as
+     under reduced motion (animateTabHeight); the launcher's exit reads the
+     variable on the root and keeps the collapse token, and the panels' exits
+     read their own variable. A tab still
+     arrives on the expand token. */
+  #tabbrowser-tabs[orient="vertical"] .tabbrowser-tab {
+    --sidebar-motion-duration-exit: 0s;
+  }
+
   /* UX3G N4: hold the identity band's row from the first paint, so the toolbars
      do not move down when the Shell mounts the band after the window loads. */
   /* With vertical tabs a neutral band joins the navigation row (A1), so the
@@ -507,19 +521,20 @@
       inset-inline-start: var(--nv-space-1);
     }
 
-    /* Filter the radio too: a hidden label alone remains an invisible arrow-key
-     * destination. The native checked legacy radio is an explicit current-value
-     * exception, not a new choice. Keep its original Fluent text and tooltip
-     * visible until the user chooses an available colour; never rewrite data. */
+    /* Gecko 162 reflects selection on the visual picker item. Earlier releases
+     * use a radio and its adjacent label. In both, keep the selected legacy
+     * colour and its original Fluent name visible until the user changes it. */
     :root:not([lwtheme]) #tab-group-editor :is(#tab-group-editor-swatch-orange,
-      #tab-group-editor-swatch-purple, #tab-group-editor-swatch-red):not(:checked),
+      #tab-group-editor-swatch-purple, #tab-group-editor-swatch-red):not(:checked, [checked]),
     :root:not([lwtheme]) #tab-group-editor :is(#tab-group-editor-swatch-orange,
-      #tab-group-editor-swatch-purple, #tab-group-editor-swatch-red):not(:checked) + label {
+      #tab-group-editor-swatch-purple, #tab-group-editor-swatch-red):not(:checked, [checked]) + label {
       display: none;
     }
 
     :root:not([lwtheme]) #tab-group-editor :is(#tab-group-editor-swatch-orange,
-      #tab-group-editor-swatch-purple, #tab-group-editor-swatch-red):checked + label {
+      #tab-group-editor-swatch-purple, #tab-group-editor-swatch-red):checked + label,
+    :root:not([lwtheme]) #tab-group-editor :is(#tab-group-editor-swatch-orange,
+      #tab-group-editor-swatch-purple, #tab-group-editor-swatch-red)[checked] > .tab-group-editor-swatch {
       font-size: inherit;
       inline-size: auto;
       block-size: auto;
