@@ -11666,6 +11666,45 @@ class VisibleVolumeTest(StorageCase):
             self.assertTrue(box.serves_own_volume())
             self.assertEqual(box.mount_kinds(), (True, False))
 
+    def test_every_shared_mount_layout_is_read_as_the_chooser_reads_it(self):
+        # #1513: the chooser's mounted() (browser/shell/chooser/chooser.mjs) is a port of this rule (#1495), and each
+        # side had fixtures of its own, so a change to one could pass its own tests while the other kept the old
+        # reading. Every layout of tests/lib/mount_layouts.json, which test_profiles_launch.py checks the chooser against
+        # too: own_volume_refusal() is None only for "open"; it gives a reason for "refused" and for "not open" (nothing
+        # at P), as it has no third answer.
+        shared = json.loads((ROOT / "tests" / "lib" / "mount_layouts.json").read_text(encoding="utf-8"))
+        self.assertGreater(len(shared["layouts"]), 0)
+        prof, _ = self.encrypted_profile()
+        box = profiles.container(prof)
+        target = mount_field(prof.path)
+        sources = {"own": mount_field(box.cipher), "other": escape_mount_field(os.fsencode(shared["other_source"]))}
+        for layout in shared["layouts"]:
+            verdict = layout.get("differs", {}).get("launcher", layout["verdict"])
+            rows = [
+                b" ".join(
+                    (
+                        row["mount"].encode(),
+                        row["parent"].encode(),
+                        b"0:98",
+                        row["root"].encode(),
+                        target,
+                        b"rw,nosuid -",
+                        row["type"].encode(),
+                        sources[row["source"]],
+                        b"rw",
+                    )
+                )
+                for row in layout["rows"]
+            ]
+            reached = None if layout["reached"] is None else layout["reached"].encode()
+            with self.subTest(layout["name"], verdict=verdict), self._table(rows, reached=reached):
+                self.assertIn(verdict, ("open", "not open", "refused"))
+                refusal = profiles.container(prof).own_volume_refusal()
+                if verdict == "open":
+                    self.assertIsNone(refusal)
+                else:
+                    self.assertIsNotNone(refusal)
+
     def test_a_lock_still_unmounts_a_volume_with_a_bind_mount_of_it_stacked_over_it(self):
         # Reading the stack as another mount must not leave the volume open: a lock takes the top mount and then every
         # gocryptfs volume left at P (#1001), so both rows go.

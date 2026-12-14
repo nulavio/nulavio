@@ -9,6 +9,7 @@
 //
 //     node tests/lib/chooser_launch_driver.mjs <chooser.mjs>
 
+import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { makeCmdlineStreamStandIns } from "./cmdline_stream_standin.mjs";
 
@@ -23,7 +24,8 @@ import { makeCmdlineStreamStandIns } from "./cmdline_stream_standin.mjs";
 // folder above P bind-mounted over itself on a shared mount tree). above: a file system mounted over the profile's
 // parent folder, which hides P. reached: the id of the mount a handle on P is on, as /proc/self/fdinfo gives it (by
 // default the last row at P, or the parent's mount with none; "above" for the one over the parent folder; null for an
-// fdinfo with no mnt_id); noHandle: open(2) fails. realPaths: a path
+// fdinfo with no mnt_id); noHandle: open(2) fails. layout: one of tests/lib/mount_layouts.json's layouts, whose
+// rows are the table's rows at P and whose `reached` is the handle's mount, as written there (#1513). realPaths: a path
 // -> where it leads with its links followed (nsIFile's normalize), for a profile whose parent folder is a link; the
 // mount table names the profile's folder there. twin: the types mounted at the
 // profile's path with its U+FFFD written as the byte 0xFF, which is not UTF-8 (another folder). unreadable: the mount
@@ -53,6 +55,7 @@ const state = {
   peers: false,
   reached: undefined,
   noHandle: false,
+  layout: null,
   handles: [],
   fds: new Set(),
   events: [],
@@ -407,6 +410,9 @@ const ABOVE = 80; // the id of a file system mounted over the profile's parent f
 const mountsAtP = () => state.at ?? (state.lock === "unlocked" ? ["fuse.gocryptfs"] : []);
 /** The id of the mount a handle on P is on (state.reached), as a lookup of P reaches it, or null when not given. */
 function reachedMount() {
+  if (state.layout) {
+    return state.layout.reached;
+  }
   if (state.reached !== undefined) {
     return state.reached === "above" ? String(ABOVE) : state.reached;
   }
@@ -459,7 +465,13 @@ globalThis.IOUtils = {
     const twin = rows(state.twin, 60).flatMap(row => row.split("\uFFFD").flatMap((part, i) => [...(i ? [0xff] : []), ...new TextEncoder().encode(part)]));
     // A file system mounted over the profile's parent folder after the volume: its row comes last.
     const cover = state.above ? `${ABOVE} 22 0:90 / ${escape(PathUtils.parent(state.realPaths.get(profile.path) ?? profile.path))} rw - tmpfs tmpfs rw\n` : "";
-    const head = new TextEncoder().encode(ROOT_MOUNT + other + rows(at, 36).join("") + cover);
+    // A layout of tests/lib/mount_layouts.json: its rows at P as they are written there, in place of `at` (#1513).
+    const source = row => (row.source === "own" ? own : LAYOUTS.other_source);
+    const laid = (state.layout?.rows ?? []).map(
+      row => `${row.mount} ${row.parent} 0:${row.mount} ${row.root} ${point} rw - ${row.type} ${escape(source(row))} rw\n`
+    );
+    const atP = state.layout ? laid.join("") : rows(at, 36).join("");
+    const head = new TextEncoder().encode(ROOT_MOUNT + other + atP + cover);
     const table = new Uint8Array(head.length + twin.length);
     table.set(head);
     table.set(twin, head.length);
@@ -595,9 +607,9 @@ const profile = {
 const staging = () => `${profile.path}.plaintext-migrating`;
 
 /** The cards of a group whose one profile is this one (lockStates), and what the chooser says of its checkbox. */
-async function cards({ lock = "plain", filler = 0, at = null, unreadable = false } = {}) {
+async function cards({ lock = "plain", filler = 0, at = null, unreadable = false, layout = null } = {}) {
   Object.assign(state, { driven: false, lock, reads: 0, tables: 0, helper: [], dialogs: [], formatted: [], logged: [], settle: null, onRead: null, filler, at, twin: [], unreadable });
-  Object.assign(state, { above: false, peers: false, reached: undefined, noHandle: false, handles: [], fds: new Set(), events: [] });
+  Object.assign(state, { above: false, peers: false, reached: undefined, noHandle: false, layout, handles: [], fds: new Set(), events: [] });
   state.realPaths = new Map();
   profile.path = PATH;
   state.files = new Map();
@@ -647,6 +659,8 @@ const LINK_TO_PATH = "/home/me/work-profile"; // a link to the profile's folder
 const FOREIGN_VOLUME = ["fuse.gocryptfs", "/home/me/Private.vault/cipher"];
 // #1495: a bind mount of one of the profile's own volume's folders: its type and source, the folder as its root.
 const FOLDER_BIND = ["fuse.gocryptfs", null, "/Default"];
+// #1513: the mount table layouts at P that the launcher's own_volume_refusal() is checked against too.
+const LAYOUTS = JSON.parse(readFileSync(new URL("./mount_layouts.json", import.meta.url), "utf8"));
 // A profile under a parent folder that is a link (/home/me/profiles -> /data/profiles).
 const LINKED_PARENT = {
   path: "/home/me/profiles/other",
@@ -791,7 +805,7 @@ async function launch({
   Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], described: [], formatted: [], logged: [], settle, onRead, lockTimeFails, filler, at, twin, unreadable });
   Object.assign(state, { unlock, reopen, reopened: [], tables: 0, beneath: [], leftOpen: [], holds: 0, holdFails, noTools });
   Object.assign(state, { realPaths: new Map(realPaths) });
-  Object.assign(state, { above, peers, reached, noHandle, handles: [], fds: new Set(), events: [] });
+  Object.assign(state, { above, peers, reached, noHandle, layout: null, handles: [], fds: new Set(), events: [] });
   profile.path = path;
   state.files = new Map(staged ? [[staging(), staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
@@ -1142,6 +1156,20 @@ try {
   for (const [name, run] of Object.entries(cases)) {
     results[name] = await run();
   }
+  // Each layout of tests/lib/mount_layouts.json, as the cards read it for a profile whose files read as unlocked: its
+  // state is from mounted() (open, false, or an error), kept apart from the cases (#1513).
+  results.layouts = {};
+  // reason: what mounted() threw, which the chooser logs as the cause of its own error.
+  const logError = console.error;
+  for (const layout of LAYOUTS.layouts) {
+    let reason = null;
+    console.error = (...args) => {
+      reason = args.find(arg => arg?.cause)?.cause.message ?? reason;
+      logError(...args);
+    };
+    results.layouts[layout.name] = { ...(await cards({ lock: "unlocked", layout })), reason };
+  }
+  console.error = logError;
 } finally {
   Date.now = wallClock;
 }
