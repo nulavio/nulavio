@@ -326,6 +326,11 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
         return
 
     guard = _other_file_system_guard(box, prof) if refused else None
+    if not refused:
+        # The engine's lock is read through P, and with `force` its engine signalled: never through a file system
+        # mounted over a folder above P, which hides the volume whose row is at P (#992). With P.vault refused,
+        # _volume_visible_or_refuse() above has looked already.
+        _look_or_refuse(box, prof)
     pid = prof.running_pid()
     if pid:
         if not force:
@@ -427,25 +432,67 @@ class OtherFileSystem(storage.StorageError):
         self.types = types
 
 
+class HiddenVolume(OtherFileSystem):
+    """A lock request on a profile whose volume's row is in the mount table at its folder P while a path lookup of P
+    reaches another file system, one mounted over a folder above P (#992): "storage-failed", as OtherFileSystem,
+    naming that file system. The engine's lock is read through P and an unmount runs at P, so the lock would have
+    read, and with --force signalled, the engine of whatever profile that file system has there, or run fusermount on
+    it; it reads nothing, signals nothing and unmounts nothing. The watcher gets it only with P.vault refused, through
+    _volume_visible_or_refuse(); otherwise it still follows the engine's lock by path. That, the lock --force of a
+    bare folder whose parent folder is covered, and a mount at P inside a cover are tracked in #1496."""
+
+    def __init__(self, name: str, types: list[str]):
+        storage.StorageError.__init__(
+            self,
+            "storage-failed",
+            f"profile '{printable(name)}': its folder is hidden by another file system ({', '.join(types)}) mounted over "
+            "a folder above it; nothing was unmounted and no engine was signalled. Unmount it yourself, then lock again",
+        )
+        self.types = types
+
+
+def _refuse_hidden(prof: profile.Profile, look: storage.MountLook) -> None:
+    """Raise HiddenVolume when something is mounted at P and a handle on P reaches a mount that is none of the rows
+    there (MountLook.hidden(), #992): a peer of the volume at P, as a shared mount tree makes under a folder above P
+    bind-mounted over itself, is one of them, and not refused. A handle that could not be taken, or whose mount could
+    not be read (P gone, or a link put at P since it was resolved: the handle follows none), is not refused here: what
+    a lock does at P then is what it did before. A volume whose daemon is gone is not hidden either: the handle on P
+    opens (O_PATH reads nothing through it, so no ENOTCONN) and its mount is the volume's row."""
+    if look.hidden():
+        types = [_mount_type(look.reached_kind)] if look.reached_kind else ["?"]
+        log.event("vault.lock-other-mount", profile=prof.name, types=types)
+        raise HiddenVolume(prof.name, types)
+
+
+def _look_or_refuse(box: Container, prof: profile.Profile) -> storage.MountLook:
+    """A strict look at P for a lock (#1050), refused when P's volume is hidden by a mount above it (#992)."""
+    try:
+        look = box._look_at_mountpoint(strict_table=True)
+    except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop (storage.UnresolvedFolder, #1109)
+        raise storage.mount_check_failed(printable(prof.name), exc) from None
+    _refuse_hidden(prof, look)
+    return look
+
+
 def _volume_visible_or_refuse(box: Container, prof: profile.Profile) -> bool:
     """With P.vault refused, by the mount table's type field alone (#1111, option 2): whether anything is mounted at
     P, when the mount visible there (the top one, which an unmount at P takes) is a gocryptfs volume, alone or over
     another file system, or nothing is. Anything else visible there (SSHFS alone or over the volume) raises
-    OtherFileSystem, which names it. Visible as serves_own_volume() reads it: the last row at P that no other row
-    there has as its parent. Strict, as every look of a lock (#1050): a table that cannot be read, or P a link loop,
-    raises mount_check_failed."""
-    try:
-        rows = box._mounts_at_mountpoint(strict_table=True)
-    except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop (storage.UnresolvedFolder, #1109)
-        raise storage.mount_check_failed(printable(prof.name), exc) from None
+    OtherFileSystem, which names it. Visible as MountLook.visible() reads it: the row at P of
+    the mount a handle on P reaches, or without one the last row there that no other row there has as its parent
+    (#992). Strict, as every look of a lock (#1050): a table that cannot be read, or P a link loop,
+    raises mount_check_failed. A volume whose row is visible at P while a path lookup of P reaches a file system
+    mounted over a folder above it raises HiddenVolume, an OtherFileSystem: fusermount at P would take nothing of the
+    profile's (#992)."""
+    look = _look_or_refuse(box, prof)
+    rows = look.rows
     if not rows:
         return False
-    covered = {parent for _mount, parent, _kind, _source in rows}
-    visible = [kind for mount, _parent, kind, _source in rows if mount not in covered]
-    if visible and visible[-1] == b"fuse.gocryptfs":
+    top = look.visible()
+    if top is not None and top.kind == b"fuse.gocryptfs":
         return True
     # Nothing visible (rows that cover each other, which the kernel does not write): every type there but gocryptfs.
-    shown = visible[-1:] or [kind for _mount, _parent, kind, _source in rows if kind != b"fuse.gocryptfs"]
+    shown = [top.kind] if top is not None else [row.kind for row in rows if row.kind != b"fuse.gocryptfs"]
     others = list(dict.fromkeys(_mount_type(kind) for kind in shown)) or ["?"]
     log.event("vault.lock-other-mount", profile=prof.name, types=others)
     raise OtherFileSystem(prof.name, box.root.name, others, over=len(rows) > 1)
@@ -674,9 +721,11 @@ def status(prof: profile.Profile) -> dict:
     vouched = vault.unchecked_copy and box.records(vault)
     # Unlocked only when a gocryptfs volume is mounted at P, by the mount table's type field (#984): another file
     # system there alone (SSHFS, say) is not the profile's volume, and the profile reads as locked, with
-    # `other_mount` saying what is there. A volume covered by another file system is still decrypted, so unlocked.
-    # A lone gocryptfs volume not served from this profile's own P.vault/cipher (another encrypted folder's) reads
-    # as locked with `other_mount` too, by the rule an unlock goes by (#801, #1438).
+    # `other_mount` saying what is there. A volume covered by another file system is still decrypted, so unlocked,
+    # with `other_mount`: so is the profile's own volume with a bind mount of it (or of one of its folders) stacked
+    # over it, or hidden by a file system mounted over a folder above P (#992). A lone gocryptfs volume not served
+    # from this profile's own P.vault/cipher (another encrypted folder's, alone or visible over the profile's own)
+    # reads as locked with `other_mount`, by the rule an unlock goes by (#801, #1438).
     mounted, other = box.mount_kinds()  # one read of the mount table: never two flags from two moments (#1011 review)
     if vault.unchecked_copy and not (vouched and mounted and not other):
         vault.check_shown()
