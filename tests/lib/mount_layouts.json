@@ -1,0 +1,157 @@
+{
+  "about": [
+    "Mount table layouts at a protected profile's folder P, and whether each is the open profile by the #992 rule (#1513).",
+    "The rule lives twice: the launcher's own_volume_refusal() (_own_refusal(), _reached_row() in",
+    "launcher/nulavio_launcher/vault/storage.py), and the chooser's mounted() in browser/shell/chooser/chooser.mjs, a",
+    "port of it since #1495. tests/unit/test_vault_storage.py checks the first against every layout here, and",
+    "tests/unit/test_profiles_launch.py the second, through tests/lib/chooser_launch_driver.mjs: a layout added here is",
+    "checked on both sides.",
+    "rows: the rows of /proc/self/mountinfo at P, in the table's order. mount and parent: the mount's id and its",
+    "parent's (a row whose parent is another row at P is mounted over it; peers each have a parent of their own, as",
+    "with a folder above P bind-mounted over itself on a shared mount tree). root: the folder of its file system the",
+    "mount serves ('/' for the whole of it). type: the file system type. source: 'own' for this profile's own",
+    "P.vault/cipher, 'other' for other_source.",
+    "reached: the id of the mount a handle on P is on (mnt_id in /proc/self/fdinfo); an id that is no row at P is a",
+    "file system mounted over a folder above P, which hides P's branch; null when the handle's mount cannot be read.",
+    "verdict: 'open' (own_volume_refusal() is None, mounted() is true), 'refused' (own_volume_refusal() gives a reason,",
+    "mounted() throws) or 'not open' (nothing at P: own_volume_refusal() gives a reason, as it has no third answer, and",
+    "mounted() is false).",
+    "differs (none so far): a layout the two sides read differently, {'launcher': verdict, 'chooser': verdict,",
+    "'reason': why}; each side is then checked against its own verdict, and the difference stays visible here."
+  ],
+  "other_source": "/home/me/Private.vault/cipher",
+  "layouts": [
+    {
+      "name": "the volume alone",
+      "rows": [{ "mount": "40", "parent": "35", "root": "/", "type": "fuse.gocryptfs", "source": "own" }],
+      "reached": "40",
+      "verdict": "open"
+    },
+    {
+      "name": "nothing at P",
+      "rows": [],
+      "reached": "35",
+      "verdict": "not open"
+    },
+    {
+      "name": "two peers of the volume, the last reached",
+      "rows": [
+        { "mount": "40", "parent": "35", "root": "/", "type": "fuse.gocryptfs", "source": "own" },
+        { "mount": "41", "parent": "36", "root": "/", "type": "fuse.gocryptfs", "source": "own" }
+      ],
+      "reached": "41",
+      "verdict": "open"
+    },
+    {
+      "name": "two peers of the volume, the first reached",
+      "rows": [
+        { "mount": "40", "parent": "35", "root": "/", "type": "fuse.gocryptfs", "source": "own" },
+        { "mount": "41", "parent": "36", "root": "/", "type": "fuse.gocryptfs", "source": "own" }
+      ],
+      "reached": "40",
+      "verdict": "open"
+    },
+    {
+      "name": "the volume bind-mounted over itself",
+      "rows": [
+        { "mount": "40", "parent": "35", "root": "/", "type": "fuse.gocryptfs", "source": "own" },
+        { "mount": "41", "parent": "40", "root": "/", "type": "fuse.gocryptfs", "source": "own" }
+      ],
+      "reached": "41",
+      "verdict": "refused"
+    },
+    {
+      "name": "the volume bind-mounted over itself, the covered one reached",
+      "rows": [
+        { "mount": "40", "parent": "35", "root": "/", "type": "fuse.gocryptfs", "source": "own" },
+        { "mount": "41", "parent": "40", "root": "/", "type": "fuse.gocryptfs", "source": "own" }
+      ],
+      "reached": "40",
+      "verdict": "refused"
+    },
+    {
+      "name": "a folder of the volume alone",
+      "rows": [{ "mount": "40", "parent": "35", "root": "/sub", "type": "fuse.gocryptfs", "source": "own" }],
+      "reached": "40",
+      "verdict": "refused"
+    },
+    {
+      "name": "a folder of the volume over the volume",
+      "rows": [
+        { "mount": "40", "parent": "35", "root": "/", "type": "fuse.gocryptfs", "source": "own" },
+        { "mount": "41", "parent": "40", "root": "/sub", "type": "fuse.gocryptfs", "source": "own" }
+      ],
+      "reached": "41",
+      "verdict": "refused"
+    },
+    {
+      "name": "the volume over a folder of itself",
+      "rows": [
+        { "mount": "40", "parent": "35", "root": "/sub", "type": "fuse.gocryptfs", "source": "own" },
+        { "mount": "41", "parent": "40", "root": "/", "type": "fuse.gocryptfs", "source": "own" }
+      ],
+      "reached": "41",
+      "verdict": "open"
+    },
+    {
+      "name": "another folder's volume alone",
+      "rows": [{ "mount": "40", "parent": "35", "root": "/", "type": "fuse.gocryptfs", "source": "other" }],
+      "reached": "40",
+      "verdict": "refused"
+    },
+    {
+      "name": "another folder's volume under the volume",
+      "rows": [
+        { "mount": "40", "parent": "35", "root": "/", "type": "fuse.gocryptfs", "source": "other" },
+        { "mount": "41", "parent": "40", "root": "/", "type": "fuse.gocryptfs", "source": "own" }
+      ],
+      "reached": "41",
+      "verdict": "open"
+    },
+    {
+      "name": "another folder's volume over the volume",
+      "rows": [
+        { "mount": "40", "parent": "35", "root": "/", "type": "fuse.gocryptfs", "source": "own" },
+        { "mount": "41", "parent": "40", "root": "/", "type": "fuse.gocryptfs", "source": "other" }
+      ],
+      "reached": "41",
+      "verdict": "refused"
+    },
+    {
+      "name": "another file system alone",
+      "rows": [{ "mount": "40", "parent": "35", "root": "/", "type": "fuse.sshfs", "source": "other" }],
+      "reached": "40",
+      "verdict": "refused"
+    },
+    {
+      "name": "another file system over the volume",
+      "rows": [
+        { "mount": "40", "parent": "35", "root": "/", "type": "fuse.gocryptfs", "source": "own" },
+        { "mount": "41", "parent": "40", "root": "/", "type": "fuse.sshfs", "source": "other" }
+      ],
+      "reached": "41",
+      "verdict": "refused"
+    },
+    {
+      "name": "another file system under the volume",
+      "rows": [
+        { "mount": "40", "parent": "35", "root": "/", "type": "fuse.sshfs", "source": "other" },
+        { "mount": "41", "parent": "40", "root": "/", "type": "fuse.gocryptfs", "source": "own" }
+      ],
+      "reached": "41",
+      "verdict": "refused"
+    },
+    {
+      "name": "the volume hidden by a mount over a folder above P",
+      "rows": [{ "mount": "40", "parent": "35", "root": "/", "type": "fuse.gocryptfs", "source": "own" }],
+      "reached": "99",
+      "verdict": "refused"
+    },
+    {
+      "name": "the volume, the mount P reaches unknown",
+      "rows": [{ "mount": "40", "parent": "35", "root": "/", "type": "fuse.gocryptfs", "source": "own" }],
+      "reached": null,
+      "verdict": "refused"
+    }
+  ]
+}
