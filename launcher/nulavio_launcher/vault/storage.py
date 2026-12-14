@@ -553,8 +553,7 @@ class Container:
         as own_volume_refusal() does for an unlock (#992). That is the volume bind-mounted over itself, a bind mount
         of one of its folders over it, the volume hidden by a file system mounted over a folder above P, a handle on P
         that reached a row there covered since, and a handle on P whose mount could not be read (_own_volume_covered).
-        With
-        another file system at P too, the type field decides, as before. `strict`, for
+        With another file system at P too, the type field decides, as before. `strict`, for
         `nulavio run`'s looks before it starts the engine: a mount table that cannot be read raises its OSError
         instead of reading as an empty one (paths.mountinfo_lines), and a directory that cannot be resolved (EACCES,
         ENOENT, a link loop) raises too, instead of being looked up as the path given (#1050)."""
