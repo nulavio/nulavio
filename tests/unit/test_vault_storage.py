@@ -2258,28 +2258,54 @@ class VaultFolderTest(StorageCase):
     def test_deleting_a_profile_deletes_nothing_through_a_file_system_mounted_after_its_look(self):
         # #991, point 1: destroy() looked at the mount table once and then walked, made writable and deleted P by its
         # path. A file system mounted at P after that look (an automounter, a process of the user's; a volume here) was
-        # walked and its files deleted, before the removal of its mount point failed. P is now removed with a call that
-        # removes only an empty folder and fails on a mount point: "busy", with nothing deleted.
-        box, vault = self.new_container("late-mount")
-        real_mounted, late = storage.Container.mounted, []
+        # walked and its files deleted, before the removal of its mount point failed. Mounted between destroy()'s looks,
+        # its last look sees it; mounted after them, when destroy() first acts on P by its path (main's walk, the
+        # removal now), P is removed with a call that removes only an empty folder and fails on a mount point. "busy"
+        # either way, with nothing deleted.
+        for number, when in enumerate(("between its looks", "after its looks")):
+            with self.subTest(when):
+                box, vault = self.new_container(f"late-mount-{number}")
+                late: list = []
 
-        def mounted(container, *args, **kwargs):
-            answer = real_mounted(container, *args, **kwargs)
-            if not late:  # the volume mounted at P just after destroy()'s first look
-                late.append(True)
-                box.mount(vault)
-                (box.mountpoint / "kept.txt").write_text(MARKER)
-            return answer
+                def mount_once(_box=box, _vault=vault, _late=late):
+                    if not _late:
+                        _late.append(True)
+                        _box.mount(_vault)
+                        (_box.mountpoint / "kept.txt").write_text(MARKER)
 
-        with (
-            mock.patch.object(storage.Container, "mounted", autospec=True, side_effect=mounted),
-            self.assertRaises(storage.StorageError) as ctx,
-        ):
-            box.destroy()
-        self.assertEqual(ctx.exception.code, "busy")
-        self.assertEqual((box.mountpoint / "kept.txt").read_text(), MARKER)
-        self.assertTrue((box.cipher / "gocryptfs.conf").is_file())
-        box.unmount()
+                if when == "between its looks":
+                    real_mounted = storage.Container.mounted
+
+                    def mounted(container, *args, _real=real_mounted, _mount=mount_once, **kwargs):
+                        answer = _real(container, *args, **kwargs)
+                        _mount()  # just after destroy()'s first look
+                        return answer
+
+                    patches = [mock.patch.object(storage.Container, "mounted", autospec=True, side_effect=mounted)]
+                else:
+                    real_walk, real_rmdir = os.walk, os.rmdir
+
+                    def walk(top, *args, _real=real_walk, _box=box, _mount=mount_once, **kwargs):
+                        if Path(top) == _box.mountpoint:
+                            _mount()
+                        return _real(top, *args, **kwargs)
+
+                    def rmdir(path, *args, _real=real_rmdir, _box=box, _mount=mount_once, **kwargs):
+                        if Path(path) == _box.mountpoint:
+                            _mount()
+                        return _real(path, *args, **kwargs)
+
+                    patches = [mock.patch.object(storage.os, "walk", walk), mock.patch.object(storage.os, "rmdir", rmdir)]
+                with contextlib.ExitStack() as stack:
+                    for patch in patches:
+                        stack.enter_context(patch)
+                    with self.assertRaises(storage.StorageError) as ctx:
+                        box.destroy()
+                self.assertEqual(late, [True])
+                self.assertEqual(ctx.exception.code, "busy")
+                self.assertEqual((box.mountpoint / "kept.txt").read_text(), MARKER)
+                self.assertTrue((box.cipher / "gocryptfs.conf").is_file())
+                box.unmount()
 
     def test_deleting_a_profile_deletes_nothing_through_a_file_system_mounted_in_its_vault_folder(self):
         # #991: destroy() deleted P.vault by its path, through a file system mounted in it (at a folder inside it, or
@@ -6929,7 +6955,6 @@ class InterruptedMigrationTest(StorageCase):
                 receipt = marker.read_bytes() if how == "kill-after-copy" else None
                 (staging / "sub").mkdir()
                 (staging / "sub" / "kept.txt").write_text(MARKER)
-                (staging / "sub-x").mkdir()  # a sibling whose name starts as the mount's does is no mount below
                 below = b"36 35 0:99 / " + mount_field(staging / "sub") + b" rw,nosuid - fuse.sshfs host:/home rw"
                 for call_name in ("the settling itself", "the helper's status"):
                     with self._row_added(below):
@@ -6940,26 +6965,51 @@ class InterruptedMigrationTest(StorageCase):
                         else:
                             self.assertEqual(json.loads(self.helper_status(path)), {"error": "storage-failed"})
                     self.assertEqual((staging / "sub" / "kept.txt").read_text(), MARKER)
-                    self.assertEqual(len(list(staging.iterdir())), 12)
+                    self.assertEqual(len(list(staging.iterdir())), 11)
                     self.assertTrue(box.vault_path.exists())
                     self.assertEqual(marker.read_bytes() if receipt else marker.exists(), receipt or False)
-                self.assertEqual(storage.recover_interrupted(path), "finished" if receipt else "undone")
+                # By path components: a mount below a sibling whose name starts as the staged folder's is not below it.
+                sibling = staging.with_name(staging.name + "-x") / "sub"
+                with self._row_added(b"37 35 0:98 / " + mount_field(sibling) + b" rw,nosuid - fuse.sshfs host:/home rw"):
+                    self.assertEqual(storage.recover_interrupted(path), "finished" if receipt else "undone")
 
     def test_the_undo_reads_the_mount_table_strictly(self):
         # #991 (OpenCodeReview on #1184, round 2): recover_interrupted() read the table strictly for its first look at
         # P, but _undo() read it again leniently, for the protection's volume and in its unmount. Unreadable by then
         # (ENOMEM), with a copy killed midway and its volume still at P, the undo read nothing at P: no unmount, and it
         # went on to remove P, which failed on the volume; the answer was the volume's files taken for a foreign
-        # folder ("staging-refused", which a lock request goes on past). It reads strictly now and stops before
-        # anything is unmounted or removed: "storage-failed", with the volume, P.vault and the staged files kept.
-        path = self.plain_profile()
-        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
-        box, staging = storage.Container(path), self.staging(path)
-        self.assertTrue(box.gocryptfs_mounted())  # the copy's volume, left mounted at P
-        real_lines, real_undo, undoing = storage.mountinfo_lines, storage._undo, []
+        # folder ("staging-refused", which a lock request goes on past). It reads strictly now, at its look for the
+        # volume and at every look of its unmount, and stops before anything is removed: "storage-failed", with the
+        # volume, P.vault and the staged files kept.
+        for when in ("from the undo's look", "from its unmount"):
+            with self.subTest(when):
+                for left in (self.tmp / "work", self.tmp / "work.vault"):
+                    unmount_under(left, storage.mounted_paths())
+                    shutil.rmtree(left, ignore_errors=True)
+                path = self.plain_profile()
+                self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+                box, staging = storage.Container(path), self.staging(path)
+                self.assertTrue(box.gocryptfs_mounted())  # the copy's volume, left mounted at P
+                unreadable: list = []
+                with self._unreadable_from(unreadable, when), self.assertRaises(storage.StorageError) as ctx:
+                    storage.recover_interrupted(path)
+                self.assertEqual(unreadable, [True])
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn(os.strerror(errno.ENOMEM), str(ctx.exception))
+                self.assertTrue(box.gocryptfs_mounted())
+                self.assertTrue(box.vault_path.exists())
+                self.assertEqual(len(list(staging.iterdir())), 10)
+                self.assertEqual(storage.recover_interrupted(path), "undone")
+
+    @contextlib.contextmanager
+    def _unreadable_from(self, unreadable: list, when: str):
+        """The mount table unreadable (ENOMEM, read as paths.mountinfo_lines reads it) once the undo starts, or once its
+        look for the protection's volume has returned; `unreadable` gets True then."""
+        real_lines, real_undo, real_volume = storage.mountinfo_lines, storage._undo, storage._protection_volume
+        undoing: list = []
 
         def mountinfo_lines(*, strict=False):
-            if undoing:  # unreadable from the undo on, read as paths.mountinfo_lines reads it
+            if unreadable:
                 if strict:
                     raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
                 return []
@@ -6967,21 +7017,22 @@ class InterruptedMigrationTest(StorageCase):
 
         def undo(*args, **kwargs):
             undoing.append(True)
+            if when == "from the undo's look":
+                unreadable.append(True)
             return real_undo(*args, **kwargs)
+
+        def volume(*args, **kwargs):
+            found = real_volume(*args, **kwargs)
+            if undoing and when == "from its unmount":
+                unreadable.append(True)
+            return found
 
         with (
             mock.patch.object(storage, "mountinfo_lines", side_effect=mountinfo_lines),
             mock.patch.object(storage, "_undo", side_effect=undo),
-            self.assertRaises(storage.StorageError) as ctx,
+            mock.patch.object(storage, "_protection_volume", side_effect=volume),
         ):
-            storage.recover_interrupted(path)
-        self.assertEqual(undoing, [True])
-        self.assertEqual(ctx.exception.code, "storage-failed")
-        self.assertIn(os.strerror(errno.ENOMEM), str(ctx.exception))
-        self.assertTrue(box.gocryptfs_mounted())
-        self.assertTrue(box.vault_path.exists())
-        self.assertEqual(len(list(staging.iterdir())), 10)
-        self.assertEqual(storage.recover_interrupted(path), "undone")
+            yield
 
     def test_the_undo_refuses_files_under_the_volume_it_unmounted(self):
         # With the protection's volume at P, P is not looked at before the undo: what that volume concealed is read
