@@ -438,7 +438,8 @@ class HiddenVolume(OtherFileSystem):
     naming that file system. The engine's lock is read through P and an unmount runs at P, so the lock would have
     read, and with --force signalled, the engine of whatever profile that file system has there, or run fusermount on
     it; it reads nothing, signals nothing and unmounts nothing. The watcher gets it only with P.vault refused, through
-    _volume_visible_or_refuse(); otherwise it still follows the engine's lock by path (#992, left open)."""
+    _volume_visible_or_refuse(); otherwise it still follows the engine's lock by path. That, the lock --force of a
+    bare folder whose parent folder is covered, and a mount at P inside a cover are tracked in a follow-up issue."""
 
     def __init__(self, name: str, types: list[str]):
         storage.StorageError.__init__(
@@ -453,8 +454,10 @@ class HiddenVolume(OtherFileSystem):
 def _refuse_hidden(prof: profile.Profile, look: storage.MountLook) -> None:
     """Raise HiddenVolume when something is mounted at P and a handle on P reaches a mount that is none of the rows
     there (MountLook.hidden(), #992): a peer of the volume at P, as a shared mount tree makes under a folder above P
-    bind-mounted over itself, is one of them, and not refused. A handle that could not be taken (P gone, or a volume
-    whose daemon is gone) is not refused here: what a lock does at P then is what it did before."""
+    bind-mounted over itself, is one of them, and not refused. A handle that could not be taken, or whose mount could
+    not be read (P gone, or a link put at P since it was resolved: the handle follows none), is not refused here: what
+    a lock does at P then is what it did before. A volume whose daemon is gone is not hidden either: the handle on P
+    opens (O_PATH reads nothing through it, so no ENOTCONN) and its mount is the volume's row."""
     if look.hidden():
         types = [_mount_type(look.reached_kind)] if look.reached_kind else ["?"]
         log.event("vault.lock-other-mount", profile=prof.name, types=types)
@@ -475,7 +478,7 @@ def _volume_visible_or_refuse(box: Container, prof: profile.Profile) -> bool:
     """With P.vault refused, by the mount table's type field alone (#1111, option 2): whether anything is mounted at
     P, when the mount visible there (the top one, which an unmount at P takes) is a gocryptfs volume, alone or over
     another file system, or nothing is. Anything else visible there (SSHFS alone or over the volume) raises
-    OtherFileSystem, which names it. Visible as serves_own_volume() reads it (MountLook.visible()): the row at P of
+    OtherFileSystem, which names it. Visible as MountLook.visible() reads it: the row at P of
     the mount a handle on P reaches, or without one the last row there that no other row there has as its parent
     (#992). Strict, as every look of a lock (#1050): a table that cannot be read, or P a link loop,
     raises mount_check_failed. A volume whose row is visible at P while a path lookup of P reaches a file system
@@ -718,9 +721,11 @@ def status(prof: profile.Profile) -> dict:
     vouched = vault.unchecked_copy and box.records(vault)
     # Unlocked only when a gocryptfs volume is mounted at P, by the mount table's type field (#984): another file
     # system there alone (SSHFS, say) is not the profile's volume, and the profile reads as locked, with
-    # `other_mount` saying what is there. A volume covered by another file system is still decrypted, so unlocked.
-    # A lone gocryptfs volume not served from this profile's own P.vault/cipher (another encrypted folder's) reads
-    # as locked with `other_mount` too, by the rule an unlock goes by (#801, #1438).
+    # `other_mount` saying what is there. A volume covered by another file system is still decrypted, so unlocked,
+    # with `other_mount`: so is the profile's own volume with a bind mount of it (or of one of its folders) stacked
+    # over it, or hidden by a file system mounted over a folder above P (#992). A lone gocryptfs volume not served
+    # from this profile's own P.vault/cipher (another encrypted folder's, alone or visible over the profile's own)
+    # reads as locked with `other_mount`, by the rule an unlock goes by (#801, #1438).
     mounted, other = box.mount_kinds()  # one read of the mount table: never two flags from two moments (#1011 review)
     if vault.unchecked_copy and not (vouched and mounted and not other):
         vault.check_shown()

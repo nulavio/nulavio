@@ -453,10 +453,15 @@ class Container:
         mounted there (SSHFS, say); with P.vault refused, that is not enough to watch it and unmount it (#964 review,
         round 2). gocryptfs keeps the encrypted directory's path as given, so the parent may be named resolved too.
         Only the mount visible at P counts: one mounted over the volume there (SSHFS on top) has the volume's row as its
-        parent, and that hidden row is not enough (round 3); nor is the volume's row when a path lookup of P reaches
-        another mount, or a bind mount of the volume or of one of its folders (_own_refusal, #992)."""
+        parent, and that hidden row is not enough (round 3). The mount visible at P is the one a handle on P reaches
+        (_reached_row, #992), and it must serve the whole volume (mount root "/"): not the volume's row when a path
+        lookup of P reaches another mount (one over a folder above P, which a lock refuses as HiddenVolume), nor a bind
+        mount of one of its folders. Unlike own_volume_refusal(), the whole volume bind-mounted over itself at P is
+        accepted: it is still the profile's own volume, decrypted, and a lock takes both rows (#1001), so the
+        lock-on-exit watcher is started for it, as before #992."""
         look = self._look_at_mountpoint()
-        return self._serves_own(look.rows, look.reached)
+        top = _reached_row(look.rows, look.reached)
+        return top is not None and self._whole_own_volume(top)
 
     def _serves_own(self, at_target: list[_MountRow], reached: bytes | None) -> bool:
         """serves_own_volume() on rows already read from the mount table at P, and the mount a handle on P reached
@@ -540,7 +545,12 @@ class Container:
         (#984). Neither is gocryptfs alone at P whose visible volume is not served from this profile's own
         P.vault/cipher, by the rule an unlock goes by (own_volume_refusal(), _serves_own(), #801): it reads as
         (False, True), so `status` says locked with `other_mount`, and `nulavio run` and the AI Bridge start no engine
-        on it (#1438). With another file system at P too, the type field decides, as before. `strict`, for
+        on it (#1438). The profile's own whole volume at P whose visible mount, though served from P.vault/cipher, is
+        not cleanly that volume (the volume bind-mounted over itself, a bind mount of one of its folders over it, or
+        the volume hidden by a file system mounted over a folder above P, #992) reads as (True, True), covered: it is
+        still decrypted, so `status` says unlocked with `other_mount`, and `nulavio run`, the AI Bridge and
+        hold_for_engine() refuse it as another file system there, as own_volume_refusal() does for an unlock. With
+        another file system at P too, the type field decides, as before. `strict`, for
         `nulavio run`'s looks before it starts the engine: a mount table that cannot be read raises its OSError
         instead of reading as an empty one (paths.mountinfo_lines), and a directory that cannot be resolved (EACCES,
         ENOENT, a link loop) raises too, instead of being looked up as the path given (#1050)."""
@@ -548,10 +558,21 @@ class Container:
         kinds = [row.kind for row in look.rows]
         gocryptfs, other = b"fuse.gocryptfs" in kinds, any(kind != b"fuse.gocryptfs" for kind in kinds)
         if gocryptfs and not other and not self._serves_own(look.rows, look.reached):
-            # another encrypted folder's volume at P, a bind mount of the volume, or the volume hidden by a mount over
-            # a folder above P: never the open profile (#1438, #992)
-            return False, True
+            # Never the open profile (#1438, #992). The profile's own volume covered by a bind mount of it, or hidden
+            # by a mount over a folder above P, is still decrypted: covered (#992 review). Another encrypted folder's
+            # volume visible at P, or a bind mount of one of the volume's folders alone there, is not the volume.
+            return self._own_volume_covered(look.rows, look.reached), True
         return gocryptfs, other
+
+    def _own_volume_covered(self, at_target: list[_MountRow], reached: bytes | None) -> bool:
+        """Whether the profile's own whole volume has a row at P while the mount visible there (the one a handle on P
+        reaches, else the table's) is served from P.vault/cipher too, or P's branch is hidden by a mount above P and
+        the table's visible row is: the volume is still decrypted at P (mount_kinds(), #992)."""
+        top = _reached_row(at_target, reached)
+        shown = top if top is not None else _visible_row(at_target)
+        if shown is None or shown.kind != b"fuse.gocryptfs" or not self._own_source(shown.source):
+            return False
+        return any(self._whole_own_volume(row) for row in at_target)
 
     def _mounts_at_mountpoint(
         self, *, strict_table: bool = False, strict_path: bool = False
