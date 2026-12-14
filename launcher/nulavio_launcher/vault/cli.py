@@ -23,6 +23,7 @@ from . import profiles, sodium
 from .core import Vault, VaultError, normalize_recovery_code, printable, read_key_file
 from .providers import Keyring, add_os_keyring, keyring_attributes, remove_os_keyring, take_back
 from .storage import (
+    MOUNTED_INSIDE,
     REKEY,
     Container,
     StorageError,
@@ -185,11 +186,35 @@ STAGING_STEPS = {
 }
 
 
+# A folder at P.plaintext-migrating with a file system mounted at a folder inside it (storage.MOUNTED_INSIDE, #991):
+# "storage-failed", since it may be the protection's own folder, whose rename moved a mount below it along. The code's
+# own words named neither the entry nor the mount, and the profile stayed refused at every use (#991 review). These
+# name the entry and give no step but to move nothing, the mount included, and see the docs, which say to leave
+# everything in place and ask for help: the folder may be an interrupted protection's (known=False), and unmounting
+# then trying again would let the "finished" branch delete files the mount had hidden, whose only copy was there (#991
+# review, round 2, read from the code; the #1131 policy above). "Nothing was deleted", never "nothing was changed":
+# Container.check_root() may have made P.vault 0700 first.
+MOUNTED_INSIDE_WORDS = (
+    "nothing was deleted: {entry} has a file system mounted at a folder inside it, so it was not settled as this "
+    "profile's files set aside by a protection, and Nulavio left everything as it is. Move nothing, the mount included, "
+    'and see "An interrupted protection" in Nulavio\'s Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)'
+)
+
+
+def names_entry(exc: Exception) -> bool:
+    """Whether a refusal is said with the entry at P.plaintext-migrating (staging_refused()): the staging codes, and a
+    file system mounted inside that folder (storage-failed, #991)."""
+    return isinstance(exc, UnsafeStaging) and (exc.code in STAGING_CODES or exc.what == MOUNTED_INSIDE)
+
+
 def staging_refused(entry: str | Path, what: str, code: str = "staging-refused") -> str:
     """MESSAGES[code] for that entry, as bash reads it back, in one line (#1069, #1140). The profile's own folder is
-    named beside it as the entry's name without .plaintext-migrating, as storage makes the entry's name (#1192)."""
+    named beside it as the entry's name without .plaintext-migrating, as storage makes the entry's name (#1192). A
+    file system mounted inside it has words of its own (MOUNTED_INSIDE_WORDS, #991)."""
     entry = Path(entry)
     pasted = _pasted(entry)
+    if what == MOUNTED_INSIDE:
+        return MOUNTED_INSIDE_WORDS.format(entry=pasted)
     folder = _pasted(entry.with_name(entry.name.removesuffix(".plaintext-migrating")))
     steps = STAGING_STEPS.get(what, STAGING_STEPS[None]).format(entry=pasted)
     return MESSAGES[code].format(entry=pasted, what=what, folder=folder, steps=steps)
@@ -204,7 +229,7 @@ def _as_text(path: str) -> str:
 def refusal(exc: VaultError | StorageError, fallback: str) -> str:
     """The words for a refused command: its MESSAGES entry, or `fallback` for a code with none; an entry refused at
     P.plaintext-migrating names that entry and what it is, so that the person knows what to move away (#1069)."""
-    if isinstance(exc, UnsafeStaging) and exc.code in STAGING_CODES:
+    if names_entry(exc):
         return staging_refused(exc.entry, exc.what, exc.code)
     return MESSAGES.get(exc.code, fallback)
 
@@ -267,7 +292,7 @@ def unlock_for_run(prof: profile.Profile, *, password_stdin: bool = False):
             return profiles.unlock(prof, keyring=keyring())
         except VaultError as exc:
             # An entry refused beside the profile refuses the password the same way: said once (#1121 review).
-            if "password" not in methods or exc.code in STAGING_CODES:
+            if "password" not in methods or exc.code in STAGING_CODES or names_entry(exc):
                 raise
             _err(f"{refusal(exc, exc.code)}; asking for the password instead")
     if "password" not in methods:
@@ -432,7 +457,7 @@ def _status(args) -> int:
                 # One whose P.vault is refused or whose key file cannot be read is said, and the others are still
                 # listed (#954, #964 review). An entry refused beside it is named, with what it is (#1069).
                 items.append({"profile": prof.name, "error": exc.code})
-                if isinstance(exc, UnsafeStaging) and exc.code in STAGING_CODES:
+                if names_entry(exc):
                     items[-1].update(entry=str(exc.entry), what=exc.what)
             except OSError:  # settling an interrupted protection or new key met the file system (#964 review, round 2)
                 items.append({"profile": prof.name, "error": "storage-failed"})

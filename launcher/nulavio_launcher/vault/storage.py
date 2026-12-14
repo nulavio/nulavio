@@ -137,6 +137,11 @@ class UnsafeStaging(StorageError):
         self.what = what
 
 
+# What a folder at P.plaintext-migrating with a file system mounted at a folder inside it is said to be (#991):
+# "storage-failed", and vault.cli names the entry with words of their own, which say what to unmount.
+MOUNTED_INSIDE = "a folder with a file system mounted inside it"
+
+
 def _staged_folder(staging: Path) -> bool:
     """Whether a protection's staged files are at `staging` (#1032): False when nothing is there, True for a real
     folder of this user's; UnsafeStaging for anything else. Read with lstat, so a link is seen as one, a link that leads
@@ -159,10 +164,16 @@ def _staged_folder(staging: Path) -> bool:
     # strictly: a table that cannot be read is no proof that nothing is mounted there. Read before what the entry is, so
     # that a mounted file or a mount whose root is another user's is said to be mounted, which cannot be moved away
     # before it is unmounted (#1121 review); a table that cannot be read leaves a file or another user's folder as it is.
+    # A mount point below it (the user's bind mount at P.plaintext-migrating/sub) is read from the same field, by path
+    # components (#991): the rename that stages the folder moves one with it, so it may be the protection's own folder,
+    # but the "finished" branch deleted the files on that mount and the undo moved it to P. "storage-failed", as a
+    # folder whose mounts cannot be checked is, and left as it is, the mount included (MOUNTED_INSIDE, #991 review).
     try:
-        mounted = str(staging.parent.resolve() / staging.name) in mounted_paths(strict=True)
+        where = staging.parent.resolve() / staging.name
+        mounts = mounted_paths(strict=True)
+        mounted, inside = str(where) in mounts, any(_mounted_in(mount, where) for mount in mounts)
     except (OSError, RuntimeError) as exc:  # RuntimeError: a link loop above it, on Python 3.11 and 3.12
-        mounted = exc
+        mounted, inside = exc, False
     if mounted is True:
         raise UnsafeStaging("a mounted file system", staging)
     if not stat.S_ISDIR(st.st_mode):
@@ -171,7 +182,15 @@ def _staged_folder(staging: Path) -> bool:
         raise UnsafeStaging("a folder of another user's", staging)
     if mounted is not False:
         raise UnsafeStaging(f"a folder whose mounts cannot be checked ({type(mounted).__name__})", staging, known=False)
+    if inside:
+        raise UnsafeStaging(MOUNTED_INSIDE, staging, known=False)
     return True
+
+
+def _mounted_in(mount: str, folder: Path) -> bool:
+    """Whether a mount table's mount point (mounted_paths) is a folder below `folder` (resolved), by path components:
+    P.plaintext-migrating-x is not below P.plaintext-migrating, nor is the folder itself."""
+    return Path(mount) != folder and Path(mount).is_relative_to(folder)
 
 
 def _staged(path: Path, staging: Path) -> bool:
@@ -211,6 +230,18 @@ def _present(entry: Path) -> bool:
     except OSError as exc:
         raise StorageError("storage-failed", f"{entry} cannot be looked up ({type(exc).__name__})") from None
     return True
+
+
+def _mount_id(fd: int) -> int:
+    """The id of the mount an open handle is on: `mnt_id` in /proc/self/fdinfo (Linux 3.15 and later), never the
+    mount table's ids or sources. Only compared with another handle's, both held open by this process while they are
+    read, so neither mount can go and its id be given to another (#979's caution: ids are per mount namespace, and a
+    freed one is reused). OSError or ValueError when it cannot be read."""
+    for line in Path(f"/proc/self/fdinfo/{fd}").read_bytes().split(b"\n"):
+        name, _, value = line.partition(b":")
+        if name == b"mnt_id":
+            return int(value)
+    raise ValueError("no mnt_id in fdinfo")
 
 
 class UnsafeVaultPath(StorageError, paths.UnsafePathError):
@@ -765,10 +796,15 @@ class Container:
         Nor while an engine runs on the bare folder (_engine_in_bare): one started on the folder while it was writable
         (a protection stopped between making it writable for fusermount and the mount) would no longer create or
         replace a file in its profile, and the session breaks; the folder is made read-only once that engine is gone,
-        at the next launcher call (#1054)."""
+        at the next launcher call (#1054).
+
+        The handle's mount is compared with its parent's, by device and by mount id (#991, point 3): a bind mount at P
+        from the same disk has the parent's device, and its source folder was made 0500 (one left at P once a volume
+        over it was unmounted, or one detached between the handle and the look). A mount id that cannot be read leaves
+        the folder as it is, logged as `vault.bare-folder-unchecked`."""
         bare = os.open(self.mountpoint, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            if os.fstat(bare).st_dev == os.stat(self.mountpoint.parent).st_dev:
+            if os.fstat(bare).st_dev == os.stat(self.mountpoint.parent).st_dev and self._on_parent_mount(bare):
                 if _engine_in_bare(bare):
                     # Its owner keeps what it had, nobody else anything, nor a setuid, setgid or sticky bit (I9), as
                     # the 0500 took away (#1076 review, rounds 1 and 2). The mode as it is after that look: one changed
@@ -781,6 +817,19 @@ class Container:
                 os.chmod(f"/proc/self/fd/{bare}", LOCKED_MODE)  # the handle's folder, also if a volume is mounted on it now
         finally:
             os.close(bare)
+
+    def _on_parent_mount(self, bare: int) -> bool:
+        """Whether the handle on P is on the same mount as P's parent, by mount id (#991, point 3), not the root of
+        another mount there. One that cannot be read is not: logged, and the folder is left as it is."""
+        try:
+            parent = os.open(self.mountpoint.parent, os.O_PATH | os.O_DIRECTORY)
+            try:
+                return _mount_id(bare) == _mount_id(parent)
+            finally:
+                os.close(parent)
+        except (OSError, ValueError) as exc:
+            log.event("vault.bare-folder-unchecked", code=type(exc).__name__)
+            return False
 
     def _restore_cipher_mode(self) -> None:
         """P.vault/cipher back to 0700 when it is not. gocryptfs gives the volume's root the mode of that folder, and
@@ -1492,24 +1541,39 @@ class Container:
         self._lock_bare_unless_busy(wait=UNMOUNT_LOCK_WAIT)
 
     def destroy(self) -> None:
-        """Delete the profile and its container (unmounted first). Never through a P.vault that is a link (#841)."""
+        """Delete the profile and its container (unmounted first). Never through a P.vault that is a link (#841).
+
+        Every look at the mount table is strict (#991): one that cannot be read is "storage-failed", never nothing
+        mounted, which skipped the unmount and walked and deleted through the open volume. Once the volume is gone,
+        anything still mounted at or below P or P.vault (another file system that was under the volume or was mounted
+        there once it went, #1001 review; one at a folder inside either) is the user's, never walked, made writable or
+        deleted through: "busy". P is then removed with a call that removes only an empty folder and fails on a mount
+        point (EBUSY, "busy"), as the undo removes it (#1190): the bare mount point is all this leaves there, and a file
+        system mounted at P after the look is not walked. One mounted in P.vault after it still is (TB6)."""
         self.check_root()
-        if self.mounted():
-            self.unmount()
-            # The unmount stops, as locked, with only another file system left at P (under the volume, or mounted there
-            # once the volume went): the user's, never walked, made writable or deleted through. Read strictly: a table
-            # that cannot be read is not nothing mounted (#1001 review).
+
+        def look(ask):
             try:
-                left = self.mounted(strict=True)
-            except (OSError, RuntimeError) as exc:
+                return ask()
+            except (OSError, RuntimeError) as exc:  # a table that cannot be read; a link loop at P (UnresolvedFolder)
                 raise mount_check_failed(self.mountpoint.name, exc) from None
-            if left:
-                raise StorageError("busy", "another file system is still mounted at the profile's folder")
-        for top in (self.mountpoint, self.root):
-            if top.exists():
-                for dirpath, _dirs, _files in os.walk(top):
-                    os.chmod(dirpath, 0o700)
-                shutil.rmtree(top)
+
+        if look(lambda: self.mounted(strict=True)):
+            self.unmount()
+        folders = look(lambda: (resolved_folder(self.mountpoint), self.root.parent.resolve() / self.root.name))
+        if any(Path(mount).is_relative_to(folder) for mount in look(lambda: mounted_paths(strict=True)) for folder in folders):
+            raise StorageError("busy", "a file system is still mounted at or in the profile's folder or its vault folder")
+        try:
+            os.rmdir(self.mountpoint)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            code = "busy" if exc.errno == errno.EBUSY else "storage-failed"
+            raise StorageError(code, f"{printable(self.mountpoint.name)} cannot be removed ({exc.strerror})") from None
+        if self.root.exists():
+            for dirpath, _dirs, _files in os.walk(self.root):
+                os.chmod(dirpath, 0o700)
+            shutil.rmtree(self.root)
 
 
 MIGRATION_ATTR = "user.nulavio.migration.v1"  # on the original directory and P.vault, before the rename
@@ -1848,10 +1912,24 @@ def _undo(path: Path, staging: Path) -> None:
     refuses ("storage-failed") and leaves those mounts, P, P.vault and the staged files as they are. Unmounting the top
     one of two would leave P's clean-up deleting files through the one under it.
 
-    P itself is removed before anything in P.vault is (#1190, _remove_profile_folder): an empty folder only."""
+    P itself is removed before anything in P.vault is (#1190, _remove_profile_folder): an empty folder only.
+
+    The mount table is read strictly, here and in the unmount (#991): one that cannot be read is "storage-failed",
+    never nothing at P. At the first look that is before anything is unmounted or removed; in the unmount's own looks
+    the volume may be unmounted by then, and nothing is removed. Read leniently, with a copy killed midway and its
+    volume still at P, the undo skipped the unmount and refused the volume's files as a foreign folder at P
+    ("staging-refused", which a lock request goes on past)."""
     container = Container(path)
-    if _protection_volume(container):  # one read of the mount table for the check and the unmount (#1011 review)
-        container.unmount(lazy_after=True)
+    try:
+        volume = _protection_volume(container, strict=True)  # one read of the table for the check and the unmount
+    except UnresolvedFolder as exc:  # P a link loop (#1109): a failed look, as recover_interrupted() says it
+        raise mount_check_failed(path.name, exc) from None
+    except StorageError:  # another file system at P: its own words (a StorageError is a RuntimeError)
+        raise
+    except (OSError, RuntimeError) as exc:
+        raise mount_check_failed(path.name, exc) from None
+    if volume:
+        container.unmount(lazy_after=True, strict=True)
         _left_by_protection(path, staging)  # check the directory the mount concealed
     _remove_profile_folder(path, staging)
     # Keep the root's stamp until the rename is durable. A second stop while removing a
