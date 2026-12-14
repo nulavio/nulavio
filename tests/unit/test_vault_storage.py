@@ -3694,6 +3694,10 @@ class VaultFolderTest(StorageCase):
         with self.assertRaises(OSError) as ctx:
             prof.path.resolve(strict=True)
         self.assertEqual(ctx.exception.errno, errno.ENOTCONN)
+        # A handle on P is still taken and its mount read with the daemon gone (O_PATH opens nothing in the volume), so
+        # the watcher's dead-daemon shortcut takes the volume as alone at P by own_volume_refusal()'s rule (#1494).
+        self.assertIsNone(storage.Container(prof.path).own_volume_refusal())
+        self.assertTrue(storage.Container(prof.path).volume_alone())
         profiles.lock(prof)
         self.assertEqual(storage.Container(prof.path).mount_kinds(), (False, False))
         self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), storage.LOCKED_MODE)
@@ -9820,19 +9824,28 @@ class UnreadableEngineLockTest(StorageCase):
             self.assertEqual(answers[5:], [(True, False), (True, True), (True, True), (False, False)])
             self.assertEqual(len(self.unreadable_events()), 2)
             notconn = OSError(errno.ENOTCONN, "not connected")
-            volume, sshfs = (b"1", b"0", b"fuse.gocryptfs", b"x"), (b"2", b"1", b"fuse.sshfs", b"y")
-            stacked = (b"2", b"1", b"fuse.gocryptfs", b"y")
+            box = storage.Container(self.tmp / "profile")
+            box.mountpoint.mkdir(mode=0o700)  # a handle on P is taken (an O_PATH one, as on the volume of a dead daemon)
+            target, cipher = mount_field(box.mountpoint), mount_field(box.cipher)
+
+            def row(mount: bytes, parent: bytes, kind: bytes, source: bytes) -> bytes:
+                return mount + b" " + parent + b" 0:98 / " + target + b" rw - " + kind + b" " + source + b" rw"
+
+            volume, sshfs = row(b"1", b"0", b"fuse.gocryptfs", cipher), row(b"2", b"1", b"fuse.sshfs", b"y")
+            stacked = row(b"2", b"1", b"fuse.gocryptfs", b"y")
             # The volume alone at P; another file system there too; a second volume over the first (#1076 review):
             # only the first is the profile's own volume with its daemon gone, as recover_interrupted() takes it.
+            # Since #1494 volume_alone() reads the table as own_volume_refusal() does, so the table itself is faked,
+            # with the profile's own P.vault/cipher as the volume's source (a handle on P reaches the visible row,
+            # faked_reach).
             for rows, expected in (
                 ([volume], (False, False)),
                 ([volume, sshfs], (True, True)),
                 ([volume, stacked], (True, True)),
             ):
-                box = storage.Container(Path("/nonexistent/profile"))
                 engine = profiles._Engine(prof, box, grace=10.0)
                 looks.append(notconn)
-                with mock.patch.object(storage.Container, "_mounts_at_mountpoint", return_value=rows):
+                with mock.patch.object(storage, "mountinfo_lines", return_value=rows):
                     self.assertEqual((bool(engine()), engine.deferring), expected)
 
     def test_a_volume_whose_daemon_died_is_detached_at_once(self):
@@ -11785,6 +11798,34 @@ class VisibleVolumeTest(StorageCase):
                     if refused:
                         link.unlink()
                         moved.rename(link)
+
+    def test_the_watchers_dead_daemon_shortcut_takes_a_peer_of_the_volume_as_the_volume_alone(self):
+        # #1494: the watcher's _Engine takes ENOTCONN through P as no engine at once when the profile's own volume is
+        # alone at P (Container.volume_alone, #1043 review, round 3). That needed one row at P, so the volume and its
+        # peer (a folder above P bind-mounted over itself on a shared mount tree, as above) read as not alone, and an
+        # engine's lock that could not be read held the volume one more grace period. volume_alone() goes by
+        # own_volume_refusal() now: the peers are the volume, whichever of them the lookup reaches. What it refuses
+        # still reads as not alone, and gets the grace period: the volume mounted more than once (with or without
+        # peers), hidden by a mount over a folder above P, or a handle on P whose mount could not be read.
+        prof, _ = self.encrypted_profile()
+        peers = [self._row(prof, b"40", b"35"), self._row(prof, b"41", b"36")]
+        stacked = [*peers, self._row(prof, b"42", b"40"), self._row(prof, b"43", b"41")]
+        notconn = OSError(errno.ENOTCONN, os.strerror(errno.ENOTCONN))
+        cases = [
+            ("the volume and its peer, the first reached", peers, b"40", True),
+            ("the volume and its peer, the second reached", peers, b"41", True),
+            ("a stacked bind with its peer", stacked, b"42", False),
+            ("the volume and its peer hidden by a mount above P", peers, b"99", False),
+            ("the volume and its peer, the mount P reaches unknown", peers, None, False),
+        ]
+        for name, rows, reached, alone in cases:
+            with self.subTest(name), self._table(rows, reached=reached) as table:
+                box = profiles.container(prof)
+                self.assertEqual(box.volume_alone(), alone)
+                with mock.patch.object(profile.Profile, "running_pid", autospec=True, side_effect=notconn):
+                    engine = profiles._Engine(prof, box, grace=60.0)
+                    self.assertEqual((bool(engine()), engine.deferring), (not alone, not alone))
+                self.assertEqual(table, rows)  # a look only: nothing was unmounted
 
     def test_the_volume_under_a_peer_stacked_bind_or_a_later_mount_is_not_the_visible_volume(self):
         # What the peers above do not loosen. The whole volume bind-mounted over itself under a folder above P bound

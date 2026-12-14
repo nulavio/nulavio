@@ -558,9 +558,15 @@ class Container:
         return any(kind == b"fuse.gocryptfs" for _mount, _parent, kind, _source in rows)
 
     def volume_alone(self) -> bool:
-        """Whether a gocryptfs volume alone is mounted at the profile's directory: one row of the mount table there, of
-        that type, as _protection_volume() takes the protection's own (not a second volume over the first either)."""
-        return [kind for _mount, _parent, kind, _source in self._mounts_at_mountpoint()] == [b"fuse.gocryptfs"]
+        """Whether this profile's own volume alone is mounted at the profile's directory, by the rule an unlock goes by
+        (own_volume_refusal(), #1494): gocryptfs alone at P, the mount a handle on P reaches being the whole volume
+        served from P.vault/cipher, with no other row of it under it. A peer of the volume at P (a folder above P
+        bind-mounted over itself on a shared mount tree, #992) is the volume. Not alone: another file system over,
+        under or instead of it, a second volume or a bind of the volume over it, a volume of another encrypted folder,
+        the volume hidden by a mount over a folder above P, and a handle on P that could not be taken or whose mount
+        could not be read (the watcher then waits its grace period, _Engine). With the volume's daemon gone, a handle
+        on P is still taken: O_PATH opens nothing in the file system it reaches."""
+        return self.own_volume_refusal() is None
 
     def mount_kinds(self, *, strict: bool = False) -> tuple[bool, bool]:
         """From one read of the mount table: (whether a gocryptfs volume is mounted at the profile's directory, as
