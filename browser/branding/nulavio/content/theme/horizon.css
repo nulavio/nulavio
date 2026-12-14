@@ -91,6 +91,19 @@
     --sidebar-expanded-launcher-width: var(--nv-size-sidebar-launcherExpanded);
   }
 
+  /* Motion map (#319): a tab closing in the vertical list is gone at once, by
+     decision: an exit would hold the next close button under the pointer, where
+     a second click lands. From Firefox 162 the engine shrinks the closing tab's
+     height over --sidebar-motion-duration-exit (tabs.css,
+     [height-animating]:not([fadein])). Zero here, on the tab only, so no
+     transition starts and the engine removes the tab at its next frame, as
+     under reduced motion (animateTabHeight); the launcher's and panels' exits,
+     which read the variable on the root, keep the collapse token. A tab still
+     arrives on the expand token. */
+  #tabbrowser-tabs[orient="vertical"] .tabbrowser-tab {
+    --sidebar-motion-duration-exit: 0s;
+  }
+
   /* UX3G N4: hold the identity band's row from the first paint, so the toolbars
      do not move down when the Shell mounts the band after the window loads. */
   /* With vertical tabs a neutral band joins the navigation row (A1), so the
