@@ -88,9 +88,34 @@ class PrivateWindowMenuTest(unittest.TestCase):
                 selector = f":root[privatebrowsingmode] #contentAreaContextMenu #{widget}-menuitem-_{menu}"
                 self.assertRegex(code, re.escape(selector) + r" \{\s*display: none;\s*\}")
 
-    def test_the_background_never_changes_the_items_visibility(self):
-        # menus.update() changes an item in every window, and only after the menu is shown.
-        self.assertNotRegex(self.BACKGROUND, r"menus\.update\((?:ASK_MENU|LINK_MENU)")
+    def test_the_shells_submenu_is_hidden_when_it_holds_only_these_items(self):
+        # #1487 review: a link inside a selection gives both items, and the engine puts them in a submenu named
+        # after the Shell (ext-type="top-level-menu"), which the item rules alone left on screen, empty.
+        shell_id = re.search(r'"id":\s*"([^"]+)"', self.MANIFEST).group(1)
+        widget = re.sub(r"[^a-z0-9_-]", "_", shell_id.lower())
+        code = re.sub(r"/\*.*?\*/", "", SHEET, flags=re.S)
+        menus = [re.search(rf'const {key} = "([^"]+)";', self.BACKGROUND).group(1) for key in ("ASK_MENU", "LINK_MENU")]
+        items = ", ".join(f"#{widget}-menuitem-_{menu}" for menu in menus)
+        selector = (
+            f':root[privatebrowsingmode] #contentAreaContextMenu > menu[ext-type="top-level-menu"][id^="{widget}-menuitem-"]'
+            f":not(:has(> menupopup > :not({items})))"
+        )
+        self.assertRegex(code, re.escape(selector) + r" \{\s*display: none;\s*\}")
+
+    def test_only_a_private_windows_menu_hides_the_link_item_and_only_while_it_is_open(self):
+        # menus.update() changes an item in every window: the link item is hidden for a private window's menu (so the
+        # engine builds it without the item, its submenu or its separator) and shown again as that menu closes, before
+        # another window's menu is built (#1488). The assistant's item is never changed (#138).
+        self.assertNotRegex(self.BACKGROUND, r"menus\.update\(ASK_MENU")
+        self.assertEqual(len(re.findall(r"menus\.update\(LINK_MENU", self.BACKGROUND)), 2)
+        shown = re.search(r"menus\.onShown\.addListener\(async \(info, tab\) => \{(.*?)\n  \}\);", self.BACKGROUND, re.S)
+        self.assertIsNotNone(shown)
+        self.assertIn('if (!tab?.incognito || !info.contexts.includes("link")) {', shown.group(1))
+        self.assertIn("menus.update(LINK_MENU, { visible: false })", shown.group(1))
+        self.assertIn("browser.menus.refresh();", shown.group(1))
+        hidden = re.search(r"menus\.onHidden\.addListener\(\(\) => \{(.*?)\n  \}\);", self.BACKGROUND, re.S)
+        self.assertIsNotNone(hidden)
+        self.assertIn("menus.update(LINK_MENU, { visible: true })", hidden.group(1))
         self.assertIn("if (!id.startsWith(`${LINK_MENU}:`) || tab?.incognito)", self.BACKGROUND)
         self.assertRegex(self.BACKGROUND, r"info\.menuItemId === ASK_MENU && tab && !tab\.incognito")
 

@@ -133,6 +133,7 @@ if (browser.nulavioProfiles && browser.action) {
 
 const LINK_MENU = "nulavio-open-link-in";
 let menuBuild = null;
+let linkHidden = false; // hidden for the private window whose menu is open, until that menu closes
 
 // Each item names its profile by id and directory in its own id (`<menu>:<id>:<encoded directory>`), and a click sends
 // to that id only with that directory: a new profile that got a listed one's id since is not sent the link, nor offered
@@ -191,6 +192,26 @@ if (browser.nulavioProfiles && browser.nulavioRouting && browser.menus) {
     // gets its unlock page, and any other refusal (one for a profile gone, or whose id now names another, too) is shown
     // in this tab's window (#1067).
     openFromLinkMenu(chosen.id, info.linkUrl, tab?.id, chosen.path).catch(console.error);
+  });
+  // The sheet only hides the item: the engine still builds it, so it still puts the Shell's items under a "Nulavio"
+  // submenu when another of them applies (a link inside a selection) and keeps a separator for it (#1487 review). In
+  // a private window the menu is built again without it. Visibility is the same in every window, so it comes back as
+  // that menu closes, before any other window's menu is built: never on another window's onShown, which would be
+  // after that menu's first frame (#1488).
+  browser.menus.onShown.addListener(async (info, tab) => {
+    if (!tab?.incognito || !info.contexts.includes("link")) {
+      return;
+    }
+    linkHidden = true;
+    if (await browser.menus.update(LINK_MENU, { visible: false }).then(() => true, () => false)) {
+      browser.menus.refresh();
+    }
+  });
+  browser.menus.onHidden.addListener(() => {
+    if (linkHidden) {
+      linkHidden = false;
+      browser.menus.update(LINK_MENU, { visible: true }).catch(() => {});
+    }
   });
   browser.nulavioProfiles.onChanged.addListener(rebuildLinkMenu);
   rebuildLinkMenu();

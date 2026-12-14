@@ -821,12 +821,13 @@ class RoutingTest(unittest.TestCase):
 
     def test_14b_link_menu_comes_back_after_a_private_window(self):
         # Like the assistant's selection item (#138), this must be hidden from the first frame in
-        # this window. Changing the global menu after onShown can both flash it and hide it elsewhere.
+        # this window. The Shell then builds that menu without it, and shows it again as the menu closes:
+        # another window's menu has it from its first frame (#1488).
         visibility = """
           const popup = document.getElementById("contentAreaContextMenu");
           const item = popup.querySelector("[id$='-menuitem-_nulavio-open-link-in']");
           return [PrivateBrowsingUtils.isWindowPrivate(window), popup.state,
-                  item ? !item.hidden && getComputedStyle(item).display !== "none" : null];
+                  !!item && !item.hidden && getComputedStyle(item).display !== "none"];
         """
         main = self.m.send("WebDriver:GetWindowHandle")["value"]
         harness.open_private_window(self.m)
@@ -848,6 +849,95 @@ class RoutingTest(unittest.TestCase):
         try:
             self.assertTrue(harness.wait_until(self.m.menu_open))
             self.assertEqual(self.m.chrome(visibility), [False, "open", True])
+            self.assertIn("Trabalho", self.m.menu_entries("nulavio-open-link-in") or [])
+        finally:
+            self.m.close_menu()
+
+    # The open page menu of this window, as a person sees it: the Shell's elements on screen, whether the link item is
+    # still built in it (the engine's separators count an element by its hidden attribute, so one that only the sheet
+    # hides keeps a separator for it), and a separator left last or doubled.
+    PAGE_MENU = """
+      const popup = document.getElementById("contentAreaContextMenu");
+      const shown = e => !e.hidden && getComputedStyle(e).display !== "none";
+      const rows = [...popup.children].filter(shown);
+      const shell = [...popup.children].filter(e => e.id.startsWith("shell_nulavio_net-menuitem-"));
+      const link = "[id$='-menuitem-_nulavio-open-link-in']";
+      return {
+        private: PrivateBrowsingUtils.isWindowPrivate(window), state: popup.state,
+        selected: gContextMenu ? gContextMenu.isTextSelected : null,
+        shellShown: shell.filter(shown).map(e => [e.id, e.getAttribute("ext-type") || ""]),
+        linkBuilt: shell.some(e => e.matches(link) || !!e.querySelector(link)),
+        trailing: rows.length > 0 && rows.at(-1).localName === "menuseparator",
+        doubled: rows.some((e, i) => i > 0 && e.localName === "menuseparator" && rows[i - 1].localName === "menuseparator"),
+      };
+    """
+
+    def open_link_menu(self, selected: bool) -> None:
+        """The page menu of the fixture's link, with some text before it; with `selected`, that text and the link are
+        selected (the right click lands inside the selection)."""
+        self.m.navigate(self.server.url("/links"))
+        self.m.execute(
+            "const p = document.createElement('p'); p.id = 'around'; p.append('Leia antes: ', document.getElementById('go'));"
+            "document.body.prepend(p);"
+            "if (arguments[0]) { const r = document.createRange(); r.selectNodeContents(p);"
+            " getSelection().removeAllRanges(); getSelection().addRange(r); }",
+            [selected],
+        )
+        self.m.context_click("#go")
+        self.assertTrue(harness.wait_until(self.m.menu_open), "the link menu did not open")
+
+    def test_14e_a_private_windows_link_menu_leaves_no_shell_submenu_or_separator(self):
+        """#1487 review: the sheet alone hid the link item in a private window, but the engine still built it. On a link
+        inside a selection it put the Shell's two items (the assistant's and this one) in a "Nulavio" submenu that stayed
+        on screen, empty; on any link it kept a separator for the hidden item. The menu must show no Shell element from
+        its first frame, and the Shell builds it again without the item. A normal window still offers it."""
+
+        def rebuilt() -> bool:  # the item exists (Trabalho is another profile) before a private window is checked
+            self.open_link_menu(False)
+            try:
+                return "Trabalho" in (self.m.menu_entries("nulavio-open-link-in") or [])
+            finally:
+                self.m.close_menu()
+
+        self.assertTrue(harness.wait_until(rebuilt, 15), "the link menu does not offer Trabalho")
+        main = self.m.send("WebDriver:GetWindowHandle")["value"]
+        harness.open_private_window(self.m)
+        try:
+            for selected in (False, True):
+                with self.subTest(selection=selected):
+                    self.open_link_menu(selected)
+                    try:
+                        first = self.m.chrome(self.PAGE_MENU)
+                        self.assertEqual(
+                            [first["private"], first["state"], first["selected"], first["shellShown"]],
+                            [True, "open", selected, []],
+                            first,
+                        )
+
+                        def settled():
+                            menu = self.m.chrome(self.PAGE_MENU)
+                            return None if menu["linkBuilt"] else menu
+
+                        menu = harness.wait_until(settled, 10)
+                        self.assertTrue(menu, "the private window's menu still holds the link item")
+                        self.assertEqual((menu["shellShown"], menu["trailing"], menu["doubled"]), ([], False, False), menu)
+                        time.sleep(1)  # and still once the Shell's other listeners have run
+                        menu = self.m.chrome(self.PAGE_MENU)
+                        self.assertEqual(
+                            (menu["shellShown"], menu["linkBuilt"], menu["trailing"], menu["doubled"]),
+                            ([], False, False, False),
+                            menu,
+                        )
+                    finally:
+                        self.m.close_menu()
+        finally:
+            self.m.send("WebDriver:CloseWindow")
+            self.m.switch_to(main)
+        self.open_link_menu(True)
+        try:
+            menu = self.m.chrome(self.PAGE_MENU)
+            self.assertEqual([menu["private"], menu["selected"], menu["linkBuilt"]], [False, True, True], menu)
+            self.assertEqual([kind for _, kind in menu["shellShown"]], ["top-level-menu"], menu)
             self.assertIn("Trabalho", self.m.menu_entries("nulavio-open-link-in") or [])
         finally:
             self.m.close_menu()
