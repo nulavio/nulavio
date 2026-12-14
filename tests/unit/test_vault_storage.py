@@ -2960,8 +2960,13 @@ class VaultFolderTest(StorageCase):
                 return mock.Mock(returncode=0, wait=mock.Mock(return_value=0))
             return real_popen(argv, *args, **kwargs)
 
+        # With `change="lock"` nothing is added to the real table, so a handle on P reaches what the kernel says: the
+        # faked reach (faked_reach, equal to every row's id) has no row at P to stand for once the volume is gone, and
+        # the bare-folder look of the run's own lock would take the table's last row for the mount P is on (#1496).
+        real_reach = mock.patch.object(storage, "reached_mount_id", side_effect=storage._mount_id)
         with (
             mock.patch.object(storage, "mountinfo_lines", side_effect=lambda **kw: real_lines(**kw) + cover),
+            real_reach if change == "lock" else contextlib.nullcontext(),
             mock.patch.object(storage.subprocess, "run", side_effect=run),
             mock.patch.object(launcher_cli, "_guard_allows", side_effect=audit_then_cover),
             mock.patch.object(profile.Profile, "require_not_running", autospec=True, side_effect=in_use_check),
