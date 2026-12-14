@@ -253,6 +253,23 @@ class StorageCase(unittest.TestCase):
     def encrypted_profile(self, name: str = "work", keyring: Keyring | None = None) -> tuple[profile.Profile, str]:
         return profiles.create(name, password=PASSWORD, keyring=keyring, kdf=FAST, recovery_kdf=FAST)
 
+    def _interrupted_protection(self, name: str, *, key_file: bool) -> tuple[profile.Profile, Path]:
+        """A protection stopped after the profile's files moved to P.plaintext-migrating: with no key file yet, or
+        with its key file and no volume (a stop between the two, #411). P is there again, as the folder the user
+        mounts another file system on."""
+        prof = profile.create(name)
+        (prof.path / "bookmarks.txt").write_text(MARKER)
+        staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
+        box = storage.Container(prof.path)
+        storage._start_migration(prof.path, box.root)
+        os.rename(prof.path, staging)
+        prof.path.mkdir(mode=0o700)
+        if key_file:
+            vault = Vault.create(box.vault_path)
+            vault.add_password(PASSWORD, FAST)
+            vault.save()
+        return prof, staging
+
     def fake_engine(self) -> dict:
         engine = self.tmp / "engine.sh"
         engine.write_text(FAKE_ENGINE)
@@ -4263,23 +4280,6 @@ class VaultFolderTest(StorageCase):
 
     # -- #1003: settling an interrupted protection with another file system at P -------------------------------------
 
-    def _interrupted_protection(self, name: str, *, key_file: bool) -> tuple[profile.Profile, Path]:
-        """A protection stopped after the profile's files moved to P.plaintext-migrating: with no key file yet, or
-        with its key file and no volume (a stop between the two, #411). P is there again, as the folder the user
-        mounts another file system on."""
-        prof = profile.create(name)
-        (prof.path / "bookmarks.txt").write_text(MARKER)
-        staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
-        box = storage.Container(prof.path)
-        storage._start_migration(prof.path, box.root)
-        os.rename(prof.path, staging)
-        prof.path.mkdir(mode=0o700)
-        if key_file:
-            vault = Vault.create(box.vault_path)
-            vault.add_password(PASSWORD, FAST)
-            vault.save()
-        return prof, staging
-
     def test_settling_an_interrupted_protection_leaves_another_file_system_at_the_profiles_folder(self):
         # The protection stopped with the files in staging, and the user mounted SSHFS at a new folder P. The next call
         # through profiles.container() (a lock request, the watcher, `nulavio run`, the chooser, an unlock) asked only
@@ -4287,7 +4287,8 @@ class VaultFolderTest(StorageCase):
         # The undo now goes by the mount table's type: another file system at P, alone or over a gocryptfs volume, is
         # refused and left mounted, and the staged files, P and P.vault stay as they are. So is a second gocryptfs
         # volume over the first (round 2): only one of the two can be the protection's, and once the top one is
-        # unmounted P's clean-up would delete files through the one under it.
+        # unmounted P's clean-up would delete files through the one under it. Its words said another file system was
+        # there; since #1512 they say what is: the profile's volume, mounted more than once.
         calls = {
             "the settling itself": lambda prof: storage.recover_interrupted(prof.path),
             "nulavio run, the chooser": lambda prof: profiles.is_encrypted(prof),
@@ -4312,7 +4313,9 @@ class VaultFolderTest(StorageCase):
                         with self.assertRaises(storage.StorageError) as ctx:
                             call(prof)
                         self.assertEqual(ctx.exception.code, "storage-failed")
-                        self.assertIn("another file system", str(ctx.exception))
+                        twice = "the profile's volume is mounted at its folder more than once"
+                        words = twice if mounts == "a second volume over the volume" else "another file system"
+                        self.assertIn(words, str(ctx.exception))
                         self.assertNotIn("could not check", str(ctx.exception))  # its own words, not a failed look
                         self.assertEqual(fusermount, [])
                         self.assertEqual(storage.mountinfo_lines(), rows)
@@ -6965,9 +6968,10 @@ class InterruptedMigrationTest(StorageCase):
         self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)
         box, staging = storage.Container(path), self.staging(path)
         receipt = (box.root / storage.MIGRATED).read_bytes()
-        sshfs = [(str(path).encode(), b"/", b"fuse.sshfs", b"host:")]
+        # The mount table itself is faked (#1512): the check reads it through _look_at_mountpoint() now.
+        sshfs = [b"36 35 0:99 / " + mount_field(path) + b" rw,nosuid - fuse.sshfs host:/home rw"]
         with (
-            mock.patch.object(storage.Container, "_mounts_at_mountpoint", return_value=sshfs),
+            mock.patch.object(storage, "mountinfo_lines", return_value=sshfs),
             self.assertRaises(storage.StorageError) as ctx,
         ):
             storage.recover_interrupted(path)
@@ -11885,6 +11889,115 @@ class VisibleVolumeTest(StorageCase):
                 self.assertEqual(table, rows)  # a look only: nothing was unmounted
         with self._table(own_over, reached=b"41"):  # what an unlock takes for the open profile (#1438) is not alone
             self.assertIsNone(profiles.container(prof).own_volume_refusal())
+
+    def test_the_undo_of_an_interrupted_protection_takes_a_peer_of_the_volume_as_the_protections_volume(self):
+        # #1512 (after #992 and #1494): the undo of an interrupted protection (_protection_volume, read by
+        # recover_interrupted(), _undo() and _staged()) needed one gocryptfs row at P. The protection's own volume with
+        # a peer at P (a folder above P bind-mounted over itself on a shared mount tree, as above: two rows at P with
+        # different parents) was refused as "another file system", which is not what is there, and the profile was
+        # not put back. It goes by volume_alone()'s rule now (_alone_refusal): every row at P the whole volume served
+        # from P.vault/cipher, and the unlock's rule on the row a handle on P reaches. The peers are the volume,
+        # whichever of them is reached: unmounted, and the profile put back. What that rule refuses is still refused
+        # ("storage-failed"), with words that say what is at P, nothing unmounted and everything left as it is. Three
+        # one-row layouts that the one-row check took for the protection's volume are refused now too: a folder of
+        # the volume, the volume hidden by a mount over a folder above P, and a handle on P whose mount could not be
+        # read.
+        number = 0
+
+        def interrupted() -> tuple[profile.Profile, Path]:
+            nonlocal number
+            number += 1
+            return self._interrupted_protection(f"peer-{number}", key_file=number % 2 == 0)
+
+        def layouts(prof: profile.Profile) -> dict[str, list[bytes]]:
+            peers = [self._row(prof, b"40", b"35"), self._row(prof, b"41", b"36")]
+            elsewhere = self.tmp / "else where" / "cipher"
+            elsewhere.mkdir(parents=True, exist_ok=True)
+            own = mount_field(storage.Container(prof.path).cipher)
+            foreign = self._row(prof, b"40", b"35").replace(own, mount_field(elsewhere))
+            sshfs = b"42 41 0:99 / " + mount_field(prof.path) + b" rw,nosuid - fuse.sshfs host:/home rw"
+            return {
+                "peers": peers,
+                "alone": [self._row(prof, b"40", b"35")],
+                "stacked": [*peers, self._row(prof, b"42", b"40"), self._row(prof, b"43", b"41")],
+                "own over foreign": [foreign, self._row(prof, b"41", b"40")],
+                "foreign over own": [self._row(prof, b"40", b"35"), foreign.replace(b"40 35 ", b"41 40 ", 1)],
+                "foreign with a peer": [foreign, foreign.replace(b"40 35 ", b"41 36 ", 1)],
+                "folder alone": [self._row(prof, b"40", b"35", root=b"/sub")],
+                "sshfs over a peer": [*peers, sshfs],
+            }
+
+        undone = [
+            ("the volume and its peer, the first reached", "peers", b"40"),
+            ("the volume and its peer, the second reached", "peers", b"41"),
+            ("the volume alone", "alone", b"40"),
+        ]
+        for name, layout, reached in undone:
+            prof, staging = interrupted()
+            rows = layouts(prof)[layout]
+            with self.subTest(name), self._table(rows, reached=reached) as table:
+                self.assertEqual(storage.recover_interrupted(prof.path), "undone")
+                self.assertEqual(table, [])  # unmounted, both peers too
+                self.assertEqual((prof.path / "bookmarks.txt").read_text(), MARKER)
+                self.assertFalse(staging.exists())
+                self.assertFalse(storage.Container(prof.path).root.exists())
+        # The other callers of the undo: `nulavio run` and the chooser (is_encrypted), which settle it on their way.
+        prof, staging = interrupted()
+        with self.subTest("the volume and its peer, nulavio run"), self._table(layouts(prof)["peers"], reached=b"41") as table:
+            self.assertFalse(profiles.is_encrypted(prof))
+            self.assertEqual(table, [])
+            self.assertEqual((prof.path / "bookmarks.txt").read_text(), MARKER)
+            self.assertFalse(staging.exists())
+
+        twice = "the profile's volume is mounted at its folder more than once"
+        hidden = "the profile's folder does not reach its volume: a file system is mounted over a folder above it"
+        unread = "the profile's volume is mounted at its folder, and the mount that folder reaches cannot be read"
+        another = "a volume of another encrypted folder is mounted at the profile's folder"
+        refused = [
+            ("a stacked bind with its peer", "stacked", b"42", twice),
+            ("the volume and its peer hidden by a mount above P", "peers", b"99", hidden),
+            ("the volume and its peer, the mount P reaches unknown", "peers", None, unread),
+            ("the volume over another folder's volume", "own over foreign", b"41", another),
+            ("another folder's volume over the volume", "foreign over own", b"41", another),
+            ("another folder's volume with a peer", "foreign with a peer", b"40", another),
+            ("another file system over a peer of the volume", "sshfs over a peer", b"42", "another file system is mounted"),
+            ("a folder of the volume alone", "folder alone", b"40", "a folder of the profile's volume, not the whole volume"),
+            ("the volume alone, hidden by a mount above P", "alone", b"99", hidden),
+            ("the volume alone, the mount P reaches unknown", "alone", None, unread),
+        ]
+        for name, layout, reached, words in refused:
+            prof, staging = interrupted()
+            root, rows = storage.Container(prof.path).root, layouts(prof)[layout]
+            with self.subTest(name), self._table(rows, reached=reached) as table:
+                with self.assertRaises(storage.StorageError) as ctx:
+                    storage.recover_interrupted(prof.path)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn(words, str(ctx.exception))
+                self.assertIn("the interrupted protection is not undone", str(ctx.exception))
+                self.assertEqual(table, rows)  # nothing was unmounted
+                self.assertEqual((staging / "bookmarks.txt").read_text(), MARKER)
+                self.assertTrue(prof.path.is_dir())
+                self.assertTrue(root.is_dir())
+                self.assertEqual(storage._migration_id(root), storage._migration_id(staging))
+
+        # Anything but a folder at the staging path, with the peers at P: the entry's refusal (UnsafeStaging, which a
+        # lock request goes on past), not the undo's "storage-failed"; with a stacked bind there, the undo's.
+        for layout, reached, refusal in (("peers", b"41", storage.UnsafeStaging), ("stacked", b"42", None)):
+            prof, staging = interrupted()
+            shutil.rmtree(staging)
+            staging.write_text("a file a sync tool left")
+            rows = layouts(prof)[layout]
+            with self.subTest("a file at the staging path", layout=layout), self._table(rows, reached=reached) as table:
+                with self.assertRaises(storage.StorageError) as ctx:
+                    storage.recover_interrupted(prof.path)
+                if refusal is None:
+                    self.assertNotIsInstance(ctx.exception, storage.UnsafeStaging)
+                    self.assertEqual(ctx.exception.code, "storage-failed")
+                    self.assertIn("more than once", str(ctx.exception))
+                else:
+                    self.assertIsInstance(ctx.exception, refusal)
+                self.assertEqual(table, rows)
+                self.assertEqual(staging.read_text(), "a file a sync tool left")
 
     def test_the_volume_under_a_peer_stacked_bind_or_a_later_mount_is_not_the_visible_volume(self):
         # What the peers above do not loosen. The whole volume bind-mounted over itself under a folder above P bound
