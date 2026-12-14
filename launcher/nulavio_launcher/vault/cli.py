@@ -189,16 +189,15 @@ STAGING_STEPS = {
 # A folder at P.plaintext-migrating with a file system mounted at a folder inside it (storage.MOUNTED_INSIDE, #991):
 # "storage-failed", since it may be the protection's own folder, whose rename moved a mount below it along. The code's
 # own words named neither the entry nor the mount, and the profile stayed refused at every use (#991 review). These
-# name the entry and say the one step that settles it: no protection mounts anything there, so the person or their
-# process did, and once that is unmounted, with nothing moved, the next use settles the folder as any other (its
-# records are still read then). Anyone who did not mount it, or does not know, moves nothing and sees the docs, as
-# for "staging-refused". "Nothing was deleted", never "nothing was changed": Container.check_root() may have made
-# P.vault 0700 first.
+# name the entry and give no step but to move nothing, the mount included, and see the docs, which say to leave
+# everything in place and ask for help: the folder may be an interrupted protection's (known=False), and unmounting
+# then trying again let the "finished" branch delete files the mount had hidden, whose only copy was there (#991
+# review, round 2; the #1131 policy above). "Nothing was deleted", never "nothing was changed":
+# Container.check_root() may have made P.vault 0700 first.
 MOUNTED_INSIDE_WORDS = (
     "nothing was deleted: {entry} has a file system mounted at a folder inside it, so it was not settled as this "
-    "profile's files set aside by a protection, and Nulavio left everything as it is. If you mounted that file system "
-    "there, unmount it, move nothing, and try again. If you did not, or you do not know, move nothing and see "
-    '"An interrupted protection" in Nulavio\'s Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)'
+    "profile's files set aside by a protection, and Nulavio left everything as it is. Move nothing, the mount included, "
+    'and see "An interrupted protection" in Nulavio\'s Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)'
 )
 
 

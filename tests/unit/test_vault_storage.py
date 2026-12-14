@@ -7861,14 +7861,15 @@ class InterruptedMigrationTest(StorageCase):
                 self.assertTrue(os.path.lexists(staging))
                 staging.unlink()
 
-    def test_a_file_system_mounted_inside_the_staged_folder_is_named_with_what_to_unmount(self):
+    def test_a_file_system_mounted_inside_the_staged_folder_is_named_with_no_step_but_to_move_nothing(self):
         # #991 review: a mount point below P.plaintext-migrating is refused as "storage-failed" (it may be the
         # protection's own folder, whose rename moved the mount along), and `nulavio run` and `nulavio vault status`
         # said only that code's words, "could not be opened or checked", which named neither the entry nor what to do:
-        # the profile stayed refused at every use. They name the entry now, in one line, say to unmount that file
-        # system and move nothing, and, for whoever did not mount it or does not know, to move nothing and see the
-        # docs. The code stays "storage-failed", in the helper's answer too; the listing's JSON names the entry beside
-        # it. A folder whose mounts cannot be checked keeps the code's own words: nothing is known to unmount there.
+        # the profile stayed refused at every use. They name the entry now, in one line, and give no step but to move
+        # nothing, the mount included, and see the docs (round 2: "unmount it and try again" let the "finished" branch
+        # delete files the mount had hidden, the recipe the #1131 policy forbids). The code stays "storage-failed", in
+        # the helper's answer too; the listing's JSON names the entry beside it. A folder whose mounts cannot be checked
+        # keeps the code's own words.
         from nulavio_launcher import cli as launcher_cli
 
         prof = profile.create("below")
@@ -7880,8 +7881,11 @@ class InterruptedMigrationTest(StorageCase):
         said = vault_cli.staging_refused(staging, storage.MOUNTED_INSIDE, "storage-failed")
         self.assertNotIn("\n", said)
         self.assertTrue(said.startswith(f"nothing was deleted: {quoted} has a file system mounted at a folder inside it"))
-        self.assertIn("If you mounted that file system there, unmount it, move nothing, and try again.", said)
-        self.assertIn('If you did not, or you do not know, move nothing and see "An interrupted protection"', said)
+        step = 'Nulavio left everything as it is. Move nothing, the mount included, and see "An interrupted protection"'
+        self.assertIn(step, said)
+        self.assertNotIn("unmount", said)
+        self.assertNotIn("try again", said)
+        self.assertNotIn("If you", said)
         self.assertNotIn("move it away", said)
         self.assertNotIn("nothing was changed", said)
 

@@ -166,8 +166,7 @@ def _staged_folder(staging: Path) -> bool:
     # A mount point below it (the user's bind mount at P.plaintext-migrating/sub) is read from the same field, by path
     # components (#991): the rename that stages the folder moves one with it, so it may be the protection's own folder,
     # but the "finished" branch deleted the files on that mount and the undo moved it to P. "storage-failed", as a
-    # folder whose mounts cannot be checked is: unmounted by the user, the folder is settled at the next use, which the
-    # command line's words for it say (MOUNTED_INSIDE, #991 review).
+    # folder whose mounts cannot be checked is, and left as it is, the mount included (MOUNTED_INSIDE, #991 review).
     try:
         where = staging.parent.resolve() / staging.name
         mounts = mounted_paths(strict=True)
