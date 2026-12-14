@@ -94,6 +94,35 @@ public class VectorsTest {
     }
 
     @Test
+    public void theLastLinesOpenAsTheDesktopSealsThem() {
+        Map<String, Object> ps = m("pairing_status_key");
+        assertArrayEquals(b(ps, "out"), Nv1.pairingStatusKey(b(ps, "secret"), b(ps, "shared"), b(ps, "t")));
+        Map<String, Object> us = m("unlock_status_key");
+        assertArrayEquals(b(us, "out"), Nv1.unlockStatusKey(b(us, "shared"), b(us, "request_hash")));
+        List<Object> boxes = (List<Object>) v.get("status_boxes");
+        String[] kinds = {"paired", "ok"};
+        byte[][] keys = {b(ps, "out"), b(us, "out")}; // each box is under the key derived above it
+        for (int i = 0; i < kinds.length; i++) {
+            Map<String, Object> box = (Map<String, Object>) boxes.get(i);
+            Map<String, Object> message = (Map<String, Object>) box.get("message");
+            byte[] ad = Nv1.ascii((String) box.get("ad"));
+            Nv1.openStatus(keys[i], message, kinds[i], ad); // the desktop's line opens
+            try {
+                Nv1.openStatus(keys[i], message, kinds[1 - i], ad); // and means only its own outcome
+                fail();
+            } catch (PhoneRejected e) {
+                assertEquals("bad-status", e.code);
+            }
+            try {
+                Nv1.openStatus(keys[1 - i], message, kinds[i], ad); // and opens under its own key only
+                fail();
+            } catch (PhoneRejected e) {
+                assertEquals("bad-status", e.code);
+            }
+        }
+    }
+
+    @Test
     public void x25519MatchesAndRefusesLowOrderPoints() {
         Map<String, Object> x = m("x25519");
         assertArrayEquals(b(x, "shared"), Crypto.x25519(b(x, "sk"), b(x, "pk")));

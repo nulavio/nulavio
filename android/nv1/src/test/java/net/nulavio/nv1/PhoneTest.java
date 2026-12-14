@@ -197,6 +197,200 @@ public class PhoneTest {
         }
     }
 
+    /** A last line as the desktop seals it (launcher/nulavio_launcher/vault/phone.py seal_status). */
+    static Map<String, Object> sealed(byte[] key, String kind, String ad) {
+        Map<String, Object> message = Nv1.statusBody(kind);
+        message.put("box", Nv1.sealJson(key, Nv1.statusBody(kind), Nv1.ascii(ad)));
+        return message;
+    }
+
+    /** Ways to get a last line wrong, each with the code the phone gives: #649. */
+    @SuppressWarnings("unchecked")
+    static Object[][] wrongLines(Map<String, Object> real, String kind, Map<String, Object> foreign) {
+        Map<String, Object> bare = new TreeMap<>();
+        bare.put("t", kind);
+        Map<String, Object> noVersion = new TreeMap<>(real);
+        noVersion.remove("v");
+        Map<String, Object> otherVersion = new TreeMap<>(real);
+        otherVersion.put("v", 2L);
+        Map<String, Object> noBox = new TreeMap<>(real);
+        noBox.remove("box");
+        Map<String, Object> altered = new TreeMap<>(real);
+        Map<String, Object> box = new TreeMap<>((Map<String, Object>) real.get("box"));
+        String c = (String) box.get("c");
+        box.put("c", (c.charAt(0) == 'A' ? "B" : "A") + c.substring(1));
+        altered.put("box", box);
+        Map<String, Object> otherOutcome = new TreeMap<>(real);
+        otherOutcome.put("t", "paired".equals(kind) ? "ok" : "paired");
+        return new Object[][] {{"bare", bare, "unsupported-version"}, {"no version", noVersion, "unsupported-version"},
+            {"another version", otherVersion, "unsupported-version"}, {"no box", noBox, "bad-status"},
+            {"altered box", altered, "bad-status"}, {"another session's", foreign, "bad-status"},
+            {"another outcome", otherOutcome, "bad-status"}};
+    }
+
+    /** A phone that confirmed a pairing with {@code desktop}; the confirmation itself is not checked here. */
+    private static Phone confirmed(Desktop desktop) {
+        Secrets secrets = Secrets.generate();
+        Phone phone = Phone.create("Pixel", secrets, () -> desktop.now);
+        Map<String, Object> hello = phone.scan(desktop.qr(2));
+        phone.onAccept(desktop.accept(hello, phone, secrets.sigPk(), secrets.kxPk(), desktop.nonce));
+        phone.confirm(secrets);
+        return phone;
+    }
+
+    @Test
+    public void theDesktopIsRecordedOnlyOnceItsSealedPairedOpens() {
+        Desktop desktop = new Desktop();
+        Phone phone = confirmed(desktop);
+        assertTrue(phone.desktops().isEmpty()); // confirming is not being paired
+        phone.onPaired(sealed(Nv1.pairingStatusKey(desktop.secret, desktop.shared, desktop.t), "paired", desktop.invite));
+        assertEquals(1, phone.desktops().size());
+        assertTrue(phone.toState().toString().contains(B64.encode(desktop.dsig[1])));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void aBareOrAlteredPairedRecordsNothing() {
+        Desktop other = new Desktop();
+        confirmed(other);
+        Map<String, Object> foreign = sealed(Nv1.pairingStatusKey(other.secret, other.shared, other.t), "paired",
+                other.invite);
+        for (int i = 0; i < wrongLines(foreign, "paired", foreign).length; i++) {
+            Desktop desktop = new Desktop();
+            Phone phone = confirmed(desktop);
+            Map<String, Object> own = sealed(Nv1.pairingStatusKey(desktop.secret, desktop.shared, desktop.t), "paired",
+                    desktop.invite);
+            Object[] wrong = wrongLines(own, "paired", foreign)[i];
+            try {
+                phone.onPaired((Map<String, Object>) wrong[1]);
+                fail(wrong[0] + " must be refused");
+            } catch (PhoneRejected e) {
+                assertEquals((String) wrong[0], wrong[2], e.code);
+            }
+            assertTrue((String) wrong[0], phone.desktops().isEmpty());
+            assertEquals((String) wrong[0], "{}", phone.toState().get("desktops").toString());
+        }
+        Phone phone = confirmed(new Desktop());
+        Map<String, Object> error = new TreeMap<>();
+        error.put("t", "error");
+        error.put("code", "sas-mismatch");
+        try {
+            phone.onPaired(error);
+            fail();
+        } catch (PhoneRejected e) {
+            assertEquals("sas-mismatch", e.code);
+        }
+        assertTrue(phone.desktops().isEmpty());
+    }
+
+    private static int indexOf(Object name) {
+        String[] names = {"bare", "no version", "another version", "no box", "altered box", "another session's",
+            "another outcome"};
+        return java.util.Arrays.asList(names).indexOf(name);
+    }
+
+    /** A desktop paired with {@code phone}'s keys, and one signed request to it. */
+    private static final class Unlocking {
+        final byte[][] dsig = Crypto.ed25519Keypair();
+        final byte[][] session = Crypto.x25519Keypair();
+        final Secrets secrets = Secrets.generate();
+        final Phone phone;
+        final Map<String, Object> request = new TreeMap<>();
+        final Map<String, Object> r = new TreeMap<>();
+
+        Unlocking() {
+            Map<String, Object> state = Phone.create("Pixel", secrets, () -> 1_000L).toState();
+            Map<String, Object> paired = new TreeMap<>();
+            paired.put("dsig_pk", B64.encode(dsig[1]));
+            paired.put("name", "Desktop");
+            Map<String, Object> desktops = new TreeMap<>();
+            desktops.put(Nv1.idFor(dsig[1]), paired);
+            state.put("desktops", desktops);
+            phone = Phone.fromState(state, () -> 1_000L);
+            r.put("v", 1L);
+            r.put("req_id", B64.encode(Crypto.random(16)));
+            r.put("op", "unlock-profile");
+            r.put("profile_id", "profile");
+            r.put("profile_name", "Work");
+            r.put("desktop_id", Nv1.idFor(dsig[1]));
+            r.put("desktop_name", "Desktop");
+            r.put("envelope_id", "envelope");
+            r.put("phone_id", phone.phoneId());
+            r.put("eph_pk", B64.encode(Crypto.x25519Keypair()[1]));
+            r.put("s_pk", B64.encode(session[1]));
+            r.put("expiry", 1_060L);
+            request.put("r", r);
+            request.put("sig", B64.encode(Crypto.sign(dsig[0], Nv1.requestSigningInput(r))));
+        }
+
+        Map<String, Object> answer() {
+            return phone.answer(request, Phone.Answer.APPROVE, secrets);
+        }
+
+        /** The desktop's sealed "ok" for this request. */
+        Map<String, Object> ok() {
+            byte[] shared = Crypto.x25519(session[0], secrets.kxPk());
+            return sealed(Nv1.unlockStatusKey(shared, Crypto.hash32(Json.canonical(r))), "ok", (String) r.get("req_id"));
+        }
+    }
+
+    @Test
+    public void onlyTheSealedOkSaysUnlocked() {
+        Unlocking u = new Unlocking();
+        u.answer();
+        u.phone.onUnlocked(u.ok());
+        try {
+            u.phone.onUnlocked(u.ok()); // one line per answered request
+            fail();
+        } catch (PhoneRejected e) {
+            assertEquals("bad-state", e.code);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void aBareOrAlteredOkIsNotASuccess() {
+        Unlocking earlier = new Unlocking();
+        Map<String, Object> foreign = earlier.ok();
+        for (String name : new String[] {"bare", "no version", "another version", "no box", "altered box",
+                "another session's", "another outcome", "the phone's own box"}) {
+            Unlocking u = new Unlocking();
+            Map<String, Object> response = u.answer();
+            Map<String, Object> real = u.ok();
+            Map<String, Object> line;
+            String code;
+            if (name.equals("the phone's own box")) {
+                line = new TreeMap<>(real);
+                line.put("box", response.get("box"));
+                code = "bad-status";
+            } else {
+                Object[] wrong = wrongLines(real, "ok", foreign)[indexOf(name)];
+                line = (Map<String, Object>) wrong[1];
+                code = (String) wrong[2];
+            }
+            try {
+                u.phone.onUnlocked(line);
+                fail(name + " must be refused");
+            } catch (PhoneRejected e) {
+                assertEquals(name, code, e.code);
+            }
+            try {
+                u.phone.onUnlocked(real); // the key is gone with the refused line
+                fail(name);
+            } catch (PhoneRejected e) {
+                assertEquals(name, "bad-state", e.code);
+            }
+        }
+        Unlocking declined = new Unlocking();
+        declined.phone.answer(declined.request, Phone.Answer.DECLINE, declined.secrets);
+        try {
+            declined.phone.onUnlocked(declined.ok()); // no approval: nothing to confirm
+            fail();
+        } catch (PhoneRejected e) {
+            assertEquals("bad-state", e.code);
+        }
+    }
+
     @Test
     public void theDigitsCoverTheNonceTheQrCommittedTo() {
         Desktop desktop = new Desktop();

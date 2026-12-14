@@ -44,6 +44,8 @@
     <string name="error_cancelled">Cancelado no computador. Nada foi desbloqueado nem pareado.</string>
     <string name="error_version">Este código é de outra versão do Nulavio. Atualize o Nulavio no computador e o Nulavio Companion neste celular e tente de novo. Nada foi pareado.</string>
     <string name="error_bad_commitment">A resposta do computador não corresponde ao código lido, então os dígitos não foram mostrados. Nada foi pareado. Comece de novo no computador.</string>
+    <string name="error_pairing_unconfirmed">%1$s não confirmou o pareamento de um jeito que este celular consiga verificar, então ele não foi registrado aqui. Se o computador listar este celular, remova-o lá, atualize o Nulavio e o Nulavio Companion e pareie de novo.</string>
+    <string name="error_unlock_unconfirmed">Não foi possível verificar a resposta do computador, então este celular não sabe dizer se “%1$s” foi desbloqueado. Confira no computador. Se isso se repetir, atualize o Nulavio e o Nulavio Companion.</string>
     <string name="error_keys_invalidated">As chaves deste celular não podem mais ser usadas (as digitais ou o bloqueio de tela mudaram). Configure-o de novo e pareie de novo com seus computadores.</string>
     <string name="error_generic">Algo deu errado (%1$s). Nada foi desbloqueado.</string>
     <string name="remove_title">Remover %1$s?</string>

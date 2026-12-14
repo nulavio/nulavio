@@ -16,6 +16,8 @@ import java.util.function.LongSupplier;
  * tests/lib/phone_reference.py. This object holds only public state (its public keys, paired
  * desktops, answered request ids); the private keys come in as {@link Secrets} for the two steps
  * that need them, {@link #confirm} and {@link #answer}, after the user authenticated on the phone.
+ * A pairing is recorded, and an unlock reported, only once the desktop's sealed last line opens:
+ * {@link #onPaired} and {@link #onUnlocked} (#649).
  */
 public final class Phone {
     public static final int MAX_NAME = 64;
@@ -30,6 +32,11 @@ public final class Phone {
     private final Set<String> seen = new LinkedHashSet<>();
     private final LongSupplier clock;
     private Pairing pairing;
+    /** A pairing confirmed here, until the desktop's sealed "paired" (never in {@link #toState}). */
+    private Confirmed confirmed;
+    /** The request answered with an approval, until the desktop's sealed "ok" (never in {@link #toState}). */
+    private String unlockReqId;
+    private byte[] unlockStatusKey;
 
     /** The decision the user makes on the phone for an unlock request. */
     public enum Answer { APPROVE, DECLINE, BIOMETRIC_UNAVAILABLE, DEVICE_LOCKED }
@@ -41,6 +48,13 @@ public final class Phone {
         byte[] secret;
         byte[] t;
         byte[] commitment;
+        byte[] dsigPk;
+        String desktopName;
+    }
+
+    private static final class Confirmed {
+        String invite;
+        byte[] statusKey;
         byte[] dsigPk;
         String desktopName;
     }
@@ -229,7 +243,10 @@ public final class Phone {
         return pairing == null ? null : pairing.desktopName;
     }
 
-    /** The user said the digits match (and authenticated): remember the desktop and return the confirmation. */
+    /**
+     * The user said the digits match (and authenticated): return the confirmation. The desktop is remembered only by
+     * {@link #onPaired}, once its sealed "paired" is in: the user may still say no on the computer (#649).
+     */
     public Map<String, Object> confirm(Secrets secrets) {
         Pairing p = requirePairing();
         if (p.t == null || !owns(secrets)) {
@@ -237,10 +254,6 @@ public final class Phone {
         }
         pairing = null;
         byte[] sig = Crypto.sign(secrets.sigSeed, Nv1.concat(Nv1.ascii("nv1/pair/phone"), p.t));
-        Map<String, Object> desktop = new TreeMap<>();
-        desktop.put("dsig_pk", B64.encode(p.dsigPk));
-        desktop.put("name", p.desktopName);
-        desktops.put(Nv1.idFor(p.dsigPk), desktop);
         String invite = str(p.qr, "i");
         byte[] k3 = Nv1.kdf(p.secret, "pair/k3", p.shared, p.t);
         Map<String, Object> body = new TreeMap<>();
@@ -248,14 +261,50 @@ public final class Phone {
         Map<String, Object> out = new TreeMap<>();
         out.put("i", invite);
         out.put("box", Nv1.sealJson(k3, body, Nv1.ascii(invite)));
+        forgetConfirmed();
+        confirmed = new Confirmed();
+        confirmed.invite = invite;
+        confirmed.statusKey = Nv1.pairingStatusKey(p.secret, p.shared, p.t);
+        confirmed.dsigPk = p.dsigPk;
+        confirmed.desktopName = p.desktopName;
         Crypto.wipe(k3, p.shared, p.secret);
         return out;
+    }
+
+    /**
+     * The desktop's last line after the confirmation: remember the desktop only if it is this pairing's sealed
+     * "paired". Throws the code of an error line, unsupported-version for a bare line or another version, bad-status
+     * for anything else, and bad-state when no pairing waits for it; the desktop is not remembered then.
+     */
+    public void onPaired(Map<String, Object> message) {
+        Confirmed c = confirmed;
+        confirmed = null;
+        if (c == null) {
+            throw new PhoneRejected("bad-state");
+        }
+        try {
+            Nv1.openStatus(c.statusKey, message, "paired", Nv1.ascii(c.invite));
+        } finally {
+            Crypto.wipe(c.statusKey);
+        }
+        Map<String, Object> desktop = new TreeMap<>();
+        desktop.put("dsig_pk", B64.encode(c.dsigPk));
+        desktop.put("name", c.desktopName);
+        desktops.put(Nv1.idFor(c.dsigPk), desktop);
     }
 
     public void cancelPairing() {
         if (pairing != null) {
             Crypto.wipe(pairing.shared, pairing.secret);
             pairing = null;
+        }
+        forgetConfirmed();
+    }
+
+    private void forgetConfirmed() {
+        if (confirmed != null) {
+            Crypto.wipe(confirmed.statusKey);
+            confirmed = null;
         }
     }
 
@@ -324,6 +373,7 @@ public final class Phone {
         while (seen.size() > SEEN_LIMIT) {
             seen.remove(seen.iterator().next());
         }
+        cancelUnlock(); // one answered request at a time
         byte[] requestHash = Crypto.hash32(Json.canonical(r));
         if (answer != Answer.APPROVE) {
             String code = answer == Answer.DECLINE ? "declined"
@@ -339,8 +389,39 @@ public final class Phone {
         byte[] shared = Crypto.x25519(secrets.kxSk, B64.decode(str(r, "s_pk")));
         byte[] rk = Nv1.responseKey(shared, requestHash);
         Map<String, Object> box = Nv1.seal(rk, kek, Nv1.ascii(reqId));
+        unlockReqId = reqId;
+        unlockStatusKey = Nv1.unlockStatusKey(shared, requestHash);
         Crypto.wipe(z, kek, shared, rk);
         return signedResponse(reqId, requestHash, box, false, secrets);
+    }
+
+    /**
+     * The desktop's last line after an approval: returns only if it is this request's sealed "ok", the one line that
+     * lets the phone say the profile is unlocked. Throws the code of an error line, unsupported-version for a bare
+     * line or another version, bad-status for anything else, and bad-state when no approved request waits for it.
+     */
+    public void onUnlocked(Map<String, Object> message) {
+        String reqId = unlockReqId;
+        byte[] key = unlockStatusKey;
+        unlockReqId = null;
+        unlockStatusKey = null;
+        if (key == null) {
+            throw new PhoneRejected("bad-state");
+        }
+        try {
+            Nv1.openStatus(key, message, "ok", Nv1.ascii(reqId));
+        } finally {
+            Crypto.wipe(key);
+        }
+    }
+
+    /** Wipe the key of an approved request's last line that will not be read (the connection failed). */
+    public void cancelUnlock() {
+        if (unlockStatusKey != null) {
+            Crypto.wipe(unlockStatusKey);
+        }
+        unlockReqId = null;
+        unlockStatusKey = null;
     }
 
     private Map<String, Object> signedResponse(String reqId, byte[] requestHash, Map<String, Object> payload, boolean error,

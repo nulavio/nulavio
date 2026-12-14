@@ -44,8 +44,10 @@ Evidence and per-platform states: [compatibility report](../research/phone-unloc
 
 | Operation | Phone → desktop | Desktop → phone |
 |---|---|---|
-| Pairing | `{"t":"hello",…}`, later `{"t":"confirm",…}` or `{"t":"cancel"}` | `{"t":"accept",…}`, then `{"t":"paired"}` or `{"t":"error","code":…}` |
-| Unlock | `{"t":"response",…}` (box or refusal, signed) | `{"t":"ok"}` or `{"t":"error","code":…}` |
+| Pairing | `{"t":"hello",…}`, later `{"t":"confirm",…}` or `{"t":"cancel"}` | `{"t":"accept",…}`, then `{"t":"paired","v":1,"box":…}` or `{"t":"error","code":…}` |
+| Unlock | `{"t":"response",…}` (box or refusal, signed) | `{"t":"ok","v":1,"box":…}` or `{"t":"error","code":…}` |
+
+The sealed `paired` and `ok` are from the [final status amendment](#final-status-amendment-2026-12-14); before it they were bare.
 
 **Why it is safe.** The transport adds no trust: everything the desktop accepts is authenticated by the protocol (`nv1`). Someone on the network who announces the same name, or connects to the phone first, learns nothing usable (the pairing box needs the QR secret; the unlock box needs the desktop's session key) and can only delay the operation; the desktop ignores a response not signed by the paired phone and keeps resolving until the request expires. The mDNS name reveals to the local network that a Nulavio phone operation is under way, not which profile or desktop.
 
@@ -69,6 +71,24 @@ Evidence and per-platform states: [compatibility report](../research/phone-unloc
 - `test_phone_link` 02a: the refusal over the network.
 - The `pairing_commitment` and `pairing_transcript` vectors (`nv1-vectors.json`), with `VectorsTest` and `PhoneTest` on the Java side.
 - `test_companion_protocol`: the Java phone pairs with the Python desktop.
+
+## Final status amendment (2026-12-14)
+
+**Decision.** The desktop's last line of a pairing (`paired`) and of an unlock (`ok`) becomes part of the protocol ([#649](https://github.com/nulavio/nulavio/issues/649), [architecture](../architecture/vault-and-unlock.md#phone-protocol-nv1)): `{"t": kind, "v": 1, "box": AEAD(key, canonical({"t": kind, "v": 1}), ad)}`. For a pairing, `key = KDF(pair_secret, "pair/status", shared, T)` and `ad` is the invite id; for an unlock, `key = KDF(X25519(s, Pkx), "unlock/status", BLAKE2b(R))` and `ad` is the request id. The desktop sends it once the phone is saved, or once the profile is mounted. The phone records the desktop, and says the profile is unlocked, only once the box opens and holds that same kind and version.
+
+**Why.** The bare line was believed by itself: whoever could write on the connection could make the phone record a pairing the person refused on the computer, or say "unlocked" after a mount that failed. The desktop recorded was the real one, which held no envelope for the phone, so no key was released (a wrong state in the app). The key comes from the session the user compared or approved, so no one else can seal the line; the transcript or the request's hash ties it to that session, the outcome inside the box ties it to "paired" or "unlocked", and labels of their own keep it apart from k2, k3 and the phone's own sealed answer. Same primitives as before, through libsodium, Tink and Bouncy Castle.
+
+**Versions.** The last line carries `v: 1`.
+- The Companion refuses a bare last line, or one of another version, as `unsupported-version`, and a line that does not open as `bad-status`. Neither falls back to the bare line: the phone records nothing, shows no success, and says it could not confirm.
+- Error lines stay bare. Anything that is not the sealed success is a failure on the phone.
+- The pairing version (2), the QR, the `hello`, unlock requests, envelopes and phones already paired are unchanged.
+- Nulavio Companion 0.2.2 and earlier read only `t`, so they keep pairing and unlocking with a desktop that seals the line. A Companion that checks it, with a desktop from before, refuses its bare line: the desktop lists the phone while the phone does not list the desktop ([R94](../security/residual-risks.md)).
+
+**Tests.**
+- `test_vault.FinalStatusTest`: the reference phone records the desktop, or reports the unlock, only for the sealed line; a bare line, another version, a missing or altered box, another session's line, the other outcome and the phone's own sealed answer are refused, and nothing is recorded.
+- `test_phone_link` 01 and 01c: the same over the network with the desktop's session code.
+- `test_companion_protocol`: the Java phone against the Python desktop, the sealed lines and the bare ones.
+- `PhoneTest` and `VectorsTest` on the Java side, with the `pairing_status_key`, `unlock_status_key` and `status_boxes` vectors (`nv1-vectors.json`).
 
 ## Android key protection clarification (2026-12-04)
 

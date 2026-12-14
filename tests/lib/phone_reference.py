@@ -21,7 +21,9 @@ from nulavio_launcher.vault.phone import (
     ProtocolError,
     desktop_id_for,
     nkdf,
+    open_status,
     pairing_commitment,
+    pairing_status_key,
     pairing_transcript,
     phone_id_for,
     phone_kek,
@@ -31,6 +33,7 @@ from nulavio_launcher.vault.phone import (
     sas_digits,
     seal,
     seal_json,
+    unlock_status_key,
     unseal_json,
 )
 
@@ -54,6 +57,8 @@ class ReferencePhone:
         self.seen: set[str] = set()
         self.biometric = "ok"  # "ok", "unavailable", "locked"
         self._pairing: dict | None = None
+        self._confirmed: dict | None = None  # a pairing confirmed here, until the desktop's sealed "paired"
+        self._unlock_status: tuple[str, bytearray] | None = None  # the request answered, until the sealed "ok"
 
     def export_state(self) -> dict:
         """Artificial test keys only (fixtures); a real phone never exports them."""
@@ -126,12 +131,31 @@ class ReferencePhone:
         return sas_digits(p["shared"], t, nonce)
 
     def confirm(self) -> dict:
-        """The user said the digits match: remember the desktop and send the confirmation."""
+        """The user said the digits match: send the confirmation. The desktop is remembered only once its sealed
+        "paired" is in (`on_paired`): the user may still say no on the computer (#649)."""
         p, self._pairing = self._pairing, None
         sig = sodium.sign(self.sig_sk, b"nv1/pair/phone" + p["t"])
-        self.desktops[desktop_id_for(p["dsig_pk"])] = {"dsig_pk": p["dsig_pk"], "name": p["desktop_name"]}
         k3 = nkdf(p["secret"], "pair/k3", p["shared"], p["t"])
+        self._confirmed = {
+            "invite": p["qr"]["i"],
+            "key": pairing_status_key(p["secret"], p["shared"], p["t"]),
+            "dsig_pk": p["dsig_pk"],
+            "name": p["desktop_name"],
+        }
         return {"i": p["qr"]["i"], "box": seal_json(k3, {"sig": b64e(sig)}, p["qr"]["i"].encode())}
+
+    def on_paired(self, msg: dict) -> None:
+        """The desktop's last line: record the desktop only if it is this pairing's sealed "paired" (#649)."""
+        c, self._confirmed = self._confirmed, None
+        if c is None:
+            raise PhoneRejected("bad-state")
+        try:
+            open_status(c["key"], msg, "paired", c["invite"].encode())
+        except ProtocolError as exc:
+            raise PhoneRejected(exc.code) from None
+        finally:
+            sodium.memzero(c["key"])
+        self.desktops[desktop_id_for(c["dsig_pk"])] = {"dsig_pk": c["dsig_pk"], "name": c["name"]}
 
     # -- unlock --------------------------------------------------------------------
 
@@ -159,6 +183,7 @@ class ReferencePhone:
         r = signed["r"]
         desktop = self.desktops[r["desktop_id"]]
         self.seen.add(r["req_id"])
+        self._forget_unlock()  # one answered request at a time
         request_hash = sodium.hash32(canonical(r))
         if self.biometric != "ok" or not approve:
             code = (
@@ -172,9 +197,29 @@ class ReferencePhone:
         shared = sodium.x25519(self.kx_sk, b64d(r["s_pk"]))
         rk = response_key(shared, request_hash)
         box = seal(rk, kek, r["req_id"].encode())
+        self._unlock_status = (r["req_id"], unlock_status_key(shared, request_hash))
         for buf in (z, kek, shared, rk):
             sodium.memzero(buf)
         return self._signed(r, request_hash, box)
+
+    def on_unlocked(self, msg: dict) -> bool:
+        """The desktop's last line after an approval: True only for this request's sealed "ok" (#649)."""
+        pending, self._unlock_status = self._unlock_status, None
+        if pending is None:
+            raise PhoneRejected("bad-state")
+        req_id, key = pending
+        try:
+            open_status(key, msg, "ok", req_id.encode())
+        except ProtocolError as exc:
+            raise PhoneRejected(exc.code) from None
+        finally:
+            sodium.memzero(key)
+        return True
+
+    def _forget_unlock(self) -> None:
+        if self._unlock_status is not None:
+            sodium.memzero(self._unlock_status[1])
+            self._unlock_status = None
 
     def _signed(self, r: dict, request_hash: bytes, payload: dict, error: bool = False) -> dict:
         sig = b64e(sodium.sign(self.sig_sk, response_signing_input(request_hash, payload)))
@@ -183,8 +228,10 @@ class ReferencePhone:
 
 
 def pair(desktop_pairing, phone: ReferencePhone, desktop_confirms: bool = True) -> PairedPhone:
-    """Run the whole pairing; both sides compare the 6 digits."""
+    """Run the whole pairing; both sides compare the 6 digits, and the phone records the desktop on its last line."""
     accept = desktop_pairing.on_hello(phone.scan(desktop_pairing.invite()))
     phone_sas = phone.on_accept(accept)
     assert phone_sas == desktop_pairing.sas, "the 6 digits must match on both screens"
-    return desktop_pairing.complete(phone.confirm(), user_confirmed_sas=desktop_confirms)
+    paired = desktop_pairing.complete(phone.confirm(), user_confirmed_sas=desktop_confirms)
+    phone.on_paired(desktop_pairing.paired_message())
+    return paired
