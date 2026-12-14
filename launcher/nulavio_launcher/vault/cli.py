@@ -191,8 +191,8 @@ STAGING_STEPS = {
 # own words named neither the entry nor the mount, and the profile stayed refused at every use (#991 review). These
 # name the entry and give no step but to move nothing, the mount included, and see the docs, which say to leave
 # everything in place and ask for help: the folder may be an interrupted protection's (known=False), and unmounting
-# then trying again let the "finished" branch delete files the mount had hidden, whose only copy was there (#991
-# review, round 2; the #1131 policy above). "Nothing was deleted", never "nothing was changed":
+# then trying again would let the "finished" branch delete files the mount had hidden, whose only copy was there (#991
+# review, round 2, read from the code; the #1131 policy above). "Nothing was deleted", never "nothing was changed":
 # Container.check_root() may have made P.vault 0700 first.
 MOUNTED_INSIDE_WORDS = (
     "nothing was deleted: {entry} has a file system mounted at a folder inside it, so it was not settled as this "

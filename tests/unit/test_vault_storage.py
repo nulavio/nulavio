@@ -7866,8 +7866,8 @@ class InterruptedMigrationTest(StorageCase):
         # protection's own folder, whose rename moved the mount along), and `nulavio run` and `nulavio vault status`
         # said only that code's words, "could not be opened or checked", which named neither the entry nor what to do:
         # the profile stayed refused at every use. They name the entry now, in one line, and give no step but to move
-        # nothing, the mount included, and see the docs (round 2: "unmount it and try again" let the "finished" branch
-        # delete files the mount had hidden, the recipe the #1131 policy forbids). The code stays "storage-failed", in
+        # nothing, the mount included, and see the docs (round 2: "unmount it and try again" would let the "finished"
+        # branch delete files the mount had hidden, the recipe the #1131 policy forbids). The code stays "storage-failed", in
         # the helper's answer too; the listing's JSON names the entry beside it. A folder whose mounts cannot be checked
         # keeps the code's own words.
         from nulavio_launcher import cli as launcher_cli
