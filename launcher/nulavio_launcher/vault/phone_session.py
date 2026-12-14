@@ -345,6 +345,25 @@ def _send_quietly(channel: link.Channel | None, message: dict) -> None:
             pass
 
 
+def _watch(prof: profile.Profile, found_open: bool, channel: link.Channel) -> None:
+    """Start the auto-lock watcher of a profile a phone unlock mounted, before the phone is told it is unlocked (#1497).
+
+    When it cannot be started, no watcher would lock the profile again: fail closed, as the helper's unlock does
+    (audit V7), when this unlock mounted the volume. One that found it open leaves it to the watcher of the unlock
+    that opened it, and fails (#793, #802). Either way the phone is told the unlock failed, before the lock, which
+    can wait for the profile's engine; the error is raised on, for main() to report.
+    """
+    from .cli import spawn_autolock
+
+    try:
+        spawn_autolock(prof)
+    except OSError:
+        _send_quietly(channel, {"t": "error", "code": "failed"})  # the code main() reports for the session
+        if not found_open:
+            profiles.lock(prof)
+        raise
+
+
 def _answer(channel: link.Channel, session: Session, deadline: float) -> dict:
     """The phone's next message; ends early when the user answers "no" or cancels on the desktop."""
     while True:
@@ -492,7 +511,11 @@ def unlock(session: Session, request: dict, emit, resolver: link.Resolver = link
                         outcome = "cancelled"
                         _send_quietly(channel, {"t": "error", "code": "cancelled"})
                     else:
-                        # Sealed under this request's key: the phone says "unlocked" only for this line (#649).
+                        vault.lock()  # the volume stays mounted; the key is not needed in this process any more
+                        if request.get("autolock", True):
+                            _watch(prof, found_open, channel)
+                        # Sealed under this request's key: the phone says "unlocked" only for this line (#649), sent
+                        # only once the watcher that locks the profile again has been started (#1497).
                         _send_quietly(channel, coordinator.phone.unlocked_message(req_id))
                 elif state in (State.WAITING_FOR_PHONE, State.WAITING_FOR_BIOMETRIC):
                     _send_quietly(channel, {"t": "error", "code": "bad-signature"})  # not the paired phone: keep waiting
@@ -521,19 +544,7 @@ def unlock(session: Session, request: dict, emit, resolver: link.Resolver = link
         vault.lock()
         return
     if coordinator.state is State.UNLOCKED:
-        vault.lock()  # the volume stays mounted; the key is not needed in this process any more
-        if request.get("autolock", True):
-            from .cli import spawn_autolock
-
-            try:
-                spawn_autolock(prof)
-            except OSError:
-                # No watcher would lock it again: fail closed, as the helper's unlock does (audit V7), when this
-                # unlock mounted the volume. One that found it open leaves it to the watcher of the unlock that
-                # opened it, and fails (#793, #802).
-                if not found_open:
-                    profiles.lock(prof)
-                raise
+        vault.lock()  # wiped after the mount already; a no-op then
         session.set("unlocked", recovery_code=vault.settled, settle_warning=vault.settle_warning)
         log_event("vault.unlock", profile=prof.name, method="phone")
     else:
