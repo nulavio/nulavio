@@ -97,8 +97,9 @@
      height over --sidebar-motion-duration-exit (tabs.css,
      [height-animating]:not([fadein])). Zero here, on the tab only, so no
      transition starts and the engine removes the tab at its next frame, as
-     under reduced motion (animateTabHeight); the launcher's and panels' exits,
-     which read the variable on the root, keep the collapse token. A tab still
+     under reduced motion (animateTabHeight); the launcher's exit reads the
+     variable on the root and keeps the collapse token, and the panels' exits
+     read their own variable. A tab still
      arrives on the expand token. */
   #tabbrowser-tabs[orient="vertical"] .tabbrowser-tab {
     --sidebar-motion-duration-exit: 0s;
