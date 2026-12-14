@@ -811,7 +811,8 @@ class FinalStatusTest(VaultTestCase):
         self.assertEqual(ctx.exception.code, "bad-state")
 
     def test_a_bare_or_altered_ok_is_not_a_success(self):
-        _, _, _, earlier = self.unlocked()
+        earlier, _, earlier_request, _ = self.unlocked()
+        foreign = earlier.unlocked_message(earlier_request["r"]["req_id"])  # sealed by this desktop, for another request
         for name, change, code in (
             ("bare", lambda m, r: {"t": "ok"}, "unsupported-version"),
             ("no version", lambda m, r: {k: v for k, v in m.items() if k != "v"}, "unsupported-version"),
@@ -819,7 +820,7 @@ class FinalStatusTest(VaultTestCase):
             ("no box", lambda m, r: {k: v for k, v in m.items() if k != "box"}, "bad-status"),
             ("altered box", lambda m, r: dict(m, box=dict(m["box"], c=flip(m["box"]["c"]))), "bad-status"),
             ("the phone's own box", lambda m, r: dict(m, box=r["box"]), "bad-status"),
-            ("another request's", lambda m, r: dict(m, box=earlier["box"]), "bad-status"),
+            ("another request's", lambda m, r: foreign, "bad-status"),
             ("another outcome", lambda m, r: dict(m, t="paired"), "bad-status"),
         ):
             with self.subTest(name):
