@@ -310,7 +310,9 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
         # clear: one started on P while a protection stopped between making it writable for fusermount and the mount had
         # left it so (#1033, #1054). Its lock is read as for an open profile (Profile.running_pid), and the profile is
         # not said to be locked then: refused with a code of its own, or, with `force`, that engine is stopped as an
-        # open profile's is and the folder made read-only (#1073). No engine there: locked, as before.
+        # open profile's is and the folder made read-only (#1073). No engine there: locked, as before. Never read
+        # through a file system mounted over a folder above P (#1496), which may have a P of its own with a lock in it.
+        _bare_folder_or_refuse(box, prof)
         pid = prof.running_pid()
         if not pid:
             return
@@ -433,31 +435,41 @@ class OtherFileSystem(storage.StorageError):
 
 
 class HiddenVolume(OtherFileSystem):
-    """A lock request on a profile whose volume's row is in the mount table at its folder P while a path lookup of P
-    reaches another file system, one mounted over a folder above P (#992): "storage-failed", as OtherFileSystem,
-    naming that file system. The engine's lock is read through P and an unmount runs at P, so the lock would have
-    read, and with --force signalled, the engine of whatever profile that file system has there, or run fusermount on
-    it; it reads nothing, signals nothing and unmounts nothing. The watcher gets it only with P.vault refused, through
-    _volume_visible_or_refuse(); otherwise it still follows the engine's lock by path. That, the lock --force of a
-    bare folder whose parent folder is covered, and a mount at P inside a cover are tracked in #1496."""
+    """A lock request or the watcher, on a profile whose folder P a path lookup reaches through another file system,
+    one mounted over a folder above P (#992, #1496): "storage-failed", as OtherFileSystem, naming the file system the
+    lookup reaches. The engine's lock is read through P and an unmount runs at P, so the lock would have read, and with
+    --force signalled, the engine of whatever profile that file system has there, or run fusermount on it; it reads
+    nothing, signals nothing and unmounts nothing. Raised before the engine's lock is read, with P.vault refused or not
+    (#1496): the volume's row at P while the lookup reaches none of the rows there (_refuse_hidden), a mount at P inside
+    such a file system over the volume (MountLook.hidden()), and, with nothing mounted at P, a folder P that may not be
+    the profile's own (_bare_folder_or_refuse, `bare`: its words give no step to take by hand, as that state can be a
+    protection that stopped before its mount)."""
 
-    def __init__(self, name: str, types: list[str]):
-        storage.StorageError.__init__(
-            self,
-            "storage-failed",
-            f"profile '{printable(name)}': its folder is hidden by another file system ({', '.join(types)}) mounted over "
-            "a folder above it; nothing was unmounted and no engine was signalled. Unmount it yourself, then lock again",
-        )
+    def __init__(self, name: str, types: list[str], *, bare: bool = False):
+        if bare:
+            said = (
+                f"profile '{printable(name)}': nothing is mounted at its folder, and its folder is reached through another "
+                f"file system ({', '.join(types)}) mounted above it, so it may not be the profile's own folder; nothing "
+                "was read there and no engine was signalled, and the profile was not said to be locked"
+            )
+        else:
+            said = (
+                f"profile '{printable(name)}': its folder is hidden by another file system ({', '.join(types)}) mounted "
+                "over a folder above it; nothing was unmounted and no engine was signalled. Unmount it yourself, then "
+                "lock again"
+            )
+        storage.StorageError.__init__(self, "storage-failed", said)
         self.types = types
 
 
 def _refuse_hidden(prof: profile.Profile, look: storage.MountLook) -> None:
     """Raise HiddenVolume when something is mounted at P and a handle on P reaches a mount that is none of the rows
-    there (MountLook.hidden(), #992): a peer of the volume at P, as a shared mount tree makes under a folder above P
+    there (MountLook.hidden(), #992), or one mounted at P inside a file system mounted over a folder above P, which
+    hides another row there (#1496): a peer of the volume at P, as a shared mount tree makes under a folder above P
     bind-mounted over itself, is one of them, and not refused. A handle that could not be taken, or whose mount could
-    not be read (P gone, or a link put at P since it was resolved: the handle follows none), is not refused here: what
-    a lock does at P then is what it did before. A volume whose daemon is gone is not hidden either: the handle on P
-    opens (O_PATH reads nothing through it, so no ENOTCONN) and its mount is the volume's row."""
+    not be read (P gone, or a link put at P since it was resolved: the handle follows none), is not refused here by the
+    first rule: what a lock does at P then is what it did before. A volume whose daemon is gone is not hidden either:
+    the handle on P opens (O_PATH reads nothing through it, so no ENOTCONN) and its mount is the volume's row."""
     if look.hidden():
         types = [_mount_type(look.reached_kind)] if look.reached_kind else ["?"]
         log.event("vault.lock-other-mount", profile=prof.name, types=types)
@@ -472,6 +484,42 @@ def _look_or_refuse(box: Container, prof: profile.Profile) -> storage.MountLook:
         raise storage.mount_check_failed(printable(prof.name), exc) from None
     _refuse_hidden(prof, look)
     return look
+
+
+def _bare_folder_or_refuse(box: Container, prof: profile.Profile) -> None:
+    """With nothing mounted at P, before a lock reads the engine's lock on the bare folder (#1073): raise HiddenVolume
+    (`bare`) when P may be reached through a file system mounted over a folder above it (#1496). With no row at P there
+    is nothing to compare with the mount a handle on P reaches (#992), so P's parent folder stands in, read the same
+    way (Container._look_at_mountpoint at P's parent, which reads the table and a handle's mount id and nothing
+    through it): a row of the mount table at P's parent folder (a file system mounted there, visible or hidden by
+    another one above it), a handle on P on another mount than a handle on P's parent, and a mount id that cannot be
+    read for either are each refused. Fail-closed, and it costs one honest layout: a profile whose parent folder is
+    itself the top of a file system (a profile at the top of a USB stick, or a profiles folder that is a disk of its
+    own) is refused on this route too, as the table cannot tell that from a cover. A cover over a folder higher up,
+    with no mount point between it and P, is not told apart from the file system P is on. Nothing at P (gone) is a
+    locked profile, as before; the table read strictly, as every look of a lock (#1050). Something mounted at P since
+    the lock's own look is refused as _look_or_refuse() would refuse it."""
+    try:
+        held = os.open(box.mountpoint, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except (FileNotFoundError, NotADirectoryError):
+        return  # nothing there: Profile.running_pid reads no engine either
+    except OSError as exc:
+        raise storage.mount_check_failed(printable(prof.name), exc) from None
+    try:
+        look = box._look_at_mountpoint(strict_table=True, handle=held)
+        above = Container(box.mountpoint.parent)._look_at_mountpoint(strict_table=True)
+    except (OSError, RuntimeError) as exc:  # RuntimeError: a link loop (storage.UnresolvedFolder, #1109)
+        raise storage.mount_check_failed(printable(prof.name), exc) from None
+    finally:
+        os.close(held)
+    if look.rows:
+        _refuse_hidden(prof, look)
+        return
+    if above.rows or look.reached is None or above.reached is None or look.reached != above.reached:
+        kind = look.reached_kind or above.reached_kind
+        types = [_mount_type(kind)] if kind else ["?"]
+        log.event("vault.lock-other-mount", profile=prof.name, types=types, bare=True)
+        raise HiddenVolume(prof.name, types, bare=True)
 
 
 def _volume_visible_or_refuse(box: Container, prof: profile.Profile) -> bool:
@@ -592,7 +640,14 @@ class _Engine:
     one-row check, _protection_volume). Alone: by the rule an unlock goes by, with every row at P the whole volume too
     (Container.volume_alone), so not a second volume over or under the first either (#1076 review), while a peer of
     the volume at P is the volume (#1494). What that rule refuses, a handle on P whose mount could not be read
-    included, waits the grace period as any lock that cannot be read."""
+    included, waits the grace period as any lock that cannot be read.
+
+    Before every read of the engine's lock, which goes through P, the stack at P is looked at, as a lock request looks
+    since #992, with P.vault refused or not (#1496): a volume hidden by a file system mounted over a folder above P, or
+    a mount at P inside one, raises HiddenVolume, and nothing is read or unmounted. A mount table that cannot be read
+    then is a lock that cannot be read (the grace period, and the watcher's own looks after it, #1059); a link loop at
+    P raises storage.UnresolvedFolder (#1109). With nothing mounted at P the lock is read as before: there is no volume
+    to follow or unmount, and the watcher signals nothing."""
 
     def __init__(self, prof: profile.Profile, box: Container, *, grace: float):
         self.prof, self.box, self.grace = prof, box, grace
@@ -603,6 +658,7 @@ class _Engine:
     def __call__(self) -> bool:
         self.deferring = False
         try:
+            _refuse_hidden(self.prof, self.box._look_at_mountpoint(strict_table=True))
             pid = self.prof.running_pid(strict=True)
         except OSError as exc:
             if exc.errno == errno.ENOTCONN and self.box.volume_alone():
@@ -974,7 +1030,9 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
     as that lasts, and goes on from what the table says once it reads. With P.vault refused, the looks at the stack
     at P before an unmount attempt still stop it with storage-failed, as the lock's (#1129). Whether P.vault is refused
     is read again before each unmount attempt and the detach, so a refusal that starts while the watcher follows the
-    engine gets that guard too (#1185).
+    engine gets that guard too (#1185). With P.vault refused or not, each read of the engine's lock first looks at
+    the stack at P (_Engine, #1496): P reached through a file system mounted over a folder above it stops the watcher
+    ("other-file-system"), with nothing read or unmounted.
     Returns what happened, for the log.
     """
     _refuse_profile_link(prof)
@@ -1020,16 +1078,23 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
                 reason = "unused"  # nobody opened it: do not leave it unlocked, even with a file open
                 break
             time.sleep(poll)
+    except OtherFileSystem:
+        # P reached through a file system mounted over a folder above it, at a look before the engine's lock (_Engine,
+        # #1496): nothing read, nothing unmounted, and `vault.lock-other-mount` logged with the type, as above.
+        return "other-file-system"
     finally:
         seen.close()
     budget = None  # the time for files still held open, kept across a lock that cannot be read (#1076 review)
     while True:
-        while engine():
-            if not engine.deferring:
-                reason, budget = "closed", None  # an engine: the profile is closed when it is gone
-            if table.mounted() is False:
-                return "already-locked"
-            time.sleep(poll)
+        try:
+            while engine():
+                if not engine.deferring:
+                    reason, budget = "closed", None  # an engine: the profile is closed when it is gone
+                if table.mounted() is False:
+                    return "already-locked"
+                time.sleep(poll)
+        except OtherFileSystem:
+            return "other-file-system"  # covered while it followed the engine (_Engine, #1496)
         mounted = table.mounted()
         if mounted is None:
             time.sleep(poll)  # not known: look again, with the engine first (#1059)

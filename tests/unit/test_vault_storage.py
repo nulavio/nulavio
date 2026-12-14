@@ -1879,17 +1879,19 @@ class VaultFolderTest(StorageCase):
         # strict looks do first (#1050 review, round 3): one left writable (a crash, an older version) stayed writable
         # (I8), and no state lock can be had through a refused P.vault to repair it on release.
         volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
-        routes = {"nulavio vault lock": {}, "the end of a supervised run": {"after_exit": True}}
-        for number, (name, kwargs) in enumerate(routes.items()):
+        # The guard's look before the first unmount attempt is the lock's second look at P; at the end of a supervised
+        # run the fourth, after the two that _Engine makes before each read of the engine's lock (#1496).
+        routes = {"nulavio vault lock": ({}, 2), "the end of a supervised run": ({"after_exit": True}, 4)}
+        for number, (name, (kwargs, failing)) in enumerate(routes.items()):
             with self.subTest(name):
                 prof = self._refused_vault_folder(f"failed-look-{number}")
                 table = [b"40 35 0:98 / " + mount_field(prof.path) + volume]
                 looks = []
                 real = storage.Container._look_at_mountpoint  # the lock's strict look at P since #992
 
-                def rows_at(box, *args, table=table, looks=looks, real=real, **kw):
+                def rows_at(box, *args, table=table, looks=looks, real=real, failing=failing, **kw):
                     looks.append(True)
-                    if len(looks) == 2:  # the look before the first unmount attempt: the volume gone, the table unread
+                    if len(looks) == failing:  # the look before the first unmount attempt: the volume gone, table unread
                         table.clear()
                         raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
                     return real(box, *args, **kw)
@@ -9791,6 +9793,7 @@ class UnreadableEngineLockTest(StorageCase):
         event is logged once per period."""
         box = mock.Mock()
         box.volume_alone.return_value = True
+        box._look_at_mountpoint.return_value = storage.MountLook([], None, None)  # nothing hides P (#1496)
         looks: list = []
         prof = mock.Mock()
         prof.name = "bounded"
@@ -11840,9 +11843,14 @@ class VisibleVolumeTest(StorageCase):
             with self.subTest(name), self._table(rows, reached=reached) as table:
                 box = profiles.container(prof)
                 self.assertEqual(box.volume_alone(), alone)
-                with mock.patch.object(profile.Profile, "running_pid", autospec=True, side_effect=notconn):
+                with mock.patch.object(profile.Profile, "running_pid", autospec=True, side_effect=notconn) as read:
                     engine = profiles._Engine(prof, box, grace=60.0)
-                    self.assertEqual((bool(engine()), engine.deferring), (not alone, not alone))
+                    if reached == b"99":  # hidden by a mount above P: refused before the lock is read (#1496)
+                        with self.assertRaises(profiles.HiddenVolume):
+                            engine()
+                        read.assert_not_called()
+                    else:
+                        self.assertEqual((bool(engine()), engine.deferring), (not alone, not alone))
                 self.assertEqual(table, rows)  # a look only: nothing was unmounted
         with self._table(own_over, reached=b"41"):  # what an unlock takes for the open profile (#1438) is not alone
             self.assertIsNone(profiles.container(prof).own_volume_refusal())
@@ -11951,6 +11959,136 @@ class VisibleVolumeTest(StorageCase):
 
     def test_a_lock_with_the_vault_folder_refused_refuses_a_volume_hidden_by_a_mount_above_it(self):
         self._lock_hidden(refused=True)  # P.vault a link in the cover: the rule of #1111, by the type of the rows
+
+    def test_the_watcher_refuses_a_volume_hidden_by_a_mount_above_its_folder_before_it_reads_the_engines_lock(self):
+        # #1496, route 1: with P.vault in order, the watcher's _Engine read the engine's lock by path, through a file
+        # system mounted over a folder above P, and then ran fusermount at P. Only the route with P.vault refused
+        # looked at the stack first (_volume_visible_or_refuse). It now looks before every read of the engine's lock,
+        # as a lock request does since #992: it stops, reads no lock, unmounts nothing and logs the type. So does a
+        # mount made at P inside such a cover (route 3), which a handle on P reaches. Both from the start, and once
+        # it has followed an engine (the cover made while the engine ran).
+        prof, _ = self.encrypted_profile()
+        volume = self._row(prof, b"40", b"35")
+        inside = b"41 50 0:77 / " + mount_field(prof.path) + b" rw,nosuid - fuse.sshfs host:/home rw"
+        cases = [
+            ("the volume hidden by a mount above P", [volume], b"99"),
+            ("a mount at P inside a cover over the volume", [volume, inside], b"41"),
+        ]
+        for name, rows, hidden in cases:
+            for followed in (False, True):
+                reach = [b"40" if followed else hidden]
+
+                def pid(_prof, *, strict=False, reach=reach, rows=rows, hidden=hidden):
+                    if reach[0] == hidden:
+                        return None
+                    table[:] = rows  # the cover is made while the engine runs, which is gone at the next look
+                    reach[0] = hidden
+                    return 4242
+
+                with (
+                    self.subTest(name, followed=followed),
+                    self._table([volume] if followed else rows, reached=None) as table,
+                    mock.patch.object(storage, "reached_mount_id", side_effect=lambda _handle, reach=reach: reach[0]),
+                    mock.patch.object(profile.Profile, "running_pid", autospec=True, side_effect=pid) as read,
+                    mock.patch.object(profiles.log, "event") as event,
+                ):
+                    self.assertEqual(profiles.autolock(prof, grace=0.3, poll=0.01), "other-file-system")
+                    self.assertEqual(read.call_count, 1 if followed else 0)
+                    self.assertEqual(table, rows)  # nothing was unmounted
+                    self.assertIn("vault.lock-other-mount", [call.args[0] for call in event.call_args_list])
+
+    def _lock_bare_covered(self, *, refused: bool) -> None:
+        # #1496, route 2: nothing mounted at P and a file system mounted over P's parent folder, with a P and a P.vault
+        # in it. The bare-folder route of a lock (#1073) read the engine's lock through the cover and with --force
+        # signalled the engine it named. There is no row at P to compare with what a handle on P reaches: P's parent
+        # folder is the top of that file system, which the lock now refuses before it reads anything at P.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        self.assertFalse(box.mounted())
+        key_file = box.vault_path.read_bytes()
+        self._cover_parent(prof)
+        if refused:
+            os.symlink(self.tmp / "nowhere", box.root)
+        else:
+            box.root.mkdir(mode=0o700)  # the profile's key file in the cover: it reads as protected
+            box.vault_path.write_bytes(key_file)
+            os.chmod(box.vault_path, 0o600)
+        with (
+            mock.patch.object(profile.Profile, "running_pid", side_effect=AssertionError("read through the cover")),
+            mock.patch.object(profile.Profile, "may_signal", side_effect=AssertionError("signalled")),
+            self.assertRaises(profiles.OtherFileSystem) as ctx,
+        ):
+            profiles.lock(prof, force=True)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIn("above", str(ctx.exception))
+        self.assertNotIn("Unmount", str(ctx.exception))  # no step to take by hand: it may be an interrupted protection
+
+    def test_a_lock_of_a_bare_folder_refuses_a_file_system_mounted_over_its_parent_folder(self):
+        self._lock_bare_covered(refused=False)
+
+    def test_a_lock_of_a_bare_folder_with_the_vault_folder_refused_refuses_a_cover_over_its_parent_folder(self):
+        self._lock_bare_covered(refused=True)
+
+    def test_a_lock_of_a_bare_folder_refuses_when_its_folder_is_not_on_its_parents_mount(self):
+        # #1496, route 2, fail-closed: with no row at P, a handle on P must reach the mount a handle on P's parent
+        # reaches. Another one (a mount at P made after the table was read, say), or one that cannot be read, is
+        # refused before the engine's lock is read; nothing at P at all is a locked profile, as before.
+        prof, _ = self.encrypted_profile()
+        parent = str(prof.path.parent)
+        for name, there in (("another mount", b"987654"), ("not known", None)):
+
+            def reached(handle, there=there):
+                at = os.readlink(f"/proc/self/fd/{handle}")
+                return there if at == str(prof.path) else storage._mount_id(handle) if at == parent else None
+
+            with (
+                self.subTest(name),
+                mock.patch.object(storage, "reached_mount_id", side_effect=reached),
+                mock.patch.object(profile.Profile, "running_pid", side_effect=AssertionError("read")),
+            ):
+                with self.assertRaises(storage.StorageError) as ctx:
+                    profiles.lock(prof, force=True)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+        with mock.patch.object(profile.Profile, "running_pid", return_value=None):
+            profiles.lock(prof, force=True)  # the honest bare folder: locked
+
+    def test_a_lock_refuses_a_mount_at_its_folder_inside_a_file_system_mounted_over_a_folder_above_it(self):
+        # #1496, route 3: the volume open at P, a file system mounted over P's parent folder, and another volume
+        # mounted at P inside it. A handle on P reaches that mount, a row at P, so MountLook.hidden() was False and the
+        # lock read the engine's lock through it (with --force, signalled the engine it named). Its parent is the
+        # cover, not the mount the volume's row is on, and it is not the volume: refused as hidden, before anything is
+        # read, and nothing is unmounted. With P.vault refused (a link) too. The table is the one `unshare -rm` showed
+        # (the volume 814 on 140, a cover 818 on 140 over P's parent, and 821 on 818 at P, reached): a FUSE file system
+        # cannot be mounted inside the gocryptfs cover here, as fusermount cannot reach it without allow_root.
+        prof, _ = self.encrypted_profile()
+        volume = self._row(prof, b"814", b"140").replace(b" 0:98 ", b" 0:112 ")
+        cover = b"818 140 0:113 / " + mount_field(prof.path.parent) + b" rw - tmpfs cover rw"
+        inside = b"821 818 0:114 / " + mount_field(prof.path) + b" rw - tmpfs inner rw"
+        rows = [volume, cover, inside]
+        box = storage.Container(prof.path)
+        link, moved = box.root, box.root.with_name(box.root.name + ".kept")
+        for refused in (False, True):
+            if refused:
+                link.rename(moved)
+                os.symlink(self.tmp / "nowhere", link)
+            try:
+                with (
+                    self.subTest(vault_folder_refused=refused),
+                    self._table(rows, reached=b"821") as table,
+                    mock.patch.object(profile.Profile, "running_pid", side_effect=AssertionError("read through the cover")),
+                ):
+                    with (
+                        mock.patch.object(storage.subprocess, "run", side_effect=AssertionError("nothing is unmounted")),
+                        self.assertRaises(profiles.OtherFileSystem) as ctx,
+                    ):
+                        profiles.lock(prof, force=True)
+                    self.assertEqual(ctx.exception.code, "storage-failed")
+                    self.assertIn("above", str(ctx.exception))
+                    self.assertEqual(table, rows)
+            finally:
+                if refused:
+                    link.unlink()
+                    moved.rename(link)
 
 
 if __name__ == "__main__":

@@ -383,13 +383,15 @@ def reached_mount_id(handle: int) -> bytes | None:
 
 class _MountRow(NamedTuple):
     """A row of the mount table at P: mount id, parent id, the root of the mount in its file system, type and source
-    (the source as the table writes it, neither unescaped nor decoded)."""
+    (the source as the table writes it, neither unescaped nor decoded), and the device of its file system
+    ("major:minor"), which a FUSE program cannot choose as it chooses its type and source (#1496)."""
 
     mount: bytes
     parent: bytes
     root: bytes
     kind: bytes
     source: bytes
+    dev: bytes = b""
 
 
 class MountLook(NamedTuple):
@@ -409,8 +411,20 @@ class MountLook(NamedTuple):
 
     def hidden(self) -> bool:
         """Whether something is mounted at P and a handle on P is known to reach a mount that is none of the rows
-        there: P's branch is covered by a file system mounted over a folder above it (#992)."""
-        return bool(self.rows) and self.reached is not None and not any(row.mount == self.reached for row in self.rows)
+        there: P's branch is covered by a file system mounted over a folder above it (#992). Or two rows at P that no
+        row there covers are on different parent mounts and are not one mount at two places (the same device, mount
+        root, type and source): one of them was mounted at P inside a file system mounted over a folder above P, which
+        hides the other, and a handle on P reaches the one inside (#1496). Which of the two is P's own is not in the
+        table, so either is refused. A peer of the volume, which a shared mount tree adds under a folder above P
+        bind-mounted over itself (#992 review), or its copy under a recursive bind of that folder, is the volume: one
+        mount, not hidden."""
+        if not self.rows:
+            return False
+        if self.reached is not None and not any(row.mount == self.reached for row in self.rows):
+            return True
+        covered = {row.parent for row in self.rows}
+        tops = [row for row in self.rows if row.mount not in covered]
+        return any(one.parent != other.parent and one[2:] != other[2:] for one in tops for other in tops)
 
 
 def _visible_row(rows: list[_MountRow]) -> _MountRow | None:
@@ -654,7 +668,7 @@ class Container:
             head, fields = before.split(b" "), after.split(b" ")
             if len(head) > 4 and len(fields) > 1:
                 if unescape_mount_field(head[4]) == str(target):
-                    rows.append(_MountRow(head[0], head[1], head[3], fields[0], fields[1]))
+                    rows.append(_MountRow(head[0], head[1], head[3], fields[0], fields[1], head[2]))
                 if head[0] == reached:
                     kind = fields[0]
         return MountLook(rows, reached, kind)
