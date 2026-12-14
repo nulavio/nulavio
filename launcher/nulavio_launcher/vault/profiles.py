@@ -439,7 +439,7 @@ class HiddenVolume(OtherFileSystem):
     read, and with --force signalled, the engine of whatever profile that file system has there, or run fusermount on
     it; it reads nothing, signals nothing and unmounts nothing. The watcher gets it only with P.vault refused, through
     _volume_visible_or_refuse(); otherwise it still follows the engine's lock by path. That, the lock --force of a
-    bare folder whose parent folder is covered, and a mount at P inside a cover are tracked in a follow-up issue."""
+    bare folder whose parent folder is covered, and a mount at P inside a cover are tracked in #1496."""
 
     def __init__(self, name: str, types: list[str]):
         storage.StorageError.__init__(
