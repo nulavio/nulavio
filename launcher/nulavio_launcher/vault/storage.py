@@ -1915,7 +1915,8 @@ def _undo(path: Path, staging: Path) -> None:
     P itself is removed before anything in P.vault is (#1190, _remove_profile_folder): an empty folder only.
 
     The mount table is read strictly, here and in the unmount (#991): one that cannot be read is "storage-failed",
-    before anything is unmounted or removed, never nothing at P. Read leniently, with a copy killed midway and its
+    never nothing at P. At the first look that is before anything is unmounted or removed; in the unmount's own looks
+    the volume may be unmounted by then, and nothing is removed. Read leniently, with a copy killed midway and its
     volume still at P, the undo skipped the unmount and refused the volume's files as a foreign folder at P
     ("staging-refused", which a lock request goes on past)."""
     container = Container(path)
