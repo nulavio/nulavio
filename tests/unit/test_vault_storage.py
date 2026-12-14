@@ -9861,7 +9861,8 @@ class UnreadableEngineLockTest(StorageCase):
         table that cannot be read at that look (ENOMEM) went through the branch for a lock that cannot be read, and
         after the grace period logged `vault.autolock-unreadable-lock` with ENOMEM, although the lock was never read.
         It is still waited as one (the watcher's own looks then read the table again, #1059), but logged as what it
-        is, `vault.autolock-mount-unreadable`, once per period; and the lock is not read."""
+        is, `vault.autolock-mount-unreadable`, once (with the watcher's own looks at the table, _MountTable); and the
+        lock is not read."""
         box = mock.Mock()
         enomem = OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
         box._look_at_mountpoint.side_effect = enomem

@@ -658,16 +658,17 @@ class _Engine:
     since #992, with P.vault refused or not (#1496): a volume hidden by a file system mounted over a folder above P, or
     a mount at P inside one, raises HiddenVolume, and nothing is read or unmounted. A mount table that cannot be read
     then is waited as a lock that cannot be read (the grace period, and the watcher's own looks after it, #1059), with
-    the lock not read, and logged as what it is, `vault.autolock-mount-unreadable`, once per period (#1496 review); a
-    link loop at P raises storage.UnresolvedFolder (#1109). With nothing mounted at P the lock is read as before: there
-    is no volume to follow or unmount, and the watcher signals nothing."""
+    the lock not read, and logged as what it is, `vault.autolock-mount-unreadable`, once with the watcher's own looks
+    at the table (`table`, _MountTable, #1496 review); a link loop at P raises storage.UnresolvedFolder (#1109). With
+    nothing mounted at P the lock is read as before: there is no volume to follow or unmount, and the watcher signals
+    nothing."""
 
-    def __init__(self, prof: profile.Profile, box: Container, *, grace: float):
+    def __init__(self, prof: profile.Profile, box: Container, *, grace: float, table: _MountTable | None = None):
         self.prof, self.box, self.grace = prof, box, grace
+        self.table = table if table is not None else _MountTable(prof, box)  # logs a table that cannot be read, once
         self.since: float | None = None  # the first look that could not read the lock, since the last live engine
         self.deferring = False  # the last answer was an engine only because the lock could not be read
         self.logged = False
-        self.table_logged = False  # `vault.autolock-mount-unreadable` logged in this period (#1496 review)
 
     def __call__(self) -> bool:
         self.deferring = False
@@ -675,11 +676,8 @@ class _Engine:
             look = self.box._look_at_mountpoint(strict_table=True)
         except OSError as exc:
             # The table, not the lock, could not be read (#1496 review): waited as a lock that cannot be read, and
-            # logged as what it is, once per period, as the watcher's own looks log it (_MountTable).
-            if not self.table_logged:
-                self.table_logged = True
-                log.event("vault.autolock-mount-unreadable", profile=self.prof.name,
-                          code=errno.errorcode.get(exc.errno or 0, "OSError"))  # fmt: skip
+            # logged as what it is, once, as the watcher's own looks log it (_MountTable).
+            self.table.unreadable(exc.errno)
             return self._unread(None)
         _refuse_hidden(self.prof, look)
         try:
@@ -689,7 +687,7 @@ class _Engine:
                 return False
             return self._unread(exc)
         if pid:
-            self.since, self.logged, self.table_logged = None, False, False
+            self.since, self.logged = None, False
             return True
         return False
 
@@ -1093,7 +1091,7 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
 
     deadline = time.monotonic() + grace
     seen = _LockSeen(prof.path)
-    engine = _Engine(prof, box, grace=min(AUTOLOCK_GRACE, grace))  # NaN: AUTOLOCK_GRACE
+    engine = _Engine(prof, box, grace=min(AUTOLOCK_GRACE, grace), table=table)  # NaN: AUTOLOCK_GRACE
     reason = "closed"
     try:
         # Only a lock read as a live engine ends this wait: one that cannot be read (a passing error, the engine not
