@@ -11803,13 +11803,22 @@ class VisibleVolumeTest(StorageCase):
         # #1494: the watcher's _Engine takes ENOTCONN through P as no engine at once when the profile's own volume is
         # alone at P (Container.volume_alone, #1043 review, round 3). That needed one row at P, so the volume and its
         # peer (a folder above P bind-mounted over itself on a shared mount tree, as above) read as not alone, and an
-        # engine's lock that could not be read held the volume one more grace period. volume_alone() goes by
-        # own_volume_refusal() now: the peers are the volume, whichever of them the lookup reaches. What it refuses
-        # still reads as not alone, and gets the grace period: the volume mounted more than once (with or without
-        # peers), hidden by a mount over a folder above P, or a handle on P whose mount could not be read.
+        # engine's lock that could not be read held the volume one more grace period. volume_alone() goes by the
+        # unlock's rule (_own_refusal) now, with every row at P the whole volume: the peers are the volume, whichever
+        # of them the lookup reaches. What it refuses still reads as not alone, and gets the grace period: the volume
+        # mounted more than once (with or without peers), hidden by a mount over a folder above P, or a handle on P
+        # whose mount could not be read. So does a
+        # volume of another encrypted folder over or under the profile's own (#1494's criterion, review): an unlock
+        # takes the own volume over another folder's for the open profile (#1438), but it is not alone at P, and an
+        # engine started on the folder's volume under it before the cover may still use it.
         prof, _ = self.encrypted_profile()
         peers = [self._row(prof, b"40", b"35"), self._row(prof, b"41", b"36")]
         stacked = [*peers, self._row(prof, b"42", b"40"), self._row(prof, b"43", b"41")]
+        elsewhere = self.tmp / "else where" / "cipher"
+        elsewhere.mkdir(parents=True)
+        foreign = self._row(prof, b"40", b"35").replace(mount_field(storage.Container(prof.path).cipher), mount_field(elsewhere))
+        own_over = [foreign, self._row(prof, b"41", b"40")]
+        foreign_over = [self._row(prof, b"40", b"35"), foreign.replace(b"40 35 ", b"41 40 ", 1)]
         notconn = OSError(errno.ENOTCONN, os.strerror(errno.ENOTCONN))
         cases = [
             ("the volume and its peer, the first reached", peers, b"40", True),
@@ -11817,6 +11826,8 @@ class VisibleVolumeTest(StorageCase):
             ("a stacked bind with its peer", stacked, b"42", False),
             ("the volume and its peer hidden by a mount above P", peers, b"99", False),
             ("the volume and its peer, the mount P reaches unknown", peers, None, False),
+            ("the volume over another folder's volume", own_over, b"41", False),
+            ("another folder's volume over the volume", foreign_over, b"41", False),
         ]
         for name, rows, reached, alone in cases:
             with self.subTest(name), self._table(rows, reached=reached) as table:
@@ -11826,6 +11837,8 @@ class VisibleVolumeTest(StorageCase):
                     engine = profiles._Engine(prof, box, grace=60.0)
                     self.assertEqual((bool(engine()), engine.deferring), (not alone, not alone))
                 self.assertEqual(table, rows)  # a look only: nothing was unmounted
+        with self._table(own_over, reached=b"41"):  # what an unlock takes for the open profile (#1438) is not alone
+            self.assertIsNone(profiles.container(prof).own_volume_refusal())
 
     def test_the_volume_under_a_peer_stacked_bind_or_a_later_mount_is_not_the_visible_volume(self):
         # What the peers above do not loosen. The whole volume bind-mounted over itself under a folder above P bound
