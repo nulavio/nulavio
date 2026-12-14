@@ -168,7 +168,9 @@ def _serve(session: Session, path: Path) -> socket.socket:
                 conn.settimeout(5)
                 try:
                     raw = conn.recv(CONTROL_LIMIT)
-                    reply = session.handle(json.loads(raw)) if raw else {"error": "bad-request"}
+                    # Only UTF-8, as unseal_json and link.Channel.recv (#1498): given bytes, json.loads would also
+                    # take a byte order mark, UTF-16 or UTF-32. A decode error is a ValueError (#1507).
+                    reply = session.handle(json.loads(raw.decode("utf-8"))) if raw else {"error": "bad-request"}
                 except (OSError, ValueError, TypeError, AttributeError):
                     reply = {"error": "bad-request"}
                 try:
@@ -197,7 +199,7 @@ def control(session_id: str, request: dict, timeout: float = 5.0) -> dict:
     except OSError:
         return {"session": session_id, "state": "gone"}
     try:
-        return json.loads(data)
+        return json.loads(data.decode("utf-8"))  # only UTF-8, as the request above (#1507)
     except ValueError:
         return {"error": "failed"}
 
