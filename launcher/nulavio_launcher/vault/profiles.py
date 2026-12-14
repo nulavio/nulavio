@@ -490,20 +490,20 @@ def _look_or_refuse(box: Container, prof: profile.Profile) -> storage.MountLook:
 
 def _bare_folder_or_refuse(box: Container, prof: profile.Profile) -> None:
     """With nothing mounted at P, before a lock reads the engine's lock on the bare folder (#1073): raise HiddenVolume
-    (`bare`) when P may be reached through a file system mounted over a folder above it (#1496). With no row at P
-    there is nothing to compare with the mount a handle on P reaches (#992), and a cover may be at any height above P,
-    chosen by whoever mounts it (#1496 review). So it goes by what that mount is, read from the table and a handle's
-    mount id and nothing through it (Container._look_at_mountpoint, at P and at P's parent): a FUSE file system
-    mounted by this user (storage.user_fuse()), which in the launcher's mount namespace is the only cover the user's
-    own processes can make without root (TB6), is refused when a handle on P reaches it or it is mounted at P's parent
-    folder (visible there or under another file system); so are a handle on P on another mount than a handle on P's
-    parent and a mount id that cannot be read for either. Any other file system P is on (one mounted at the profiles
-    folder itself, a FUSE one of root's) is P's own, as before. What it costs and what it does not see: a protected
-    profile whose folder is inside a FUSE file system of the user's is refused on this route too, and a cover made by
-    root or inside a user namespace the launcher runs in (tmpfs, a bind mount) is not told from the file system P is
-    on (residual-risks.md, R95). Nothing at P (gone) is a locked profile, as before; the table read strictly, as every
-    look of a lock (#1050). Something mounted at P since the lock's own look is refused as _look_or_refuse() would
-    refuse it."""
+    (`bare`) when P may be reached through a file system mounted over a folder above it (#1496). With no row at P there
+    is nothing to compare with the mount a handle on P reaches (#992), and a cover may be at any height above P, chosen
+    by whoever mounts it (#1496 review). So it goes by what that mount is, read from the table and a handle's mount id
+    and nothing through it (Container._look_at_mountpoint, at P and at P's parent): a FUSE file system mounted by this
+    user (storage.user_fuse()), in the launcher's mount namespace the usual cover the user's own processes can make
+    (TB6), is refused when a handle on P reaches it or it is mounted at P's parent folder (visible there or under
+    another file system); so are a handle on P on another mount than a handle on P's parent and a mount id that cannot
+    be read for either. Any other file system P is on (one mounted at the profiles folder itself, a FUSE one of root's)
+    is P's own, as before. What it costs and what it does not see: a protected profile whose folder is inside a FUSE
+    file system of the user's is refused on this route too, and a cover that is not FUSE (tmpfs, a bind mount: made by
+    root, through an fstab `user` entry or a setuid mount helper, or inside a user namespace the launcher runs in) is
+    not told from the file system P is on (residual-risks.md, R95). Nothing at P (gone) is a locked profile, as before;
+    the table read strictly, as every look of a lock (#1050). Something mounted at P since the lock's own look is
+    refused as _look_or_refuse() would refuse it."""
     try:
         held = os.open(box.mountpoint, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except (FileNotFoundError, NotADirectoryError):
@@ -656,7 +656,8 @@ class _Engine:
 
     Before every read of the engine's lock, which goes through P, the stack at P is looked at, as a lock request looks
     since #992, with P.vault refused or not (#1496): a volume hidden by a file system mounted over a folder above P, or
-    a mount at P inside one, raises HiddenVolume, and nothing is read or unmounted. A mount table that cannot be read
+    a mount at P inside one, raises HiddenVolume: the engine's lock is not read and nothing is unmounted (_container(),
+    which runs first, may have read through P, #1496 review). A mount table that cannot be read
     then is waited as a lock that cannot be read (the grace period, and the watcher's own looks after it, #1059), with
     the lock not read, and logged as what it is, `vault.autolock-mount-unreadable`, once with the watcher's own looks
     at the table (`table`, _MountTable, #1496 review); a link loop at P raises storage.UnresolvedFolder (#1109). With
@@ -1059,7 +1060,7 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
     is read again before each unmount attempt and the detach, so a refusal that starts while the watcher follows the
     engine gets that guard too (#1185). With P.vault refused or not, each read of the engine's lock first looks at
     the stack at P (_Engine, #1496): P reached through a file system mounted over a folder above it stops the watcher
-    ("other-file-system"), with nothing read or unmounted.
+    ("other-file-system"), with the engine's lock not read and nothing unmounted.
     Returns what happened, for the log.
     """
     _refuse_profile_link(prof)
@@ -1107,7 +1108,7 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
             time.sleep(poll)
     except OtherFileSystem:
         # P reached through a file system mounted over a folder above it, at a look before the engine's lock (_Engine,
-        # #1496): nothing read, nothing unmounted, and `vault.lock-other-mount` logged with the type, as above.
+        # #1496): the engine's lock not read, nothing unmounted, and `vault.lock-other-mount` logged with the type.
         return "other-file-system"
     finally:
         seen.close()

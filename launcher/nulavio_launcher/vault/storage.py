@@ -400,8 +400,9 @@ def user_fuse(kind: bytes | None, options: bytes) -> bool:
     """Whether a mount of the mount table, by its type and super options, is a FUSE file system mounted by this user
     (#1496 review): type `fuse`, `fuseblk` or `fuse.<subtype>`, with `user_id=<os.getuid()>` one of its super options,
     which the kernel writes from the uid that mounted it (fusermount's caller), not the FUSE program. In the
-    launcher's mount namespace it is the only file system the user's own processes can mount over a folder of theirs
-    without root (TB6): fusermount, setuid root, is what mounts it. `fuseblk` is the same FUSE mount on a block
+    launcher's mount namespace it is the usual file system the user's own processes can mount over a folder of theirs
+    (TB6), through fusermount; any other needs root, a mount the administrator allows the user (an fstab `user`
+    entry) or a setuid mount helper (residual-risks.md, R95). `fuseblk` is the same FUSE mount on a block
     device (ntfs-3g, say): mounted by root (udisks) it carries user_id=0 and is not the user's."""
     if kind is None or not (kind in (b"fuse", b"fuseblk") or kind.startswith(b"fuse.")):
         return False

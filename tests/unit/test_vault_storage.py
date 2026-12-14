@@ -12078,7 +12078,7 @@ class VisibleVolumeTest(StorageCase):
     def test_a_lock_of_a_bare_folder_goes_by_whether_the_mount_it_reaches_is_a_fuse_file_system_of_the_users(self):
         # #1496 review: with nothing at P, a FUSE file system mounted by the user (type fuse, fuseblk or fuse.*, its
         # super options naming the user's own uid) that a handle on P reaches, or one at P's parent folder, is refused,
-        # at any height: in the launcher's mount namespace it is the only cover the user's processes can make over a
+        # at any height: in the launcher's mount namespace it is the usual cover the user's processes can make over a
         # folder of theirs (TB6). Any other file system there, one mounted at the profiles folder itself (a disk of
         # its own) or a FUSE one mounted by root, is the file system P is on: the lock reads the engine's lock as
         # before, and with no engine the profile is locked.
@@ -12093,7 +12093,6 @@ class VisibleVolumeTest(StorageCase):
         cases = [
             ("ext4 at the profiles folder", [row(b"60", parent, b"ext4", b"rw")], b"60", False),
             ("tmpfs at the profiles folder", [row(b"60", parent, b"tmpfs", b"rw,mode=700")], b"60", False),
-            ("a FUSE file system of root's", [row(b"60", parent, b"fuseblk", b"rw,user_id=0,group_id=0")], b"60", False),
             ("the user's FUSE at the profiles folder", [row(b"60", parent, b"fuse.sshfs", user)], b"60", True),
             ("the user's FUSE higher up", [row(b"61", higher, b"fuse.gocryptfs", user)], b"61", True),
             ("the user's plain fuse higher up", [row(b"61", higher, b"fuse", user)], b"61", True),
@@ -12105,9 +12104,11 @@ class VisibleVolumeTest(StorageCase):
                 True,
             ),
         ]
-        if os.getuid() != 0:
-            # user_id is a whole option: a uid that merely starts or ends with the user's is someone else's
-            cases.append(("another uid", [row(b"61", higher, b"fuse.sshfs", b"rw,user_id=" + uid + b"0")], b"61", False))
+        # user_id is a whole option: a uid that merely starts with the user's is someone else's
+        cases.append(("another uid", [row(b"61", higher, b"fuse.sshfs", b"rw,user_id=" + uid + b"0")], b"61", False))
+        if os.getuid() != 0:  # run as root, root's FUSE mount is the user's
+            root = b"rw,user_id=0,group_id=0"
+            cases.append(("a FUSE file system of root's", [row(b"60", parent, b"fuseblk", root)], b"60", False))
         for name, rows, reached, refused in cases:
             with (
                 self.subTest(name),
