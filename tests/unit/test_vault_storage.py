@@ -7861,6 +7861,71 @@ class InterruptedMigrationTest(StorageCase):
                 self.assertTrue(os.path.lexists(staging))
                 staging.unlink()
 
+    def test_a_file_system_mounted_inside_the_staged_folder_is_named_with_what_to_unmount(self):
+        # #991 review: a mount point below P.plaintext-migrating is refused as "storage-failed" (it may be the
+        # protection's own folder, whose rename moved the mount along), and `nulavio run` and `nulavio vault status`
+        # said only that code's words, "could not be opened or checked", which named neither the entry nor what to do:
+        # the profile stayed refused at every use. They name the entry now, in one line, say to unmount that file
+        # system and move nothing, and, for whoever did not mount it or does not know, to move nothing and see the
+        # docs. The code stays "storage-failed", in the helper's answer too; the listing's JSON names the entry beside
+        # it. A folder whose mounts cannot be checked keeps the code's own words: nothing is known to unmount there.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof = profile.create("below")
+        staging = self.staging(prof.path)
+        (staging / "sub").mkdir(parents=True)
+        (staging / "sub" / "kept.txt").write_text(MARKER)
+        row = b"36 35 0:99 / " + mount_field(staging / "sub") + b" rw,nosuid - fuse.sshfs host:/home rw"
+        quoted = profile.shell_quoted(staging)
+        said = vault_cli.staging_refused(staging, storage.MOUNTED_INSIDE, "storage-failed")
+        self.assertNotIn("\n", said)
+        self.assertTrue(said.startswith(f"nothing was deleted: {quoted} has a file system mounted at a folder inside it"))
+        self.assertIn("If you mounted that file system there, unmount it, move nothing, and try again.", said)
+        self.assertIn('If you did not, or you do not know, move nothing and see "An interrupted protection"', said)
+        self.assertNotIn("move it away", said)
+        self.assertNotIn("nothing was changed", said)
+
+        with self._row_added(row):
+            stderr = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, self.fake_engine()),
+                mock.patch.object(launcher_cli, "_run", return_value=0) as run,
+                contextlib.redirect_stderr(stderr),
+            ):
+                code = launcher_cli.main(["run", "--profile", "below"])
+            self.assertEqual((code, run.call_count), (1, 0))
+            self.assertEqual(stderr.getvalue(), f"nulavio: {said}\n")
+
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = vault_cli.cmd(argparse.Namespace(vault_cmd="status", name="below", path=None, json=False))
+            self.assertEqual((code, stderr.getvalue()), (1, f"nulavio: {said}\n"))
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=False))
+            self.assertEqual(code, 1)
+            self.assertIn(f"{'below':16} {said}\n", out.getvalue())
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=True))
+            item = next(i for i in json.loads(out.getvalue()) if i["profile"] == "below")
+            expected = {"profile": "below", "error": "storage-failed", "entry": str(staging), "what": storage.MOUNTED_INSIDE}
+            self.assertEqual(item, expected)
+
+            out = io.StringIO()
+            request = io.StringIO(json.dumps({"op": "status", "path": str(prof.path)}))
+            with mock.patch.object(sys, "stdin", request), contextlib.redirect_stdout(out):
+                vault_cli._api(argparse.Namespace())
+            self.assertEqual(json.loads(out.getvalue()), {"error": "storage-failed"})
+        self.assertEqual((staging / "sub" / "kept.txt").read_text(), MARKER)
+        self.assertEqual(sorted(os.listdir(staging)), ["sub"])
+
+        unchecked = storage.UnsafeStaging("a folder whose mounts cannot be checked (OSError)", staging, known=False)
+        self.assertFalse(vault_cli.names_entry(unchecked))
+        self.assertEqual(vault_cli.refusal(unchecked, "fallback"), vault_cli.MESSAGES["storage-failed"])
+
     @unittest.skipUnless(sys.getfilesystemencoding() == "utf-8", "only a UTF-8 file system encoding gives a lone surrogate")
     def test_the_listings_json_names_an_entry_under_a_path_that_is_not_utf8_as_text(self):
         # #1121 review, round 3: with a byte that is not UTF-8 in NULAVIO_HOME, the entry came into the JSON listing as

@@ -136,6 +136,11 @@ class UnsafeStaging(StorageError):
         self.what = what
 
 
+# What a folder at P.plaintext-migrating with a file system mounted at a folder inside it is said to be (#991):
+# "storage-failed", and vault.cli names the entry with words of their own, which say what to unmount.
+MOUNTED_INSIDE = "a folder with a file system mounted inside it"
+
+
 def _staged_folder(staging: Path) -> bool:
     """Whether a protection's staged files are at `staging` (#1032): False when nothing is there, True for a real
     folder of this user's; UnsafeStaging for anything else. Read with lstat, so a link is seen as one, a link that leads
@@ -161,7 +166,8 @@ def _staged_folder(staging: Path) -> bool:
     # A mount point below it (the user's bind mount at P.plaintext-migrating/sub) is read from the same field, by path
     # components (#991): the rename that stages the folder moves one with it, so it may be the protection's own folder,
     # but the "finished" branch deleted the files on that mount and the undo moved it to P. "storage-failed", as a
-    # folder whose mounts cannot be checked is: unmounted by the user, the folder is settled at the next use.
+    # folder whose mounts cannot be checked is: unmounted by the user, the folder is settled at the next use, which the
+    # command line's words for it say (MOUNTED_INSIDE, #991 review).
     try:
         where = staging.parent.resolve() / staging.name
         mounts = mounted_paths(strict=True)
@@ -177,7 +183,7 @@ def _staged_folder(staging: Path) -> bool:
     if mounted is not False:
         raise UnsafeStaging(f"a folder whose mounts cannot be checked ({type(mounted).__name__})", staging, known=False)
     if inside:
-        raise UnsafeStaging("a folder with a file system mounted inside it", staging, known=False)
+        raise UnsafeStaging(MOUNTED_INSIDE, staging, known=False)
     return True
 
 
