@@ -94,7 +94,9 @@ def seal_json(key: bytes | bytearray, obj: dict, ad: bytes) -> dict:
 def unseal_json(key: bytes | bytearray, box: dict, ad: bytes) -> dict:
     plain = unseal(key, box, ad)
     try:
-        return json.loads(bytes(plain))
+        # Decoded as UTF-8 first, the only encoding Json.java reads: given bytes, json.loads() would also take UTF-16,
+        # UTF-32 and a byte order mark, which the phone refuses; given a str, it refuses a byte order mark (#1498).
+        return json.loads(bytes(plain).decode("utf-8"))
     except ValueError:
         raise ProtocolError("bad-message") from None
     finally:
@@ -182,7 +184,9 @@ def open_status(key: bytes | bytearray, message: dict, kind: str, ad: bytes) -> 
         body = unseal_json(key, message["box"], ad)
     except ProtocolError:
         raise ProtocolError("bad-status") from None
-    if canonical(body) != canonical(status_body(kind)):  # bytes, as Nv1.java: `true` or `1.0` is not the version
+    # The values read from the JSON, compared in canonical form, as Nv1.java compares the parsed map: neither side
+    # compares the opened bytes, and `true` or `1.0` is not the version.
+    if canonical(body) != canonical(status_body(kind)):
         raise ProtocolError("bad-status")
 
 
