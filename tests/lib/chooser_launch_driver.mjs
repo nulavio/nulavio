@@ -17,7 +17,13 @@ import { makeCmdlineStreamStandIns } from "./cmdline_stream_standin.mjs";
 // mount table is read. filler: how many bytes of other mounts come before the profile's in the mount table. at: the
 // file system types mounted at the profile's folder, in the table's order (the last one is the one seen there); null for
 // a gocryptfs volume while the profile's files read as unlocked, and nothing otherwise. A type alone is served from the
-// profile's own P.vault/cipher; [type, source] names its source (another encrypted folder's, #1455). realPaths: a path
+// profile's own P.vault/cipher; [type, source] names its source (another encrypted folder's, #1455), and [type, source,
+// root] the folder of its file system it serves (a bind mount of one of the volume's folders, #1495; a null source is
+// the profile's own). Each row at P is mounted over the one before it, or, with peers, each on a mount of its own (a
+// folder above P bind-mounted over itself on a shared mount tree). above: a file system mounted over the profile's
+// parent folder, which hides P. reached: the id of the mount a handle on P is on, as /proc/self/fdinfo gives it (by
+// default the last row at P, or the parent's mount with none; "above" for the one over the parent folder; null for an
+// fdinfo with no mnt_id); noHandle: open(2) fails. realPaths: a path
 // -> where it leads with its links followed (nsIFile's normalize), for a profile whose parent folder is a link; the
 // mount table names the profile's folder there. twin: the types mounted at the
 // profile's path with its U+FFFD written as the byte 0xFF, which is not UTF-8 (another folder). unreadable: the mount
@@ -43,6 +49,13 @@ const state = {
   realPaths: new Map(),
   twin: [],
   unreadable: false,
+  above: false,
+  peers: false,
+  reached: undefined,
+  noHandle: false,
+  handles: [],
+  fds: new Set(),
+  events: [],
   unlock: null,
   reopen: null,
   reopened: [],
@@ -232,6 +245,7 @@ const modules = {
   "resource://gre/modules/ctypes.sys.mjs": {
     ctypes: {
       default_abi: "default_abi",
+      int: "int",
       ssize_t: "ssize_t",
       size_t: "size_t",
       char: { ptr: "char.ptr" },
@@ -241,6 +255,26 @@ const modules = {
         }
         return {
           declare(symbol, ...types) {
+            // open(2) and close(2), as the chooser declares them (#1495): a handle on P, its path and flags kept, and
+            // every one let go again (fds: those still open).
+            if (symbol === "open" && types.join() === "default_abi,int,char.ptr,int,int") {
+              return (path, flags, mode) => {
+                state.events.push("open");
+                state.handles.push({ path, flags, mode });
+                if (state.noHandle) {
+                  return -1;
+                }
+                const fd = 100 + state.handles.length;
+                state.fds.add(fd);
+                return fd;
+              };
+            }
+            if (symbol === "close" && types.join() === "default_abi,int,int") {
+              return fd => {
+                state.events.push("close");
+                return state.fds.delete(fd) ? 0 : -1;
+              };
+            }
             if (symbol !== "readlink" || types.join() !== "default_abi,ssize_t,char.ptr,char.ptr,size_t") {
               throw new Error(`no stand-in for ${symbol}(${types})`);
             }
@@ -368,32 +402,64 @@ async function procFile(path, maxBytes) {
 }
 // The root file system, a local one: the engine's lock reader looks at another profile's folder there (#1086).
 const ROOT_MOUNT = "22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n";
+const ABOVE = 80; // the id of a file system mounted over the profile's parent folder (above)
+/** The file system types mounted at the profile's folder (state.at), a gocryptfs volume while it reads as unlocked. */
+const mountsAtP = () => state.at ?? (state.lock === "unlocked" ? ["fuse.gocryptfs"] : []);
+/** The id of the mount a handle on P is on (state.reached), as a lookup of P reaches it, or null when not given. */
+function reachedMount() {
+  if (state.reached !== undefined) {
+    return state.reached === "above" ? String(ABOVE) : state.reached;
+  }
+  if (state.above) {
+    return String(ABOVE);
+  }
+  const at = mountsAtP();
+  return String(at.length ? 36 + at.length - 1 : 22);
+}
 globalThis.IOUtils = {
   exists: async path => state.files.has(path),
   // The mount table, as bytes: a volume at the profile's folder while its state is "unlocked", after `filler` bytes of
   // other mounts; /proc/uptime, /proc/<pid>/stat and /proc/<pid>/cmdline otherwise (procFile). /proc's files stat as
   // empty, as in the engine: read without maxBytes, nothing comes back (#1080); with it, up to that many bytes.
   read: async (path, { maxBytes } = {}) => {
+    const fd = /^\/proc\/self\/fdinfo\/(\d+)$/.exec(path)?.[1];
+    if (fd) {
+      // The mount a handle on P is on (#1495), as the kernel writes a handle's fdinfo.
+      state.events.push("fdinfo");
+      if (!state.fds.has(Number(fd))) {
+        throw new Error(`no such file: ${path}`);
+      }
+      const reached = reachedMount();
+      const text = `pos:\t0\nflags:\t012000000\n${reached === null ? "" : `mnt_id:\t${reached}\n`}ino:\t2\n`;
+      return new TextEncoder().encode(text).slice(0, maxBytes ?? 0);
+    }
     if (path !== "/proc/self/mountinfo") {
       return procFile(path, maxBytes);
     }
+    state.events.push("table");
     state.tables += 1;
     if (state.unreadable) {
       throw new Error("Could not open the file at /proc/self/mountinfo"); // as the engine's rejection, with no flag
     }
     const line = "37 25 0:41 / /mnt/other rw - tmpfs tmpfs rw\n";
     const other = line.repeat(Math.ceil(state.filler / line.length));
-    const at = state.at ?? (state.lock === "unlocked" ? ["fuse.gocryptfs"] : []);
+    const at = mountsAtP();
     // The mount point and the source escaped as the kernel writes them (show_path, mangle: a space, tab, newline or
     // backslash as \ooo). The mount point is the profile's folder with its links followed, as the kernel has it.
     const escape = name => name.replace(/[ \t\n\\]/g, c => `\\${c.charCodeAt(0).toString(8).padStart(3, "0")}`);
     const point = escape(state.realPaths.get(profile.path) ?? profile.path);
     // A gocryptfs volume is served from the profile's own P.vault/cipher unless the case names another source.
     const served = kind => (Array.isArray(kind) ? kind : [kind, kind === "fuse.gocryptfs" ? `${profile.path}.vault/cipher` : "/x"]);
+    const own = `${profile.path}.vault/cipher`;
+    const parent = (from, i) => (state.peers ? 25 + i : i ? from - 1 + i : 25);
     const rows = (kinds, from) =>
-      kinds.map(served).map(([kind, source], i) => `${from + i} ${i ? from - 1 + i : 25} 0:${from + 4 + i} / ${point} rw - ${kind} ${escape(source)} rw\n`);
+      kinds
+        .map(served)
+        .map(([kind, source, root = "/"], i) => `${from + i} ${parent(from, i)} 0:${from + 4 + i} ${root} ${point} rw - ${kind} ${escape(source ?? own)} rw\n`);
     const twin = rows(state.twin, 60).flatMap(row => row.split("\uFFFD").flatMap((part, i) => [...(i ? [0xff] : []), ...new TextEncoder().encode(part)]));
-    const head = new TextEncoder().encode(ROOT_MOUNT + other + rows(at, 36).join(""));
+    // A file system mounted over the profile's parent folder after the volume: its row comes last.
+    const cover = state.above ? `${ABOVE} 22 0:90 / ${escape(PathUtils.parent(state.realPaths.get(profile.path) ?? profile.path))} rw - tmpfs tmpfs rw\n` : "";
+    const head = new TextEncoder().encode(ROOT_MOUNT + other + rows(at, 36).join("") + cover);
     const table = new Uint8Array(head.length + twin.length);
     table.set(head);
     table.set(twin, head.length);
@@ -531,12 +597,20 @@ const staging = () => `${profile.path}.plaintext-migrating`;
 /** The cards of a group whose one profile is this one (lockStates), and what the chooser says of its checkbox. */
 async function cards({ lock = "plain", filler = 0, at = null, unreadable = false } = {}) {
   Object.assign(state, { driven: false, lock, reads: 0, tables: 0, helper: [], dialogs: [], formatted: [], logged: [], settle: null, onRead: null, filler, at, twin: [], unreadable });
+  Object.assign(state, { above: false, peers: false, reached: undefined, noHandle: false, handles: [], fds: new Set(), events: [] });
   state.realPaths = new Map();
   profile.path = PATH;
   state.files = new Map();
   state.targets = new Map();
   const states = await lockStates([profile]);
-  return { states: Object.fromEntries(states), mustChoose: mustChoose([profile], states), reads: state.reads, tables: state.tables, logged: state.logged };
+  return {
+    states: Object.fromEntries(states),
+    mustChoose: mustChoose([profile], states),
+    reads: state.reads,
+    tables: state.tables,
+    logged: state.logged,
+    leaked: state.fds.size,
+  };
 }
 
 // What can hold the PID the profile's lock names (#1052). age: how long ago it started, in ms (the lock was made
@@ -571,6 +645,8 @@ const SURROGATE_PATH = "/home/me/a\ud800b\udc80c\udfff\udbffd/other";
 const LINK_TO_PATH = "/home/me/work-profile"; // a link to the profile's folder
 // #1455: a gocryptfs volume of another encrypted folder, its source as the mount table has it.
 const FOREIGN_VOLUME = ["fuse.gocryptfs", "/home/me/Private.vault/cipher"];
+// #1495: a bind mount of one of the profile's own volume's folders: its type and source, the folder as its root.
+const FOLDER_BIND = ["fuse.gocryptfs", null, "/Default"];
 // A profile under a parent folder that is a link (/home/me/profiles -> /data/profiles).
 const LINKED_PARENT = {
   path: "/home/me/profiles/other",
@@ -707,10 +783,15 @@ async function launch({
   startup = false,
   holdFails = null,
   noTools = false,
+  above = false,
+  peers = false,
+  reached = undefined,
+  noHandle = false,
 } = {}) {
   Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], described: [], formatted: [], logged: [], settle, onRead, lockTimeFails, filler, at, twin, unreadable });
   Object.assign(state, { unlock, reopen, reopened: [], tables: 0, beneath: [], leftOpen: [], holds: 0, holdFails, noTools });
   Object.assign(state, { realPaths: new Map(realPaths) });
+  Object.assign(state, { above, peers, reached, noHandle, handles: [], fds: new Set(), events: [] });
   profile.path = path;
   state.files = new Map(staged ? [[staging(), staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
@@ -775,6 +856,9 @@ async function launch({
     leftOpen: state.leftOpen,
     reopened: state.reopened,
     tables: state.tables,
+    handles: state.handles,
+    leaked: state.fds.size,
+    events: state.events,
   };
 }
 
@@ -905,9 +989,24 @@ const cases = {
   unlocked_foreign: () => launch({ lock: "unlocked", at: ["fuse.sshfs"] }),
   unlocked_foreign_over_volume: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", "fuse.sshfs"] }),
   unlocked_foreign_under_volume: () => launch({ lock: "unlocked", at: ["fuse.sshfs", "fuse.gocryptfs"] }),
-  // Two gocryptfs volumes at the folder, one over the other: open, as the launcher's mount_kinds and `status` have it
-  // (#1096 review, round 3). Only the helper's undo of an interrupted protection asks for one volume alone.
-  unlocked_two_volumes: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", "fuse.gocryptfs"] }),
+  // #1495: the profile's own volume bind-mounted over itself at its folder (two rows of the whole volume, one over
+  // the other): covered, as the launcher reads it since #992, so not the open profile: not started, not handed to the
+  // helper. So too a bind mount of one of the volume's folders, alone at P or over the volume, and the volume whose
+  // row is at P while a file system mounted over the profile's parent folder hides it (a lookup of P reaches that).
+  unlocked_volume_over_itself: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", "fuse.gocryptfs"] }),
+  unlocked_folder_bind: () => launch({ lock: "unlocked", at: [FOLDER_BIND] }),
+  unlocked_folder_bind_over_volume: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", FOLDER_BIND] }),
+  unlocked_hidden_above: () => launch({ lock: "unlocked", above: true }),
+  cards_volume_over_itself: () => cards({ lock: "unlocked", at: ["fuse.gocryptfs", "fuse.gocryptfs"] }),
+  // A handle on P that reached a row there that another row covers (covered after the handle was taken), one whose
+  // mount cannot be read (no mnt_id) and one that cannot be taken: none is the volume.
+  unlocked_reached_covered: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", "fuse.gocryptfs"], reached: "36" }),
+  unlocked_reach_unread: () => launch({ lock: "unlocked", reached: null }),
+  unlocked_no_handle: () => launch({ lock: "unlocked", noHandle: true }),
+  // Two peers of the volume at P, each on a mount of its own (a folder above P bind-mounted over itself on a shared
+  // mount tree): neither is under the other, and the one a lookup of P reaches is open, even when it is not the
+  // table's last row, as the launcher's _reached_row() reads it.
+  unlocked_volume_peers: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", "fuse.gocryptfs"], peers: true, reached: "36" }),
   // #1455: a volume of another encrypted folder at the profile's folder, with a copy of the volume's record in it: alone,
   // over the profile's own volume (seen there) or under it (the profile's own seen there). As the launcher's
   // own_volume_refusal (#801) and mount_kinds (#1438): only the volume seen at P, served from P.vault/cipher, is open.
