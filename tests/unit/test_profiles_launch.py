@@ -32,6 +32,8 @@ from node_tool import requires_node  # noqa: E402
 MODULE = ROOT / "browser" / "shell" / "modules" / "NulavioProfiles.sys.mjs"
 ENGINE_LOCK = ROOT / "browser" / "shell" / "modules" / "NulavioEngineLock.sys.mjs"
 CHOOSER = ROOT / "browser" / "shell" / "chooser" / "chooser.mjs"
+# The mount table layouts at a profile's folder that the chooser and the launcher are both checked against (#1513).
+MOUNT_LAYOUTS = ROOT / "tests" / "lib" / "mount_layouts.json"
 AGENT_NETWORK = ROOT / "browser" / "shell" / "modules" / "NulavioAgentNetwork.sys.mjs"
 ROUTER = ROOT / "browser" / "shell" / "modules" / "NulavioRouter.sys.mjs"
 # The flag NulavioRouting.handleCommandLine takes as "sent by routing or by an explicit choice: open here".
@@ -1016,6 +1018,34 @@ class ChooserLaunchTest(unittest.TestCase):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["answer"], case["helper"], case["dialogs"], case["logged"]), (True, [], [], []), case)
+
+    def test_the_chooser_reads_every_shared_mount_layout_as_the_launcher_does(self):
+        """#1513: the chooser's mounted() is a port of the launcher's #992 rule (#1495), and each side had fixtures of
+        its own, so a change to one could pass its own tests while the other kept the old reading. Every layout of
+        tests/lib/mount_layouts.json, which test_vault_storage.py checks own_volume_refusal() against too, is read here
+        as the cards read it for a profile whose files read as unlocked: open is unlocked, "not open" locked, and
+        refused (mounted() threw) a protected profile without a lock."""
+        layouts = json.loads(MOUNT_LAYOUTS.read_text(encoding="utf-8"))["layouts"]
+        self.assertGreater(len(layouts), 0)
+        self.assertEqual(sorted(self.cases["layouts"]), sorted(layout["name"] for layout in layouts))  # none dropped
+        cards = {
+            "open": {"protected": True, "locked": False, "label": None},
+            "not open": {"protected": True, "locked": True, "label": "nulavio-chooser-locked"},
+            "refused": {"protected": True, "locked": None, "label": None},
+        }
+        for layout in layouts:
+            verdict = layout.get("differs", {}).get("chooser", layout["verdict"])
+            with self.subTest(layout["name"], verdict=verdict):
+                self.assertIn(verdict, cards)
+                case = self.cases["layouts"][layout["name"]]
+                self.assertEqual(case["states"], {"other": cards[verdict]}, case)
+                self.assertEqual(case["reads"], 1, case)
+                self.assertEqual(case["leaked"], 0, case)
+                if verdict == "refused":
+                    self.assertIsNotNone(case["reason"], case)  # mounted() itself refused it
+                    self.assertEqual(case["logged"], ["Nulavio chooser: lock state Error: its folder could not be checked"], case)
+                else:
+                    self.assertEqual((case["reason"], case["logged"]), (None, []), case)
 
     def test_a_folder_whose_name_has_a_space_is_found_and_settled_where_it_is(self):
         """#1096 review, round 3: the mount table escapes a space in a mount point (\\040); the driver wrote it raw, and
