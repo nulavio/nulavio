@@ -20,12 +20,15 @@ from nulavio_launcher.vault.core import b64e, canonical
 from nulavio_launcher.vault.phone import (
     nkdf,
     pairing_commitment,
+    pairing_status_key,
     pairing_transcript,
     phone_id_for,
     phone_kek,
     response_key,
     sas_digits,
+    status_body,
     transcript,
+    unlock_status_key,
 )
 
 
@@ -117,7 +120,30 @@ def build() -> dict:
             "out": b64e(phone_kek(shared, "prof-1", "env-1", "phone-1", other, sign_pk)),
         },
         "response_key": {"shared": b64e(shared), "request_hash": b64e(pattern(9)), "out": b64e(response_key(shared, pattern(9)))},
+        # #649: the keys of the last lines, and the sealed "paired" and "ok" under them (a fixed nonce here only). The
+        # QR secret is the fixed bytes 00…1f, like the other keys here; each box is under the "out" above it in order.
+        "pairing_status_key": {
+            "secret": b64e(key),
+            "shared": b64e(shared),
+            "t": b64e(t),
+            "out": b64e(pairing_status_key(key, shared, t)),
+        },
+        "unlock_status_key": {
+            "shared": b64e(shared),
+            "request_hash": b64e(pattern(9)),
+            "out": b64e(unlock_status_key(shared, pattern(9))),
+        },
+        "status_boxes": [
+            status_box(pairing_status_key(key, shared, t), "paired", "invite-1", nonce),
+            status_box(unlock_status_key(shared, pattern(9)), "ok", "req-1", nonce),
+        ],
     }
+
+
+def status_box(key: bytes | bytearray, kind: str, ad: str, nonce: bytes) -> dict:
+    """A last line as the desktop sends it (phone.seal_status), with a fixed nonce so that it is the same each run."""
+    ciphertext = sodium.aead_encrypt(key, nonce, canonical(status_body(kind)), ad.encode())
+    return {"ad": ad, "message": {**status_body(kind), "box": {"n": b64e(nonce), "c": b64e(ciphertext)}}}
 
 
 if __name__ == "__main__":

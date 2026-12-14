@@ -339,7 +339,8 @@ class PhoneSessionTest(unittest.TestCase):
         # when the desktop's thread has ended (failed in CI, runs 42867466404 and 42871213425).
         phone.join(20)
         self.assertEqual(session.status(), {"session": session.id, "kind": "pair", "state": "paired", "phone": "Pixel de teste"})
-        self.assertEqual(self.phone.result, {"t": "paired"})
+        self.assertEqual(self.phone.outcome, "paired")  # the sealed last line opened on the phone (#649)
+        self.assertEqual((self.phone.result["t"], self.phone.result["v"]), ("paired", 1))
 
     def phone_methods(self) -> list[str]:
         return [m["method"] for m in profiles.status(self.prof)["methods"] if m["method"] == "phone"]
@@ -356,8 +357,33 @@ class PhoneSessionTest(unittest.TestCase):
         thread.join(20)
         phone.join(20)
         self.assertEqual(session.state, "unlocked")
-        self.assertEqual(self.phone.result, {"t": "ok"})
+        self.assertEqual(self.phone.outcome, "unlocked")  # the sealed last line opened on the phone (#649)
+        self.assertEqual((self.phone.result["t"], self.phone.result["v"]), ("ok", 1))
         self.assertTrue(profiles.container(self.prof).mounted())
+        profiles.lock(self.prof)
+
+    def test_01c_a_bare_last_line_leaves_the_phone_unpaired_and_without_a_success(self):
+        """#649: a desktop (or whoever writes on the connection) that ends with the bare line of before."""
+        with mock.patch.object(phone_session.Pairing, "paired_message", lambda _self: {"t": "paired"}):
+            session, first, thread = self.start("pair", {"current": PASSWORD})
+            phone = self.phone.pair(first["qr"])
+            self.assertEqual(self.wait_state(session, "waiting-for-you", "failed"), "waiting-for-you")
+            session.handle({"action": "confirm", "match": True})
+            thread.join(20)
+            phone.join(20)
+        self.assertEqual(session.state, "paired")  # the computer saved the phone; the phone did not take it
+        self.assertEqual((self.phone.result, self.phone.outcome, self.phone.error),
+                         ({"t": "paired"}, None, "unsupported-version"))  # fmt: skip
+        self.assertEqual(self.phone.phone.desktops, {})
+
+        self.pair()  # a pairing the phone took, then an unlock that ends with a bare "ok"
+        with mock.patch.object(phone_session.PhoneUnlock, "unlocked_message", lambda _self, _req: {"t": "ok"}):
+            session, first, thread = self.start("unlock", {"autolock": False})
+            phone = self.phone.unlock(first["qr"])
+            thread.join(20)
+            phone.join(20)
+        self.assertEqual(session.state, "unlocked")
+        self.assertEqual((self.phone.result, self.phone.outcome, self.phone.error), ({"t": "ok"}, None, "unsupported-version"))
         profiles.lock(self.prof)
 
     def test_01a_an_unlock_whose_lock_watcher_cannot_start_is_locked_again(self):
@@ -708,7 +734,7 @@ class PhoneSessionTest(unittest.TestCase):
         second_thread.join(20)
         phone.join(20)
         self.assertEqual(second_session.state, "unlocked")
-        self.assertEqual(self.phone.result, {"t": "ok"})
+        self.assertEqual(self.phone.outcome, "unlocked")
         self.assertTrue(profiles.container(self.prof).mounted())
         profiles.lock(self.prof)
 
@@ -1056,7 +1082,7 @@ class PhoneApiTest(unittest.TestCase):
         phone = linked.unlock(second["qr"])
         self.assertEqual(self.wait_status(second["session"], "unlocked", "failed", "unreachable")["state"], "unlocked")
         phone.join(20)
-        self.assertEqual(linked.result, {"t": "ok"})
+        self.assertEqual(linked.outcome, "unlocked")
         self.assertTrue(profiles.container(prof).mounted())
         profiles.lock(prof)
 

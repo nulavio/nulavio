@@ -403,7 +403,7 @@ def pair(session: Session, request: dict, emit, resolver: link.Resolver = link.a
             add_phone(vault, phone)
             vault.save()
             unrecorded = _record(record)  # saved: the phone is paired, recorded or not
-        _send_quietly(channel, {"t": "paired"})
+        _send_quietly(channel, pairing.paired_message())  # sealed: the phone records the pairing only then (#649)
         session.set("paired", phone_name=phone.name, warning="not-recorded" if unrecorded else None)
         log_event("vault.phone.paired", profile=prof.name)
     except (VaultError, link.LinkError) as exc:
@@ -492,7 +492,8 @@ def unlock(session: Session, request: dict, emit, resolver: link.Resolver = link
                         outcome = "cancelled"
                         _send_quietly(channel, {"t": "error", "code": "cancelled"})
                     else:
-                        _send_quietly(channel, {"t": "ok"})
+                        # Sealed under this request's key: the phone says "unlocked" only for this line (#649).
+                        _send_quietly(channel, coordinator.phone.unlocked_message(req_id))
                 elif state in (State.WAITING_FOR_PHONE, State.WAITING_FOR_BIOMETRIC):
                     _send_quietly(channel, {"t": "error", "code": "bad-signature"})  # not the paired phone: keep waiting
                     session.set("waiting-for-phone")
@@ -509,6 +510,8 @@ def unlock(session: Session, request: dict, emit, resolver: link.Resolver = link
     except Exception:
         vault.lock()
         raise
+    finally:
+        coordinator.phone.forget_status()  # a last line that was not sent: its key goes too
     if outcome == "cancelled" and coordinator.state is State.UNLOCKED:  # approved, then cancelled before the mount
         session.set("cancelled")
         vault.lock()

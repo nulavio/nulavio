@@ -740,6 +740,126 @@ class SubstitutedPairingTest(VaultTestCase):
         self.assertEqual(ctx.exception.code, "bad-signature")
 
 
+# #649: the last line of a pairing ("paired") or of an unlock ("ok") was bare, so whoever could write it made the
+# phone record a pairing the user refused on the computer, or say "unlocked" after a failed mount. It is now sealed
+# under a key of the session, bound to its transcript (or request) and to the outcome, and versioned.
+class FinalStatusTest(VaultTestCase):
+    def confirmed(self) -> tuple[Pairing, ReferencePhone]:
+        pairing = Pairing(self.identity, "Test desktop", clock=self.clock)
+        phone = ReferencePhone("Phone", self.clock)
+        phone.on_accept(pairing.on_hello(phone.scan(pairing.invite())))
+        pairing.complete(phone.confirm(), user_confirmed_sas=True)
+        return pairing, phone
+
+    def test_the_phone_records_the_desktop_only_once_the_sealed_paired_is_in(self):
+        pairing, phone = self.confirmed()
+        self.assertEqual(phone.desktops, {})  # confirming is not being paired
+        message = pairing.paired_message()
+        self.assertEqual((message["t"], message["v"]), ("paired", 1))
+        phone.on_paired(message)
+        self.assertEqual(list(phone.desktops), [self.identity.desktop_id])
+        with self.assertRaises(ProtocolError) as ctx:  # one message per pairing: its key is wiped once sealed
+            pairing.paired_message()
+        self.assertEqual(ctx.exception.code, "bad-state")
+
+    def test_a_bare_or_altered_paired_records_nothing(self):
+        other, _ = self.confirmed()
+        foreign = other.paired_message()  # sealed by this desktop, for another pairing
+        for name, change, code in (
+            ("bare", lambda m: {"t": "paired"}, "unsupported-version"),
+            ("no version", lambda m: {k: v for k, v in m.items() if k != "v"}, "unsupported-version"),
+            ("another version", lambda m: dict(m, v=2), "unsupported-version"),
+            ("no box", lambda m: {k: v for k, v in m.items() if k != "box"}, "bad-status"),
+            ("altered box", lambda m: dict(m, box=dict(m["box"], c=flip(m["box"]["c"]))), "bad-status"),
+            ("another pairing's", lambda m: foreign, "bad-status"),
+            ("another outcome", lambda m: dict(m, t="ok"), "bad-status"),
+        ):
+            with self.subTest(name):
+                pairing, phone = self.confirmed()
+                with self.assertRaises(PhoneRejected) as ctx:
+                    phone.on_paired(change(pairing.paired_message()))
+                self.assertEqual(ctx.exception.code, code)
+                self.assertEqual(phone.desktops, {})
+
+    def test_an_error_after_the_confirmation_records_nothing(self):
+        _pairing, phone = self.confirmed()
+        with self.assertRaises(PhoneRejected) as ctx:
+            phone.on_paired({"t": "error", "code": "sas-mismatch"})
+        self.assertEqual(ctx.exception.code, "sas-mismatch")
+        self.assertEqual(phone.desktops, {})
+
+    def unlocked(self) -> tuple[PhoneUnlock, ReferencePhone, dict, dict]:
+        phone = self.pair_phone()
+        vault, _, _ = self.new_vault(f"vault-{len(list(self.dir.glob('vault-*.json')))}.json")
+        env = add_phone(vault, self.paired)
+        vault = self.reopen(vault)
+        unlock = PhoneUnlock(self.identity, "Test desktop", self.clock)
+        request = unlock.request(vault, env.id, "Work")
+        response = phone.handle(request)
+        _, kek = unlock.accept(response)
+        vault.unlock_kek(env.id, kek)
+        sodium.memzero(kek)
+        return unlock, phone, request, response
+
+    def test_the_phone_says_unlocked_only_for_the_sealed_ok(self):
+        unlock, phone, request, _ = self.unlocked()
+        message = unlock.unlocked_message(request["r"]["req_id"])
+        self.assertEqual((message["t"], message["v"]), ("ok", 1))
+        self.assertTrue(phone.on_unlocked(message))
+        with self.assertRaises(ProtocolError) as ctx:
+            unlock.unlocked_message(request["r"]["req_id"])
+        self.assertEqual(ctx.exception.code, "bad-state")
+
+    def test_a_bare_or_altered_ok_is_not_a_success(self):
+        _, _, _, earlier = self.unlocked()
+        for name, change, code in (
+            ("bare", lambda m, r: {"t": "ok"}, "unsupported-version"),
+            ("no version", lambda m, r: {k: v for k, v in m.items() if k != "v"}, "unsupported-version"),
+            ("another version", lambda m, r: dict(m, v=2), "unsupported-version"),
+            ("no box", lambda m, r: {k: v for k, v in m.items() if k != "box"}, "bad-status"),
+            ("altered box", lambda m, r: dict(m, box=dict(m["box"], c=flip(m["box"]["c"]))), "bad-status"),
+            ("the phone's own box", lambda m, r: dict(m, box=r["box"]), "bad-status"),
+            ("another request's", lambda m, r: dict(m, box=earlier["box"]), "bad-status"),
+            ("another outcome", lambda m, r: dict(m, t="paired"), "bad-status"),
+        ):
+            with self.subTest(name):
+                unlock, phone, request, response = self.unlocked()
+                message = unlock.unlocked_message(request["r"]["req_id"])
+                with self.assertRaises(PhoneRejected) as ctx:
+                    phone.on_unlocked(change(message, response))
+                self.assertEqual(ctx.exception.code, code)
+                with self.assertRaises(PhoneRejected):  # and the real one cannot follow it
+                    phone.on_unlocked(message)
+
+    def test_no_status_for_a_refused_or_failed_unlock(self):
+        phone = self.pair_phone()
+        vault, _, _ = self.new_vault()
+        env = add_phone(vault, self.paired)
+        unlock = PhoneUnlock(self.identity, "Test desktop", self.clock)
+        request = unlock.request(self.reopen(vault), env.id, "Work")
+        with self.assertRaises(ProtocolError):
+            unlock.accept(phone.handle(request, approve=False))
+        with self.assertRaises(ProtocolError) as ctx:
+            unlock.unlocked_message(request["r"]["req_id"])
+        self.assertEqual(ctx.exception.code, "bad-state")
+        with self.assertRaises(PhoneRejected) as ctx:  # a declined request leaves no line to wait for
+            phone.on_unlocked({"t": "ok"})
+        self.assertEqual(ctx.exception.code, "bad-state")
+
+    def test_the_status_key_is_wiped_when_the_unlock_is_given_up(self):
+        unlock, _, request, _ = self.unlocked()
+        key = unlock.status[request["r"]["req_id"]]
+        unlock.forget_status()
+        self.assertEqual(bytes(key), bytes(len(key)))
+        with self.assertRaises(ProtocolError):
+            unlock.unlocked_message(request["r"]["req_id"])
+
+
+def flip(text: str) -> str:
+    """The same base64url text with its first character changed."""
+    return ("B" if text[0] == "A" else "A") + text[1:]
+
+
 # 9. Cancelamento falha de modo seguro.
 class CancelTest(VaultTestCase):
     def test_answer_after_cancel_is_useless(self):

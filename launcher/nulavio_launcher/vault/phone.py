@@ -49,6 +49,11 @@ CLOCK_SKEW = 120
 MAX_REQUEST_AHEAD = REQUEST_TTL + CLOCK_SKEW
 REPLAY_CACHE = 1024
 PHONE_REFUSALS = ("declined", "biometric-unavailable", "device-locked")
+# The last line of a pairing ("paired") and of an unlock ("ok"), version 1 (#649): sealed under a key of that session,
+# over the outcome, so only the desktop of this session can tell the phone it is paired or that the profile opened. A
+# bare line (desktops before this version) or one of another version is refused, with no fallback; a line that does not
+# open is refused too. Errors stay bare: anything that is not this sealed success is a failure on the phone.
+STATUS_VERSION = 1
 
 Clock = Callable[[], float]
 
@@ -136,6 +141,49 @@ def phone_kek(z: bytes | bytearray, profile_id: str, envelope_id: str, phone_id:
 
 def response_key(shared: bytes | bytearray, request_hash: bytes) -> bytearray:
     return nkdf(shared, "unlock/response", request_hash)
+
+
+def pairing_status_key(secret: bytes | bytearray, shared: bytes | bytearray, t: bytes) -> bytearray:
+    """The key of a pairing's last line: from the QR secret, the exchange and the transcript, like k2 and k3."""
+    return nkdf(secret, "pair/status", shared, t)
+
+
+def unlock_status_key(shared: bytes | bytearray, request_hash: bytes) -> bytearray:
+    """The key of an unlock's last line: from the same exchange as the response key, under a label of its own, so the
+    phone's own sealed answer can never be sent back to it as this line."""
+    return nkdf(shared, "unlock/status", request_hash)
+
+
+def status_body(kind: str) -> dict:
+    return {"t": kind, "v": STATUS_VERSION}
+
+
+def seal_status(key: bytes | bytearray, kind: str, ad: bytes) -> dict:
+    """`{"t": kind, "v": 1, "box": AEAD(key, canonical({"t": kind, "v": 1}), ad)}`: the outcome and the version are
+    inside the box, and the box is under this session's key with the invite or request id as associated data."""
+    return {**status_body(kind), "box": seal_json(key, status_body(kind), ad)}
+
+
+def open_status(key: bytes | bytearray, message: dict, kind: str, ad: bytes) -> None:
+    """Check a last line on the phone's side (tests/lib/phone_reference.py; Phone.java does the same). An error line
+    raises its code; a bare line or another version `unsupported-version`; anything else that is not this session's
+    sealed `kind` `bad-status`."""
+    if not isinstance(message, dict):
+        raise ProtocolError("bad-status")
+    if message.get("t") == "error":
+        code = message.get("code")
+        raise ProtocolError(code if isinstance(code, str) and code else "bad-message")
+    version = message.get("v")
+    if message.get("t") == kind and (type(version) is not int or version != STATUS_VERSION):
+        raise ProtocolError("unsupported-version")  # no fallback to the bare line
+    if message.get("t") != kind or not isinstance(message.get("box"), dict):
+        raise ProtocolError("bad-status")
+    try:
+        body = unseal_json(key, message["box"], ad)
+    except ProtocolError:
+        raise ProtocolError("bad-status") from None
+    if body != status_body(kind):
+        raise ProtocolError("bad-status")
 
 
 def request_signing_input(request: dict) -> bytes:
@@ -238,6 +286,7 @@ class Pairing:
         self._shared: bytearray | None = None
         self._t: bytes | None = None
         self._phone: PairedPhone | None = None
+        self._status_key: bytearray | None = None
 
     def invite(self) -> dict:
         """The QR payload. It carries the pairing secret: show it only on this screen."""
@@ -321,14 +370,27 @@ class Pairing:
             self.cancel()
             raise ProtocolError("bad-signature")
         phone = self._phone
+        status_key = pairing_status_key(self.secret, self._shared, self._t)
         self.cancel()
+        self._status_key = status_key  # kept only for paired_message(), once the phone is saved
         self.state = "paired"
         return phone
 
+    def paired_message(self) -> dict:
+        """The last line, once the phone is saved: the phone records this desktop only when it opens (#649)."""
+        if self.state != "paired" or self._status_key is None:
+            raise ProtocolError("bad-state")
+        try:
+            return seal_status(self._status_key, "paired", self.invite_id.encode())
+        finally:
+            sodium.memzero(self._status_key)
+            self._status_key = None
+
     def cancel(self) -> None:
-        for buf in (self.secret, self.de_sk, self.nonce, self._shared):
+        for buf in (self.secret, self.de_sk, self.nonce, self._shared, self._status_key):
             sodium.memzero(buf)
         self._shared = None
+        self._status_key = None
         self.state = "cancelled"
 
 
@@ -436,6 +498,8 @@ class PhoneUnlock:
     clock: Clock = time.time
     pending: dict[str, _Pending] = field(default_factory=dict)
     used: list[str] = field(default_factory=list)
+    # The key of each accepted request's last line, until unlocked_message() or forget_status() wipes it (#649).
+    status: dict[str, bytearray] = field(default_factory=dict)
 
     def request(self, vault: Vault, envelope_id: str, profile_name: str) -> dict:
         env = next((e for e in vault.envelopes() if e.id == envelope_id), None)
@@ -474,6 +538,23 @@ class PhoneUnlock:
             if pending:
                 sodium.memzero(pending.session_sk)
                 self._remember(key)
+        if req_id is None:
+            self.forget_status()
+
+    def unlocked_message(self, req_id: str) -> dict:
+        """The last line of an unlock that mounted the profile: the phone says "unlocked" only when it opens (#649)."""
+        key = self.status.pop(req_id, None)
+        if key is None:
+            raise ProtocolError("bad-state")
+        try:
+            return seal_status(key, "ok", req_id.encode())
+        finally:
+            sodium.memzero(key)
+
+    def forget_status(self, req_id: str | None = None) -> None:
+        """Wipe the key of a last line that will not be sent (the mount failed or was cancelled)."""
+        for key in [req_id] if req_id else list(self.status):
+            sodium.memzero(self.status.pop(key, None))
 
     def _remember(self, req_id: str) -> None:
         self.used.append(req_id)
@@ -519,13 +600,19 @@ class PhoneUnlock:
             self.cancel(req_id)
             raise ProtocolError("damaged-envelope") from None
         rk = response_key(shared, pending.request_hash)
+        status_key = unlock_status_key(shared, pending.request_hash)
         sodium.memzero(shared)
         try:
             kek = unseal(rk, box, req_id.encode())
+        except ProtocolError:
+            sodium.memzero(status_key)
+            raise
         finally:
             sodium.memzero(rk)
             self.cancel(req_id)
         if len(kek) != sodium.KEY_BYTES:
             sodium.memzero(kek)
+            sodium.memzero(status_key)
             raise ProtocolError("bad-message")
+        self.status[req_id] = status_key
         return pending.envelope, kek
