@@ -968,8 +968,9 @@ class ChooserLaunchTest(unittest.TestCase):
         self.assertEqual(case["states"], {"other": {"protected": True, "locked": None, "label": None}}, case)
         self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
         # The volume alone at P, the one reached: open. The handle is taken on P (its links followed, as the table names
-        # it) with O_PATH | O_CLOEXEC, before the table is read, and let go after it, as the launcher's
-        # _look_at_mountpoint() does: a mount made after the handle was taken is in the table and is not what it reached.
+        # it) with O_PATH | O_CLOEXEC before the table is read, as the launcher's _look_at_mountpoint() takes it: a mount
+        # made after the handle was taken is in the table and is not what it reached. It is let go only once the table is
+        # read (the launcher lets its own go before), so the id it reached cannot be freed and reused meanwhile.
         case = self.cases["unlocked"]
         self.assertEqual((case["answer"], case["helper"], case["dialogs"], case["logged"]), (True, [], [], []), case)
         self.assertEqual(case["handles"], [{"path": "/profiles/other", "flags": 0o12000000, "mode": 0}], case)
