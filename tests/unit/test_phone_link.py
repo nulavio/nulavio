@@ -286,6 +286,75 @@ class RequestRecordTest(unittest.TestCase):
         self.assertTrue(self.session.cancelled.is_set())
 
 
+class ControlSocketTest(unittest.TestCase):
+    """#1507: the session's control socket reads a request, and control() a reply, only as UTF-8, as unseal_json and
+    link.Channel.recv do since #1498. Given bytes, json.loads guesses the encoding: a byte order mark, UTF-16 or
+    UTF-32 was read as if it were plain UTF-8. No volume is needed."""
+
+    STATUS = '{"action": "status"}'  # a request that succeeds when sent as plain UTF-8
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="nv-ctl-"))  # short: the socket's path has a length limit
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        patcher = mock.patch.dict(os.environ, {"NULAVIO_HOME": str(self.tmp / "home")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def foreign(self, text: str) -> dict[str, bytes]:
+        """`text` as a peer that does not write plain UTF-8 would send it."""
+        return {
+            "utf-8 with a byte order mark": b"\xef\xbb\xbf" + text.encode(),
+            "utf-16": text.encode("utf-16"),
+            "utf-16-le": text.encode("utf-16-le"),
+            "utf-32": text.encode("utf-32"),
+        }
+
+    def ask(self, path: Path, data: bytes) -> dict:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(5)
+            conn.connect(str(path))
+            conn.sendall(data)
+            return json.loads(read_line(conn))
+
+    def test_a_request_is_read_only_as_utf_8(self):
+        session = phone_session.Session("pair")
+        path = phone_session.socket_path(session.id)
+        server = phone_session._serve(session, path)
+        self.addCleanup(path.unlink, missing_ok=True)
+        self.addCleanup(server.close)
+        self.assertEqual(self.ask(path, self.STATUS.encode()), session.status())
+        for name, data in self.foreign(self.STATUS).items():
+            with self.subTest(encoding=name):
+                self.assertEqual(self.ask(path, data), {"error": "bad-request"})
+
+    def test_a_reply_is_read_only_as_utf_8(self):
+        session_id = phone_session.Session("pair").id
+        path = phone_session.socket_path(session_id)
+        reply = json.dumps({"session": session_id, "state": "compare"}) + "\n"
+        for name, data in {"utf-8": reply.encode(), **self.foreign(reply)}.items():
+            with self.subTest(encoding=name):
+                server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                server.bind(str(path))
+                server.listen(1)
+
+                def answer(server=server, data=data):
+                    conn, _ = server.accept()
+                    with conn:
+                        conn.recv(phone_session.CONTROL_LIMIT)
+                        conn.sendall(data)  # then closes: a reply not in UTF-8 may not end with b"\n"
+
+                thread = threading.Thread(target=answer, daemon=True)
+                thread.start()
+                try:
+                    got = phone_session.control(session_id, {"action": "status"})
+                finally:
+                    thread.join(5)
+                    server.close()
+                    path.unlink()
+                expected = json.loads(reply) if name == "utf-8" else {"error": "failed"}
+                self.assertEqual(got, expected)
+
+
 @unittest.skipUnless(sodium.available() and storage.tools_available(), "needs gocryptfs, FUSE and libsodium")
 class PhoneSessionTest(unittest.TestCase):
     def setUp(self):

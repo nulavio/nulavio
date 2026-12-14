@@ -588,8 +588,11 @@ class _Engine:
     choice, option 3 on #1054: autolock still locks, and a session on a passing read error has a chance to go on.
 
     The profile's own volume alone at P with its gocryptfs daemon gone reads ENOTCONN: nothing in it can be used any
-    more, so that is no engine, at once, as recover_interrupted() takes it (#1043 review, round 3). Alone: one row in
-    the mount table at P, so not a second volume over the first either (Container.volume_alone, #1076 review)."""
+    more, so that is no engine, at once (#1043 review, round 3; recover_interrupted() detaches it too, by its own
+    one-row check, _protection_volume). Alone: by the rule an unlock goes by, with every row at P the whole volume too
+    (Container.volume_alone), so not a second volume over or under the first either (#1076 review), while a peer of
+    the volume at P is the volume (#1494). What that rule refuses, a handle on P whose mount could not be read
+    included, waits the grace period as any lock that cannot be read."""
 
     def __init__(self, prof: profile.Profile, box: Container, *, grace: float):
         self.prof, self.box, self.grace = prof, box, grace

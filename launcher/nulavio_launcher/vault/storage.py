@@ -558,9 +558,19 @@ class Container:
         return any(kind == b"fuse.gocryptfs" for _mount, _parent, kind, _source in rows)
 
     def volume_alone(self) -> bool:
-        """Whether a gocryptfs volume alone is mounted at the profile's directory: one row of the mount table there, of
-        that type, as _protection_volume() takes the protection's own (not a second volume over the first either)."""
-        return [kind for _mount, _parent, kind, _source in self._mounts_at_mountpoint()] == [b"fuse.gocryptfs"]
+        """Whether this profile's own volume alone is mounted at the profile's directory, by the rule an unlock goes by
+        (_own_refusal(), #1494): the mount a handle on P reaches is the whole volume served from P.vault/cipher, with
+        no other row of it under it; and one thing more, every row at P is that whole volume. A peer of the volume at P
+        (a folder above P bind-mounted over itself on a shared mount tree, #992) is the volume. Not alone: another file
+        system over, under or instead of it, a second volume or a bind of the volume over or under it, a volume of
+        another encrypted folder alone, or under the profile's own (an unlock takes the own volume over it for the open
+        profile, #1438),
+        the volume hidden by a mount over a folder above P, and a handle on P that could not be taken or whose mount
+        could not be read (the watcher then waits its grace period, _Engine). With the volume's daemon gone, a handle
+        on P is still taken: O_PATH opens nothing in the file system it reaches."""
+        look = self._look_at_mountpoint()
+        every_row_own = bool(look.rows) and all(self._whole_own_volume(row) for row in look.rows)
+        return every_row_own and self._own_refusal(look.rows, look.reached) is None
 
     def mount_kinds(self, *, strict: bool = False) -> tuple[bool, bool]:
         """From one read of the mount table: (whether a gocryptfs volume is mounted at the profile's directory, as
