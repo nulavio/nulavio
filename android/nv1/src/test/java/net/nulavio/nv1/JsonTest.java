@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.fail;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Map;
 import org.junit.Test;
 
@@ -64,5 +65,26 @@ public class JsonTest {
         Map<String, Object> obj = Json.parseObject("{\"a\":" + digits18 + ",\"b\":-" + "9".repeat(17) + "}");
         assertEquals(999999999999999999L, obj.get("a"));
         assertEquals(-99999999999999999L, obj.get("b"));
+    }
+
+    @Test
+    public void bytesAreReadAsStrictUtf8() {
+        // #1506: malformed UTF-8 became U+FFFD and was accepted; the desktop refuses it as bad-message (#1498).
+        byte[][] bad = {
+            {'{', '"', 'a', '"', ':', '"', (byte) 0xC3, '"', '}'}, // a lead byte without its continuation
+            {'{', '"', 'a', '"', ':', '"', 'x', (byte) 0xFF, 'y', '"', '}'}, // a byte UTF-8 never uses
+            {'{', '"', 'a', '"', ':', '"', (byte) 0xED, (byte) 0xA0, (byte) 0x80, '"', '}'}, // an encoded surrogate
+        };
+        for (byte[] data : bad) {
+            try {
+                Json.parseObject(data);
+                fail("accepted: " + Arrays.toString(data));
+            } catch (PhoneRejected e) {
+                assertEquals("bad-message", e.code);
+            }
+        }
+        // Well-formed UTF-8 is read as before, two-, three- and four-byte sequences and a real U+FFFD included.
+        byte[] good = "{\"a\":\"\u00e9\u20ac\ud83d\ude00\ufffd\"}".getBytes(StandardCharsets.UTF_8);
+        assertEquals("\u00e9\u20ac\ud83d\ude00\ufffd", Json.parseObject(good).get("a"));
     }
 }
