@@ -93,7 +93,7 @@
 
   /* Motion map (#319): a tab closing in the vertical list is gone at once, by
      decision: an exit would hold the next close button under the pointer, where
-     a second click lands. From Firefox 162 the engine shrinks the closing tab's
+     a second click lands. From engine 162 on, it shrinks the closing tab's
      height over --sidebar-motion-duration-exit (tabs.css,
      [height-animating]:not([fadein])). Zero here, on the tab only, so no
      transition starts and the engine removes the tab at its next frame, as
