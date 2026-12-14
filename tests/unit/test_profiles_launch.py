@@ -938,12 +938,54 @@ class ChooserLaunchTest(unittest.TestCase):
                 self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
                 self.assertEqual(case["reads"], 1, case)  # the files are read once: the card is from one look
 
-    def test_two_volumes_at_the_folder_read_as_open_as_the_launcher_has_it(self):
-        """#1096 review, round 3: one gocryptfs volume over another at P is open for the launcher's mount_kinds, so for
-        `status` and `nulavio run`; the chooser reads it so too, when the one on top is the profile's own (#1455). Only
-        the undo of an interrupted protection asks for one volume alone, and the helper enforces that itself."""
-        case = self.cases["unlocked_two_volumes"]
-        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+    def test_the_launcher_s_rule_for_the_volume_seen_at_the_folder_is_the_chooser_s(self):
+        """#1495, after #992: the launcher takes a volume at P for the open profile only when it is the mount a handle on
+        P reaches (its mnt_id in /proc/self/fdinfo), serves the whole volume (mount root "/") and has no other row of
+        the whole volume under it at P; `status` reads anything else as covered or another file system there, and
+        `nulavio run`, the Bridge and an unlock refuse it. The chooser read the table's last uncovered row at P alone,
+        so a bind mount of one of the volume's folders (alone or over the volume), the whole volume bind-mounted over
+        itself (#1096 review, round 3, had it open, as the launcher did then) and a volume hidden by a file system
+        mounted over the parent folder read as open, and without the Vault's tools (whose hold refuses them) the
+        profile was started on them. Now each is not started and not handed to the helper, as
+        another file system at P, and its card shows a protected profile without a lock. So is a handle that reached a
+        row covered since, one whose mount cannot be read, and one that cannot be taken."""
+        unread = [{"headline": "nulavio-chooser-unread-headline", "password": False}]
+        for name in (
+            "unlocked_folder_bind",
+            "unlocked_folder_bind_over_volume",
+            "unlocked_volume_over_itself",
+            "unlocked_hidden_above",
+            "unlocked_reached_covered",
+            "unlocked_reach_unread",
+            "unlocked_no_handle",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, [], unread), case)
+                self.assertEqual(case["logged"], ["Nulavio chooser: lock state Error: its folder could not be checked"], case)
+                self.assertEqual(case["leaked"], 0, case)
+        case = self.cases["cards_volume_over_itself"]
+        self.assertEqual(case["states"], {"other": {"protected": True, "locked": None, "label": None}}, case)
+        self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
+        # The volume alone at P, the one reached: open. The handle is taken on P (its links followed, as the table names
+        # it) with O_PATH | O_CLOEXEC before the table is read, as the launcher's _look_at_mountpoint() takes it: a mount
+        # made after the handle was taken is in the table and is not what it reached. It is let go only once the table is
+        # read (the launcher lets its own go before), so the id it reached cannot be freed and reused meanwhile.
+        case = self.cases["unlocked"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"], case["logged"]), (True, [], [], []), case)
+        self.assertEqual(case["handles"], [{"path": "/profiles/other", "flags": 0o12000000, "mode": 0}], case)
+        self.assertEqual(case["events"], ["open", "fdinfo", "table", "close"], case)
+        self.assertEqual(case["leaked"], 0, case)
+        case = self.cases["unlocked_linked_parent_resolved"]
+        self.assertEqual(case["handles"][0]["path"], "/data/profiles/other", case)
+        # Two peers of the volume at P (a folder above P bind-mounted over itself on a shared mount tree): neither is
+        # under the other, and the one a lookup of P reaches is open, though it is not the table's last row.
+        case = self.cases["unlocked_volume_peers"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"], case["logged"]), (True, [], [], []), case)
+        for name, case in self.cases.items():
+            if "leaked" in case:
+                with self.subTest(name):
+                    self.assertEqual(case["leaked"], 0, case)  # every handle on P is let go
 
     def test_another_encrypted_folder_s_volume_at_the_folder_is_never_taken_for_the_open_profile(self):
         """#1455: the chooser took any gocryptfs volume alone at P for the profile's open volume, by the mount table's

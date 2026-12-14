@@ -107,19 +107,74 @@ function real(path) {
 // /proc's files stat as empty, and without maxBytes IOUtils reads no more than a file's size: nothing (#1080).
 // A mount table line is about 100 bytes, a container's overlay a few thousand: room for thousands of mounts.
 const MOUNT_TABLE_BYTES = 4 * 1024 * 1024;
+// A handle's /proc/self/fdinfo is a few lines; the bound only gives the read a size.
+const FDINFO_BYTES = 4096;
+// open(2)'s flags for a handle that opens nothing in the file system it reaches (#1495). The same on every
+// architecture Nulavio is built for (x86_64, aarch64): O_PATH and O_CLOEXEC are asm-generic's there, where O_DIRECTORY
+// and O_NOFOLLOW differ, so those two are left out. Neither is needed: only a mount that is a row at P counts as
+// reached, so a handle that followed a link put at P (or reached anything else) reaches no row there, and is refused.
+const O_PATH = 0o10000000;
+const O_CLOEXEC = 0o2000000;
+let libc = null;
+
+/**
+ * open(2) and close(2) from the C library, through js-ctypes as NulavioEngineLock reads a link ("a.out", #1448), for a
+ * handle on P whose mount can be read (#1495): the Shell's file APIs give none. open() answers -1 when it cannot take
+ * one.
+ */
+function syscalls() {
+  if (!libc) {
+    const { ctypes } = ChromeUtils.importESModule("resource://gre/modules/ctypes.sys.mjs");
+    const lib = ctypes.open("a.out");
+    const { default_abi, int, char } = ctypes;
+    libc = {
+      // path, flags, mode (unused without O_CREAT): declared with its mode, as Mozilla's own OS.File declared it.
+      open: lib.declare("open", default_abi, int, char.ptr, int, int),
+      close: lib.declare("close", default_abi, int, int),
+    };
+  }
+  return libc;
+}
+
+/**
+ * The id of the mount the open handle `fd` is on, as the mount table's first field writes it: `mnt_id` in
+ * /proc/self/fdinfo, as the launcher's _mount_id() reads it (#992, #1502). null when it cannot be read, has no
+ * `mnt_id`, or one that is not a number: then no row at P is the one reached.
+ */
+async function mountOf(fd) {
+  let info;
+  try {
+    info = new TextDecoder().decode(await IOUtils.read(`/proc/self/fdinfo/${fd}`, { maxBytes: FDINFO_BYTES }));
+  } catch {
+    return null;
+  }
+  for (const line of info.split("\n")) {
+    const [name, value = ""] = line.split(":");
+    if (name === "mnt_id") {
+      return /^\d+$/.test(value.trim()) ? value.trim() : null;
+    }
+  }
+  return null;
+}
 
 /**
  * Whether this profile's own gocryptfs volume is mounted at `path`, with no other file system there
- * (/proc/self/mountinfo, whose paths escape spaces and the like), as the launcher's mount_kinds (#984) and an unlock's
- * own_volume_refusal (#801): another file system there (SSHFS, a bind mount), alone or over or under a volume, is never
- * the profile's open volume, and this throws. Neither is a volume of another encrypted folder (another profile's, any
- * other gocryptfs folder) mounted at P, which the type field alone took for it (#1455): the volume visible at P, the
- * one no other row at P is mounted over, must be served from this profile's own P.vault/cipher, named as given or with
- * its parent resolved (gocryptfs keeps the path it was given), the source compared byte for byte after the table's
- * escapes are undone, as the launcher's _serves_own(); otherwise this throws too. So two volumes there read as open
- * only when the one on top is the profile's own; only the helper's undo of an interrupted protection asks for one alone
- * (#1096 review, round 3). A table that fills the bound, which may have been cut short, and one that cannot be read
- * throw too.
+ * (/proc/self/mountinfo, whose paths escape spaces and the like), by the launcher's own_volume_refusal() since #992,
+ * which `status`, `nulavio run`, the AI Bridge and an unlock go by: false with nothing at P; true only when the
+ * profile is open there; and otherwise this throws. Another file system there (SSHFS, a bind mount), alone or over or
+ * under a volume, is never the profile's open volume (#984). The volume seen at P is the mount a lookup of P reaches
+ * (#1495): a handle on P is taken first, the id of the mount it is on read from /proc/self/fdinfo, and the table read
+ * after it, so a mount made later is in the table and not taken for reached. That row must be one no other row at P
+ * covers, a gocryptfs volume served from this profile's own P.vault/cipher (named as given or with its parent
+ * resolved, as gocryptfs keeps the path it was given, the source compared byte for byte after the table's escapes are
+ * undone, as the launcher's _own_source(); not another encrypted folder's volume, #1455), with the whole of it (mount
+ * root "/", not a bind mount of one of its folders), and no other row of the whole volume under it in the stack at P
+ * (not the volume bind-mounted over itself). A volume whose row is at P while the lookup reaches a file system mounted
+ * over a folder above P, a handle that cannot be taken or whose mount cannot be read, and a row reached that another
+ * row at P covers are not the volume either. Another folder's volume under the profile's own is hidden by it: open.
+ * A peer of the volume at the same path (a folder above P bind-mounted over itself on a shared mount tree) is not
+ * under it: the one reached is open. A table that fills the bound, which may have been cut short, and one that cannot
+ * be read throw too.
  */
 async function mounted(path) {
   const unescape = field => field.replace(/\\([0-7]{3})/g, (_m, octal) => String.fromCharCode(parseInt(octal, 8)));
@@ -127,11 +182,23 @@ async function mounted(path) {
   // character, where UTF-8 would read a byte that is not UTF-8 as U+FFFD, as a name with U+FFFD in it (#1096 review).
   const bytewise = new TextDecoder("windows-1252");
   const bytes = name => bytewise.decode(new TextEncoder().encode(name));
-  const wanted = bytes(real(path));
+  const where = real(path);
+  const wanted = bytes(where);
   // The launcher's Container._own_source(): P.vault/cipher beside the folder as given, and beside its resolved parent.
   const cipher = parent => PathUtils.join(parent, `${PathUtils.filename(path)}.vault`, "cipher");
   const own = new Set([cipher(PathUtils.parent(path)), cipher(real(PathUtils.parent(path)))].map(bytes));
-  const table = await IOUtils.read("/proc/self/mountinfo", { maxBytes: MOUNT_TABLE_BYTES });
+  const { open, close } = syscalls();
+  const fd = open(where, O_PATH | O_CLOEXEC, 0);
+  let reached = null;
+  let table;
+  try {
+    reached = fd >= 0 ? await mountOf(fd) : null;
+    table = await IOUtils.read("/proc/self/mountinfo", { maxBytes: MOUNT_TABLE_BYTES });
+  } finally {
+    if (fd >= 0) {
+      close(fd);
+    }
+  }
   if (table.length >= MOUNT_TABLE_BYTES) {
     throw new Error("the mount table is larger than it is read");
   }
@@ -141,7 +208,7 @@ async function mounted(path) {
     const fields = head.split(" ");
     if (unescape(fields[4] ?? "") === wanted) {
       const [kind, source = ""] = after.split(" ");
-      rows.push({ mount: fields[0], parent: fields[1], kind, source });
+      rows.push({ mount: fields[0], parent: fields[1], root: fields[3], kind, source });
     }
   }
   if (rows.some(row => row.kind !== "fuse.gocryptfs")) {
@@ -150,10 +217,28 @@ async function mounted(path) {
   if (!rows.length) {
     return false;
   }
+  // The launcher's _own_refusal(): the row reached (_reached_row), else the table's visible one (_visible_row).
   const covered = new Set(rows.map(row => row.parent));
-  const visible = rows.filter(row => !covered.has(row.mount));
-  if (!visible.length || !own.has(unescape(visible.at(-1).source))) {
+  const uncovered = rows.filter(row => !covered.has(row.mount));
+  const top = reached === null ? undefined : uncovered.findLast(row => row.mount === reached);
+  const shown = top ?? uncovered.at(-1);
+  const whole = row => row.kind === "fuse.gocryptfs" && row.root === "/" && own.has(unescape(row.source));
+  if (!shown || !own.has(unescape(shown.source))) {
     throw new Error("a volume of another encrypted folder is mounted at the profile's folder");
+  }
+  if (shown.root !== "/") {
+    throw new Error("a folder of the profile's volume, not the whole volume, is mounted at the profile's folder");
+  }
+  if (!top) {
+    throw new Error("the profile's folder does not reach its volume");
+  }
+  const byId = new Map(rows.map(row => [row.mount, row]));
+  const seen = new Set([top.mount]);
+  for (let below = byId.get(top.parent); below && !seen.has(below.mount); below = byId.get(below.parent)) {
+    if (whole(below)) {
+      throw new Error("the profile's volume is mounted at its folder more than once");
+    }
+    seen.add(below.mount);
   }
   return true;
 }
