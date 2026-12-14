@@ -11807,10 +11807,12 @@ class VisibleVolumeTest(StorageCase):
         # unlock's rule (_own_refusal) now, with every row at P the whole volume: the peers are the volume, whichever
         # of them the lookup reaches. What it refuses still reads as not alone, and gets the grace period: the volume
         # mounted more than once (with or without peers), hidden by a mount over a folder above P, or a handle on P
-        # whose mount could not be read. So does a
-        # volume of another encrypted folder over or under the profile's own (#1494's criterion, review): an unlock
-        # takes the own volume over another folder's for the open profile (#1438), but it is not alone at P, and an
-        # engine started on the folder's volume under it before the cover may still use it.
+        # whose mount could not be read. So does a volume of another encrypted folder over or under the profile's own
+        # (#1494's criterion, review): an unlock takes the own volume over another folder's for the open profile
+        # (#1438), but it is not alone at P, and an engine started on the folder's volume under it before the cover
+        # may still use it. With one row at P, the one-row check took four layouts as alone that the unlock's rule
+        # refuses: another folder's volume, a folder of the volume (root "/sub"), the volume hidden by a mount above
+        # P, and a handle on P whose mount could not be read. They now wait the grace period too.
         prof, _ = self.encrypted_profile()
         peers = [self._row(prof, b"40", b"35"), self._row(prof, b"41", b"36")]
         stacked = [*peers, self._row(prof, b"42", b"40"), self._row(prof, b"43", b"41")]
@@ -11828,6 +11830,11 @@ class VisibleVolumeTest(StorageCase):
             ("the volume and its peer, the mount P reaches unknown", peers, None, False),
             ("the volume over another folder's volume", own_over, b"41", False),
             ("another folder's volume over the volume", foreign_over, b"41", False),
+            ("the volume alone", [self._row(prof, b"40", b"35")], b"40", True),
+            ("another folder's volume alone", [foreign], b"40", False),
+            ("a folder of the volume alone", [self._row(prof, b"40", b"35", root=b"/sub")], b"40", False),
+            ("the volume alone, hidden by a mount above P", [self._row(prof, b"40", b"35")], b"99", False),
+            ("the volume alone, the mount P reaches unknown", [self._row(prof, b"40", b"35")], None, False),
         ]
         for name, rows, reached, alone in cases:
             with self.subTest(name), self._table(rows, reached=reached) as table:
