@@ -11240,11 +11240,13 @@ class VisibleVolumeTest(StorageCase):
         target, cipher = mount_field(prof.path), mount_field(storage.Container(prof.path).cipher)
         return mount_id + b" " + parent + b" 0:98 " + root + b" " + target + b" rw,nosuid - fuse.gocryptfs " + cipher + b" rw"
 
+    FOLLOW = b"follow"  # _table's `reached`: the top row at P as the table is at each look
+
     @contextlib.contextmanager
     def _table(self, rows: list[bytes], reached: bytes | None):
-        """The faked mount table `rows`, a handle on P reaching the mount `reached` (None: the top row at P as the table
-        is at each look, as a lookup reaches it while the stack is unmounted), and a fusermount that takes the top row
-        at P, as the real one does."""
+        """The faked mount table `rows`, a handle on P reaching the mount `reached` (None: its mount could not be read;
+        FOLLOW: the top row at P as the table is at each look, as a lookup reaches it while the stack is unmounted),
+        and a fusermount that takes the top row at P, as the real one does."""
         table, real = list(rows), subprocess.run
 
         def top() -> list[bytes]:
@@ -11260,7 +11262,9 @@ class VisibleVolumeTest(StorageCase):
 
         def reach(_handle):
             shown = top()
-            return reached if reached is not None else shown[-1].split(b" ")[0] if shown else None
+            if reached != self.FOLLOW:
+                return reached
+            return shown[-1].split(b" ")[0] if shown else None
 
         with (
             mock.patch.object(storage, "mountinfo_lines", side_effect=lambda **_kw: list(table)),
@@ -11315,20 +11319,23 @@ class VisibleVolumeTest(StorageCase):
             profiles.lock(prof)
             self.assertEqual(table, [])
 
-    def _covered_layouts(self, prof: profile.Profile) -> dict[str, tuple[list[bytes], bytes]]:
+    def _covered_layouts(self, prof: profile.Profile) -> dict[str, tuple[list[bytes], bytes | None]]:
         """The profile's own whole volume at P, still decrypted, while the mount a lookup of P reaches is not cleanly
-        it: the volume bind-mounted over itself, and the volume hidden by a mount over a folder above P (the handle
-        reaches mount 99, which has no row at P)."""
+        it, or not known: the volume bind-mounted over itself, the volume hidden by a mount over a folder above P (the
+        handle reaches mount 99, which has no row at P), and a handle whose mount could not be read."""
         return {
             "the whole volume stacked over it": ([self._row(prof, b"40", b"35"), self._row(prof, b"41", b"40")], b"41"),
             "the volume hidden by a mount above P": ([self._row(prof, b"40", b"35")], b"99"),
+            # A handle whose mount could not be read (/proc/self/fdinfo): which mount P reaches is not known.
+            "the volume, the mount P reaches unknown": ([self._row(prof, b"40", b"35")], None),
         }
 
     def test_the_profiles_own_volume_covered_at_its_folder_reads_as_unlocked_with_another_mount(self):
         # #992 review, F1: a stacked bind of the whole volume, or a mount over a folder above P, read as another file
         # system alone, so `status` said locked (and `nulavio vault status` "locked, other mount") while the volume
         # was still decrypted and readable at P through the bind. It reads as covered now, as a volume with SSHFS over
-        # it does: unlocked, with `other_mount`. What refuses another file system at P still refuses it: an unlock of
+        # it does: unlocked, with `other_mount`; so does the volume when the mount P reaches cannot be read (it was
+        # locked with `other_mount` before this). What refuses another file system at P still refuses it: an unlock of
         # the open profile, `nulavio run` and the hold before the Shell's launch; nothing is unmounted.
         from nulavio_launcher import cli as launcher_cli
 
@@ -11381,7 +11388,7 @@ class VisibleVolumeTest(StorageCase):
             rows, _reached = layouts["the whole volume stacked over it"]
             with (
                 self.subTest("stacked"),
-                self._table(rows, reached=None) as table,  # the lock's looks reach the top row left at each step
+                self._table(rows, reached=self.FOLLOW) as table,  # the lock's looks reach the top row left
                 mock.patch.object(vault_cli, "spawn_autolock") as spawn,
             ):
                 self.assertEqual(vault_cli.api_request(request), {"watching": True})

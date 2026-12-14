@@ -464,8 +464,10 @@ class Container:
         return top is not None and self._whole_own_volume(top)
 
     def _serves_own(self, at_target: list[_MountRow], reached: bytes | None) -> bool:
-        """serves_own_volume() on rows already read from the mount table at P, and the mount a handle on P reached
-        (_look_at_mountpoint)."""
+        """Whether the mount visible at P is this profile's own volume by the strict rule of _own_refusal(), on rows
+        already read from the mount table at P and the mount a handle on P reached (_look_at_mountpoint): the rule
+        mount_kinds() and own_volume_refusal() go by. serves_own_volume() is looser: it accepts the whole volume
+        bind-mounted over itself (#992 review)."""
         return self._own_refusal(at_target, reached) is None
 
     def _own_refusal(self, at_target: list[_MountRow], reached: bytes | None) -> str | None:
@@ -508,8 +510,8 @@ class Container:
 
     def own_volume_refusal(self, handle: int | None = None) -> str | None:
         """From one read of the mount table: None when what is mounted at P is this profile's own volume (gocryptfs
-        alone at P, the mount visible there served from this profile's own P.vault/cipher, as serves_own_volume()
-        reads it), and otherwise why it is not. Another file system there, alone, over or under a volume, or nothing
+        alone at P, the mount visible there served from this profile's own P.vault/cipher, as _own_refusal() reads
+        it), and otherwise why it is not. Another file system there, alone, over or under a volume, or nothing
         any more, is never the open profile (#984); neither is a gocryptfs volume of another encrypted folder mounted
         at P, which the type field alone took for it (#801): an unlock would have said the profile was open and the
         engine written there. Nor is the volume's row when a path lookup of P reaches another mount (one over a
@@ -546,10 +548,12 @@ class Container:
         P.vault/cipher, by the rule an unlock goes by (own_volume_refusal(), _serves_own(), #801): it reads as
         (False, True), so `status` says locked with `other_mount`, and `nulavio run` and the AI Bridge start no engine
         on it (#1438). The profile's own whole volume at P whose visible mount, though served from P.vault/cipher, is
-        not cleanly that volume (the volume bind-mounted over itself, a bind mount of one of its folders over it, or
-        the volume hidden by a file system mounted over a folder above P, #992) reads as (True, True), covered: it is
-        still decrypted, so `status` says unlocked with `other_mount`, and `nulavio run`, the AI Bridge and
-        hold_for_engine() refuse it as another file system there, as own_volume_refusal() does for an unlock. With
+        not cleanly that volume reads as (True, True), covered: it is still decrypted, so `status` says unlocked with
+        `other_mount`, and `nulavio run`, the AI Bridge and hold_for_engine() refuse it as another file system there,
+        as own_volume_refusal() does for an unlock (#992). That is the volume bind-mounted over itself, a bind mount
+        of one of its folders over it, the volume hidden by a file system mounted over a folder above P, a handle on P
+        that reached a row there covered since, and a handle on P whose mount could not be read (_own_volume_covered).
+        With
         another file system at P too, the type field decides, as before. `strict`, for
         `nulavio run`'s looks before it starts the engine: a mount table that cannot be read raises its OSError
         instead of reading as an empty one (paths.mountinfo_lines), and a directory that cannot be resolved (EACCES,
@@ -1222,7 +1226,7 @@ class Container:
         """Whether the profile's own open volume has a record that names `vault`'s profile, states its generation as a
         whole number, and is no newer than it: what an unlock of the open profile checks (_already_open), read only,
         with no lock and nothing written or unmounted (`status`, #1061 review). False unless gocryptfs alone is at P
-        and serves it from this profile's own P.vault/cipher (serves_own_volume: another profile's volume mounted
+        and serves it from this profile's own P.vault/cipher (own_volume_refusal: another profile's volume mounted
         there would vouch for its own key file, round 2), and on any failure to read the record: the caller then
         reads the copy as unchecked. A record with no generation, or one that is no counter Nulavio writes (a
         fraction, a negative number, a bool), vouches for nothing: _refuse_older would read it as 0 or round it down
