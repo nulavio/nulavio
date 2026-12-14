@@ -182,7 +182,7 @@ def open_status(key: bytes | bytearray, message: dict, kind: str, ad: bytes) -> 
         body = unseal_json(key, message["box"], ad)
     except ProtocolError:
         raise ProtocolError("bad-status") from None
-    if body != status_body(kind):
+    if canonical(body) != canonical(status_body(kind)):  # bytes, as Nv1.java: `true` or `1.0` is not the version
         raise ProtocolError("bad-status")
 
 

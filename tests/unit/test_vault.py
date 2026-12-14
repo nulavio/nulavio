@@ -781,6 +781,33 @@ class FinalStatusTest(VaultTestCase):
                 self.assertEqual(ctx.exception.code, code)
                 self.assertEqual(phone.desktops, {})
 
+    # The body must be the canonical bytes, as Nv1.openStatus reads it: `true` and `1.0` are not the version 1.
+    LOOSE_VERSIONS = (("true", True), ("1.0", 1.0))
+
+    def test_a_paired_sealed_with_a_loose_version_records_nothing(self):
+        for name, version in self.LOOSE_VERSIONS:
+            with self.subTest(name):
+                pairing, phone = self.confirmed()
+                key = bytes(pairing._status_key)
+                box = seal_json(key, {"t": "paired", "v": version}, pairing.invite_id.encode())
+                with self.assertRaises(PhoneRejected) as ctx:
+                    phone.on_paired({"t": "paired", "v": 1, "box": box})
+                self.assertEqual(ctx.exception.code, "bad-status")
+                self.assertEqual(phone.desktops, {})
+
+    def test_an_ok_sealed_with_a_loose_version_is_not_a_success(self):
+        for name, version in self.LOOSE_VERSIONS:
+            with self.subTest(name):
+                unlock, phone, request, _ = self.unlocked()
+                req_id = request["r"]["req_id"]
+                key = bytes(unlock.status[req_id])
+                box = seal_json(key, {"t": "ok", "v": version}, req_id.encode())
+                with self.assertRaises(PhoneRejected) as ctx:
+                    phone.on_unlocked({"t": "ok", "v": 1, "box": box})
+                self.assertEqual(ctx.exception.code, "bad-status")
+                with self.assertRaises(PhoneRejected):  # and the real one cannot follow it
+                    phone.on_unlocked(unlock.unlocked_message(req_id))
+
     def test_an_error_after_the_confirmation_records_nothing(self):
         _pairing, phone = self.confirmed()
         with self.assertRaises(PhoneRejected) as ctx:
