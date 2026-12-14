@@ -6711,6 +6711,7 @@ class WorkspaceTest(Home):
         """storage.mountinfo_lines reading `table` as it is at each call, so a test can change what is mounted while the
         target starts. An OSError in it is a mount table that cannot be read (ENOMEM): a strict read raises it, a
         lenient one reads nothing mounted, as paths.mountinfo_lines does."""
+        from mount_reach import faked_reach
         from nulavio_launcher.vault import storage
 
         def lines(*, strict: bool = False) -> list[bytes]:
@@ -6721,7 +6722,13 @@ class WorkspaceTest(Home):
                 raise failure
             return []
 
-        return mock.patch.object(storage, "mountinfo_lines", side_effect=lines)
+        @contextlib.contextmanager
+        def faked():
+            # A faked table's visible row is what a handle on the folder reaches (#992, tests/lib/mount_reach.py).
+            with mock.patch.object(storage, "mountinfo_lines", side_effect=lines), faked_reach(storage):
+                yield
+
+        return faked()
 
     def test_a_protected_profile_is_not_locked_before_its_prefs_are_gone(self):
         """The auto-lock watcher sees the agent's engine exit and unmounts the volume under the profile's state lock.
