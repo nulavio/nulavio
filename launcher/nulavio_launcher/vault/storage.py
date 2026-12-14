@@ -232,16 +232,23 @@ def _present(entry: Path) -> bool:
     return True
 
 
-def _mount_id(fd: int) -> int:
-    """The id of the mount an open handle is on: `mnt_id` in /proc/self/fdinfo (Linux 3.15 and later), never the
-    mount table's ids or sources. Only compared with another handle's, both held open by this process while they are
-    read, so neither mount can go and its id be given to another (#979's caution: ids are per mount namespace, and a
-    freed one is reused). OSError or ValueError when it cannot be read."""
-    for line in Path(f"/proc/self/fdinfo/{fd}").read_bytes().split(b"\n"):
+def _mount_id(fd: int) -> bytes | None:
+    """The id of the mount an open handle is on, as the mount table's first field writes it: `mnt_id` in
+    /proc/self/fdinfo (Linux 3.15 and later). The one reader of it (#1502), for the mount a handle on P reaches
+    (reached_mount_id, #992) and for the bare folder's repair (Container._on_parent_mount, #991). None when it cannot
+    be read: the file cannot be read, has no `mnt_id`, or one that is not a number. Two Nones are not one mount. An id
+    means something only while its handle is held open, as ids are per mount namespace and a freed one is reused
+    (#979's caution). Nothing is read through the handle itself."""
+    try:
+        text = Path(f"/proc/self/fdinfo/{fd}").read_bytes()
+    except OSError:
+        return None
+    for line in text.split(b"\n"):
         name, _, value = line.partition(b":")
         if name == b"mnt_id":
-            return int(value)
-    raise ValueError("no mnt_id in fdinfo")
+            value = value.strip()
+            return value if value.isdigit() else None
+    return None
 
 
 class UnsafeVaultPath(StorageError, paths.UnsafePathError):
@@ -367,25 +374,11 @@ def _engine_in_bare(folder: int) -> bool:
 
 
 def reached_mount_id(handle: int) -> bytes | None:
-    """The id of the mount that `handle` is on, as the mount table's first field writes it, read from
-    /proc/self/fdinfo (`mnt_id`, Linux 3.15 and later): the mount a path lookup of P really reached, which the rows of
-    the table at P need not be (#992). None when it cannot be read. Nothing is read through the handle itself."""
-    try:
-        info = os.open(f"/proc/self/fdinfo/{handle}", os.O_RDONLY | os.O_CLOEXEC)
-    except OSError:
-        return None
-    try:
-        text = os.read(info, 4096)
-    except OSError:
-        return None
-    finally:
-        os.close(info)
-    for line in text.split(b"\n"):
-        name, _, value = line.partition(b":")
-        if name == b"mnt_id":
-            value = value.strip()
-            return value if value.isdigit() else None
-    return None
+    """The id of the mount that `handle` is on (_mount_id): the mount a path lookup of P really reached, which the
+    rows of the table at P need not be (#992). None when it cannot be read. A name of its own for what P reaches, which
+    the tests that fake the mount table patch (tests/lib/mount_reach.py); the bare folder's repair reads _mount_id
+    itself, so those fakes never decide it."""
+    return _mount_id(handle)
 
 
 class _MountRow(NamedTuple):
@@ -820,16 +813,21 @@ class Container:
 
     def _on_parent_mount(self, bare: int) -> bool:
         """Whether the handle on P is on the same mount as P's parent, by mount id (#991, point 3), not the root of
-        another mount there. One that cannot be read is not: logged, and the folder is left as it is."""
+        another mount there. One that cannot be read is not, nor are two (#1502): logged, and the folder is left as it
+        is."""
         try:
             parent = os.open(self.mountpoint.parent, os.O_PATH | os.O_DIRECTORY)
             try:
-                return _mount_id(bare) == _mount_id(parent)
+                here, there = _mount_id(bare), _mount_id(parent)
             finally:
                 os.close(parent)
-        except (OSError, ValueError) as exc:
+        except OSError as exc:
             log.event("vault.bare-folder-unchecked", code=type(exc).__name__)
             return False
+        if here is None or there is None:
+            log.event("vault.bare-folder-unchecked", code="mount-id-unreadable")
+            return False
+        return here == there
 
     def _restore_cipher_mode(self) -> None:
         """P.vault/cipher back to 0700 when it is not. gocryptfs gives the volume's root the mode of that folder, and

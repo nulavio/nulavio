@@ -325,6 +325,42 @@ class ContainerTest(StorageCase):
         box._lock_bare_mountpoint()  # its own folder, on the parent's mount: made read-only, as before
         self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), storage.LOCKED_MODE)
 
+    def test_two_unreadable_mount_ids_are_not_the_same_mount(self):
+        # #1502: the bare folder's repair (#991) and the mount P reaches (#992) read a handle's mnt_id through one
+        # helper, which answers None for an id it cannot read. Two Nones are not one mount: with the ids of both the
+        # handle on P and the one on its parent unreadable (the fdinfo cannot be read, or has no mnt_id), the folder is
+        # left as it is and `vault.bare-folder-unchecked` is logged once; the mount P reaches is not known either.
+        box, _vault = self.new_container()
+        real_read = Path.read_bytes
+
+        def fdinfo(how):
+            def read_bytes(path):
+                if path.parent != Path("/proc/self/fdinfo"):
+                    return real_read(path)
+                if how == "unreadable":
+                    raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), str(path))
+                return re.sub(rb"(?m)^mnt_id:.*\n?", b"", real_read(path))  # no mnt_id line
+
+            return mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes)
+
+        events: list = []
+        for how in ("unreadable", "no mnt_id"):
+            with self.subTest(how):
+                os.chmod(box.mountpoint, 0o700)
+                events.clear()
+                with fdinfo(how), mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))):
+                    box._lock_bare_mountpoint()
+                    handle = os.open(box.mountpoint, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        reached = storage.reached_mount_id(handle)
+                    finally:
+                        os.close(handle)
+                self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o700)
+                self.assertEqual([name for name, _ in events], ["vault.bare-folder-unchecked"])
+                self.assertIsNone(reached)
+        box._lock_bare_mountpoint()  # read again: its own folder, on the parent's mount, made read-only as before
+        self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), storage.LOCKED_MODE)
+
     def test_locked_mount_point_takes_no_writes(self):
         box, _ = self.new_container()
         with self.assertRaises(PermissionError):
