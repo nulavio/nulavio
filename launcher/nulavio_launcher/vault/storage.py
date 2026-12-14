@@ -378,20 +378,39 @@ class MountLook(NamedTuple):
     reached_kind: bytes | None
 
     def visible(self) -> _MountRow | None:
-        return _visible_row(self.rows)
+        """The mount visible at P: the one a handle on P reached when it is a row there (_reached_row), else the
+        table's (_visible_row)."""
+        reached = _reached_row(self.rows, self.reached)
+        return reached if reached is not None else _visible_row(self.rows)
 
     def hidden(self) -> bool:
-        """Whether something is mounted at P and a handle on P is known to reach another mount than the one visible
-        there by the table: P's branch is covered by a file system mounted over a folder above it (#992)."""
-        top = self.visible()
-        return top is not None and self.reached is not None and self.reached != top.mount
+        """Whether something is mounted at P and a handle on P is known to reach a mount that is none of the rows
+        there: P's branch is covered by a file system mounted over a folder above it (#992)."""
+        return bool(self.rows) and self.reached is not None and not any(row.mount == self.reached for row in self.rows)
 
 
 def _visible_row(rows: list[_MountRow]) -> _MountRow | None:
-    """The mount visible at P by the table: the last row there that no other row there has as its parent."""
+    """The mount visible at P by the table alone: the last row there that no other row there has as its parent."""
     covered = {row.parent for row in rows}
     visible = [row for row in rows if row.mount not in covered]
     return visible[-1] if visible else None
+
+
+def _reached_row(rows: list[_MountRow], reached: bytes | None) -> _MountRow | None:
+    """The row at P of the mount a handle on P reached, when no other row there has it as its parent; None otherwise.
+    The table can have more than one row at P that no other row there covers: with a folder above P bind-mounted over
+    itself on a shared mount tree (the systemd default), a mount at P gets a peer at the same path under that bind,
+    each with its own parent, and only the one the lookup reaches is visible (#992 review). A row the handle reached
+    that another row at P covers was covered after the handle was taken: not visible. Compared with ==, row by row,
+    last first: a test's stand-in id (tests/lib/mount_reach.py) equals any id, and then means the table's last
+    uncovered row, as _visible_row() reads it."""
+    if reached is None:
+        return None
+    covered = {row.parent for row in rows}
+    for row in reversed(rows):
+        if row.mount not in covered and row.mount == reached:
+            return row
+    return None
 
 
 class Container:
@@ -446,20 +465,31 @@ class Container:
 
     def _own_refusal(self, at_target: list[_MountRow], reached: bytes | None) -> str | None:
         """Why the mount visible at P is not this profile's own volume, or None when it is (#801, #992). It is when it
-        is a gocryptfs volume served from this profile's own P.vault/cipher with the whole of it (mount root "/": a
-        bind mount of one of its folders has the volume's type and source too), the only such row at P (the whole
-        volume bind-mounted over itself has the same fields: the volume under it is covered), and the mount that a
-        handle on P reaches: a file system mounted over a folder above P hides P's whole branch, while the volume's
-        row stays in the table. `reached` None (the handle could not be taken or its mount read) is not the volume."""
-        top = _visible_row(at_target)
-        if top is None or top.kind != b"fuse.gocryptfs" or not self._own_source(top.source):
+        is the mount a handle on P reaches (_reached_row: a file system mounted over a folder above P hides P's whole
+        branch, while the volume's row stays in the table), a gocryptfs volume served from this profile's own
+        P.vault/cipher with the whole of it (mount root "/": a bind mount of one of its folders has the volume's type
+        and source too), with no other row of the whole volume under it in the stack at P (the whole volume
+        bind-mounted over itself has the same fields: the volume under it is covered). A peer of the volume at the
+        same path, one a shared mount tree propagated under a folder above P bind-mounted over itself, is not under
+        it: the lookup reaches one of them, and an unmount at P takes both. `reached` None (the handle could not be
+        taken or its mount read) is not the volume."""
+        top = _reached_row(at_target, reached)
+        shown = top if top is not None else _visible_row(at_target)
+        if shown is None or shown.kind != b"fuse.gocryptfs" or not self._own_source(shown.source):
             return "a volume of another encrypted folder is mounted at the profile's folder"
-        if top.root != b"/":
+        if shown.root != b"/":
             return "a folder of the profile's volume, not the whole volume, is mounted at the profile's folder"
-        if any(row is not top and self._whole_own_volume(row) for row in at_target):
-            return "the profile's volume is mounted at its folder more than once"
-        if reached != top.mount:
+        if top is None:
+            if reached is not None and any(row.mount == reached for row in at_target):
+                return "another mount was made over the profile's volume at its folder"
             return "the profile's folder does not reach its volume: a file system is mounted over a folder above it"
+        by_id = {row.mount: row for row in at_target}
+        seen, below = {top.mount}, by_id.get(top.parent)
+        while below is not None and below.mount not in seen:
+            if self._whole_own_volume(below):
+                return "the profile's volume is mounted at its folder more than once"
+            seen.add(below.mount)
+            below = by_id.get(below.parent)
         return None
 
     def _whole_own_volume(self, row: _MountRow) -> bool:

@@ -11300,6 +11300,73 @@ class VisibleVolumeTest(StorageCase):
             profiles.lock(prof)
             self.assertEqual(table, [])
 
+    def test_a_peer_of_the_volume_under_a_folder_above_it_bound_over_itself_leaves_the_volume_visible(self):
+        # A folder above P bind-mounted over itself (hardening guides do it for nodev or nosuid) on a shared mount tree
+        # (the systemd default): a mount at P then has a peer at the same path under that bind, with its own parent,
+        # and neither row covers the other. The lookup reaches the first one here (as `unshare -rm` showed: rows 2123,
+        # parent 2122, and 2124, parent 1132, reached 2123). Read as the last uncovered row and "the only such row",
+        # the profile's own volume was refused as "mounted more than once", run, the Bridge and status read another
+        # file system there, and a lock refused it as hidden by a mount above P, leaving it open (#992 review).
+        prof, _ = self.encrypted_profile()
+        rows = [self._row(prof, b"40", b"35"), self._row(prof, b"41", b"36")]
+        with self._table(rows, reached=b"40"):
+            box = profiles.container(prof)
+            with self.subTest(reader="own_volume_refusal"):
+                self.assertIsNone(box.own_volume_refusal())
+            with self.subTest(reader="serves_own_volume"):
+                self.assertTrue(box.serves_own_volume())
+            with self.subTest(reader="mount_kinds"):
+                self.assertEqual(box.mount_kinds(), (True, False))
+                self.assertEqual(box.mount_kinds(strict=True), (True, False))
+            with self.subTest(reader="status"):
+                state = profiles.status(prof)
+                self.assertEqual((state["locked"], state.get("other_mount", False)), (False, False))
+        for refused in (False, True):
+            with self.subTest(reader="lock", vault_folder_refused=refused), self._table(rows, reached=b"40") as table:
+                link = storage.Container(prof.path).root
+                if refused:
+                    moved = link.with_name(link.name + ".kept")
+                    link.rename(moved)
+                    os.symlink(self.tmp / "nowhere", link)
+                try:
+                    with mock.patch.object(profile.Profile, "running_pid", autospec=True, return_value=None):
+                        profiles.lock(prof)  # no HiddenVolume: the volume is what P reaches
+                    self.assertEqual(table, [])
+                finally:
+                    if refused:
+                        link.unlink()
+                        moved.rename(link)
+
+    def test_the_volume_under_a_peer_stacked_bind_or_a_later_mount_is_not_the_visible_volume(self):
+        # What the peers above do not loosen. The whole volume bind-mounted over itself under a folder above P bound
+        # over itself (four rows, two peers each) still reads as mounted more than once. And a handle on P that
+        # reached the volume before a bind of it was stacked there (an unlock's or records()' handle, taken before
+        # the table is read) does not make the volume, now covered, the visible one.
+        prof, _ = self.encrypted_profile()
+        cases = {
+            "a stacked bind with its peer": (
+                [
+                    self._row(prof, b"40", b"35"),
+                    self._row(prof, b"41", b"36"),
+                    self._row(prof, b"42", b"40"),
+                    self._row(prof, b"43", b"41"),
+                ],
+                b"42",
+            ),
+            "a handle on the volume, covered since": ([self._row(prof, b"40", b"35"), self._row(prof, b"41", b"40")], b"40"),
+        }
+        for name, (rows, reached) in cases.items():
+            with self._table(rows, reached=reached):
+                box = profiles.container(prof)
+                with self.subTest(name, reader="own_volume_refusal"):
+                    self.assertIsNotNone(box.own_volume_refusal())
+                with self.subTest(name, reader="serves_own_volume"):
+                    self.assertFalse(box.serves_own_volume())
+                with self.subTest(name, reader="mount_kinds"):
+                    self.assertEqual(box.mount_kinds(strict=True), (False, True))
+        with self._table(cases["a stacked bind with its peer"][0], reached=b"42"):
+            self.assertIn("more than once", profiles.container(prof).own_volume_refusal())
+
     def _cover_parent(self, prof: profile.Profile) -> Path:
         """Mount a gocryptfs volume of another folder over P's parent folder, with a folder named as P in it: the
         rows at P stay in the mount table, and a path lookup of P reaches that folder in the cover."""
