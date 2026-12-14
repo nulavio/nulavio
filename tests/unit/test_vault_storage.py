@@ -46,6 +46,7 @@ from nulavio_launcher.vault.providers import Keyring  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # run directly too, not only by tests/run.py
 from fuse_cleanup import unmount_under  # noqa: E402
+from mount_reach import faked_reach  # noqa: E402
 from vault_interrupt import INTERRUPTED_MIGRATION  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -229,6 +230,9 @@ class StorageCase(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {"NULAVIO_HOME": str(self.home)})
         patcher.start()
         self.addCleanup(patcher.stop)
+        reach = faked_reach(storage)  # a faked mount table's visible row is what a handle on P reaches (#992)
+        reach.start()
+        self.addCleanup(reach.stop)
         self.addCleanup(self._cleanup)
 
     def _cleanup(self):
@@ -1811,7 +1815,7 @@ class VaultFolderTest(StorageCase):
                 prof = self._refused_vault_folder(f"failed-look-{number}")
                 table = [b"40 35 0:98 / " + mount_field(prof.path) + volume]
                 looks = []
-                real = storage.Container._mounts_at_mountpoint
+                real = storage.Container._look_at_mountpoint  # the lock's strict look at P since #992
 
                 def rows_at(box, *args, table=table, looks=looks, real=real, **kw):
                     looks.append(True)
@@ -1822,7 +1826,7 @@ class VaultFolderTest(StorageCase):
 
                 with (
                     self._mount_table(live=table) as fusermount,
-                    mock.patch.object(storage.Container, "_mounts_at_mountpoint", autospec=True, side_effect=rows_at),
+                    mock.patch.object(storage.Container, "_look_at_mountpoint", autospec=True, side_effect=rows_at),
                     mock.patch.object(profile.Profile, "running_pid", autospec=True, return_value=None),
                     self.assertRaises(VaultError) as ctx,
                 ):
@@ -3737,12 +3741,15 @@ class VaultFolderTest(StorageCase):
         # between them gave `locked: false` with `other_mount: true`, a covered volume that was never there
         # (#1011 review, round 1). Both come from one read now: the first one here.
         prof, _ = self.encrypted_profile()
-        reads = iter([[(b"40", b"35", b"fuse.gocryptfs", mount_field(storage.Container(prof.path).cipher))]])
+        # The look at P (_look_at_mountpoint since #992): the rows there and the mount a handle on P reached.
+        volume = storage._MountRow(b"40", b"35", b"/", b"fuse.gocryptfs", mount_field(storage.Container(prof.path).cipher))
+        sshfs = storage._MountRow(b"36", b"35", b"/", b"fuse.sshfs", b"host:/home")
+        reads = iter([storage.MountLook([volume], b"40", b"fuse.gocryptfs")])
         with mock.patch.object(
             storage.Container,
-            "_mounts_at_mountpoint",
+            "_look_at_mountpoint",
             autospec=True,
-            side_effect=lambda _box, **_kw: next(reads, [(b"36", b"35", b"fuse.sshfs", b"host:/home")]),
+            side_effect=lambda _box, **_kw: next(reads, storage.MountLook([sshfs], b"36", b"fuse.sshfs")),
         ):
             state = profiles.status(prof)
         self.assertEqual((state["locked"], state.get("other_mount", False)), (False, False))
@@ -11222,6 +11229,138 @@ class MigrationUnderLockTest(unittest.TestCase):
         fd2 = storage._migration_lock(prof_dir, wait=False)
         self.assertIsNotNone(fd2)
         storage._release(prof_dir, fd2)
+
+
+class VisibleVolumeTest(StorageCase):
+    """#992: the rows of the mount table at a profile's folder P are not always the mount a path lookup of P reaches.
+    A bind mount of the profile's whole volume stacked over it, or of one of its folders, has the volume's type and
+    source; and a file system mounted over a folder above P hides P's whole branch while its rows stay in the table."""
+
+    def _row(self, prof: profile.Profile, mount_id: bytes, parent: bytes, root: bytes = b"/") -> bytes:
+        target, cipher = mount_field(prof.path), mount_field(storage.Container(prof.path).cipher)
+        return mount_id + b" " + parent + b" 0:98 " + root + b" " + target + b" rw,nosuid - fuse.gocryptfs " + cipher + b" rw"
+
+    @contextlib.contextmanager
+    def _table(self, rows: list[bytes], reached: bytes):
+        """The faked mount table `rows`, a handle on P reaching the mount `reached`, and a fusermount that takes the top
+        row at P, as the real one does."""
+        table, real = list(rows), subprocess.run
+
+        def run(argv, *args, **kwargs):
+            if Path(argv[0]).name.startswith("fusermount"):
+                covered = {row.split(b" ")[1] for row in table}
+                top = [row for row in table if row.split(b" ")[0] not in covered] or table
+                if top:
+                    table.remove(top[-1])
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            return real(argv, *args, **kwargs)
+
+        with (
+            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda **_kw: list(table)),
+            mock.patch.object(storage, "reached_mount_id", return_value=reached, create=True),
+            mock.patch.object(storage.subprocess, "run", side_effect=run),
+        ):
+            yield table
+
+    def test_a_bind_mount_of_the_profiles_volume_at_its_folder_is_not_the_visible_volume(self):
+        # Case 1: the whole volume bind-mounted over itself at P (same type, source and root "/"), and a folder of the
+        # volume bind-mounted at P (root "/sub", #1061 review). The top row read as the profile's own volume: an
+        # unlock said the profile was open, `status` vouched for a copy of its key file from a nested record, and
+        # `nulavio run` started the engine there. Either reads as another mount now.
+        prof, _ = self.encrypted_profile()
+        cases = {
+            "the whole volume stacked over it": [self._row(prof, b"40", b"35"), self._row(prof, b"41", b"40")],
+            "a folder of the volume alone": [self._row(prof, b"40", b"35", root=b"/sub")],
+            "a folder of the volume over it": [self._row(prof, b"40", b"35"), self._row(prof, b"41", b"40", root=b"/sub")],
+        }
+        for name, rows in cases.items():
+            with self.subTest(name), self._table(rows, reached=rows[-1].split(b" ")[0]):
+                box = profiles.container(prof)
+                self.assertIsNotNone(box.own_volume_refusal())
+                self.assertFalse(box.serves_own_volume())
+                self.assertEqual(box.mount_kinds(), (False, True))
+                self.assertEqual(box.mount_kinds(strict=True), (False, True))
+                self.assertTrue(profiles.status(prof)["locked"])
+        with self.subTest("the volume alone"), self._table([self._row(prof, b"40", b"35")], reached=b"40"):
+            box = profiles.container(prof)
+            self.assertIsNone(box.own_volume_refusal())
+            self.assertTrue(box.serves_own_volume())
+            self.assertEqual(box.mount_kinds(), (True, False))
+
+    def test_a_lock_still_unmounts_a_volume_with_a_bind_mount_of_it_stacked_over_it(self):
+        # Reading the stack as another mount must not leave the volume open: a lock takes the top mount and then every
+        # gocryptfs volume left at P (#1001), so both rows go.
+        prof, _ = self.encrypted_profile()
+        rows = [self._row(prof, b"40", b"35"), self._row(prof, b"41", b"40")]
+        with self._table(rows, reached=b"41") as table:
+            profiles.lock(prof)
+            self.assertEqual(table, [])
+
+    def _cover_parent(self, prof: profile.Profile) -> Path:
+        """Mount a gocryptfs volume of another folder over P's parent folder, with a folder named as P in it: the
+        rows at P stay in the mount table, and a path lookup of P reaches that folder in the cover."""
+        cover, cover_vault = self.new_container("cover")
+        parent = prof.path.parent
+        cover._gocryptfs(["-q", "-nonempty", str(cover.cipher), str(parent)], storage.storage_password(cover_vault))
+        self.addCleanup(subprocess.run, ["fusermount3", "-u", "-z", str(parent)], check=False, capture_output=True)
+        self.assertIn(str(parent.resolve()), storage.mounted_paths())
+        (parent / prof.path.name).mkdir(mode=0o700)
+        return parent / prof.path.name
+
+    def test_a_volume_hidden_by_a_file_system_mounted_over_a_folder_above_it_is_not_the_visible_volume(self):
+        # Case 2: the profile's volume is open at P and another file system is mounted over P's parent folder. The
+        # volume's row at P read as visible, so an unlock of the open profile checked the record it found through the
+        # cover and said the profile was open, and `status` vouched through it.
+        prof, _ = self.encrypted_profile()
+        vault = profiles.unlock(prof, password=PASSWORD)
+        box = profiles.container(prof)
+        self.assertIsNone(box.own_volume_refusal())
+        self.assertTrue(box.records(vault))
+        record = (prof.path / storage.STATE_DIR / "state.json").read_bytes()
+        key_file = box.vault_path.read_bytes()
+        hidden = self._cover_parent(prof)
+        # What the cover holds at P looks like the profile's own: its record and its key file.
+        (hidden / storage.STATE_DIR).mkdir(mode=0o700)
+        (hidden / storage.STATE_DIR / "state.json").write_bytes(record)
+        box.root.mkdir(mode=0o700)
+        box.vault_path.write_bytes(key_file)
+        os.chmod(box.vault_path, 0o600)
+        self.assertTrue(box.gocryptfs_mounted())  # the volume's row is still at P
+        self.assertIsNotNone(box.own_volume_refusal())
+        self.assertFalse(box.serves_own_volume())
+        self.assertEqual(box.mount_kinds(), (False, True))
+        self.assertFalse(box.records(vault))
+        with self.assertRaises(storage.StorageError) as ctx:
+            profiles.unlock(prof, password=PASSWORD)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        vault.lock()
+
+    def _lock_hidden(self, *, refused: bool) -> None:
+        # Case 2, the lock: it read the engine's lock through the cover (Profile.running_pid), and with --force it
+        # signalled the engine of whatever profile the cover has there. With P.vault refused, it ran fusermount on
+        # P, which reaches the cover, and ended `busy`. It now refuses at once, reads no engine lock and unmounts
+        # nothing.
+        prof, _ = self.encrypted_profile()
+        profiles.unlock(prof, password=PASSWORD).lock()
+        self._cover_parent(prof)
+        box = storage.Container(prof.path)
+        if refused:
+            os.symlink(self.tmp / "nowhere", box.root)
+        with (
+            mock.patch.object(profile.Profile, "running_pid", side_effect=AssertionError("read through the cover")),
+            mock.patch.object(storage.subprocess, "run", side_effect=AssertionError("nothing is unmounted")),
+            self.assertRaises(profiles.OtherFileSystem) as ctx,
+        ):
+            profiles.lock(prof, force=True)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIn("above", str(ctx.exception))
+        self.assertTrue(box.gocryptfs_mounted())
+
+    def test_a_lock_refuses_a_volume_hidden_by_a_file_system_mounted_over_a_folder_above_it(self):
+        self._lock_hidden(refused=False)  # P.vault is not in the cover: the profile reads as protected by its volume
+
+    def test_a_lock_with_the_vault_folder_refused_refuses_a_volume_hidden_by_a_mount_above_it(self):
+        self._lock_hidden(refused=True)  # P.vault a link in the cover: the rule of #1111, by the type of the rows
 
 
 if __name__ == "__main__":

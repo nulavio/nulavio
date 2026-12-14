@@ -326,6 +326,11 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
         return
 
     guard = _other_file_system_guard(box, prof) if refused else None
+    if not refused:
+        # The engine's lock is read through P, and with `force` its engine signalled: never through a file system
+        # mounted over a folder above P, which hides the volume whose row is at P (#992). With P.vault refused,
+        # _volume_visible_or_refuse() above has looked already.
+        _look_or_refuse(box, prof)
     pid = prof.running_pid()
     if pid:
         if not force:
@@ -427,17 +432,54 @@ class OtherFileSystem(storage.StorageError):
         self.types = types
 
 
+class HiddenVolume(OtherFileSystem):
+    """A lock request, or the watcher, on a profile whose volume's row is in the mount table at its folder P while a
+    path lookup of P reaches another file system, one mounted over a folder above P (#992): "storage-failed", as
+    OtherFileSystem, naming that file system. The engine's lock is read through P and an unmount runs at P, so the
+    lock would have read, and with --force signalled, the engine of whatever profile that file system has there, or
+    run fusermount on it; it reads nothing, signals nothing and unmounts nothing."""
+
+    def __init__(self, name: str, types: list[str]):
+        storage.StorageError.__init__(
+            self,
+            "storage-failed",
+            f"profile '{printable(name)}': its folder is hidden by another file system ({', '.join(types)}) mounted over "
+            "a folder above it; nothing was unmounted and no engine was signalled. Unmount it yourself, then lock again",
+        )
+        self.types = types
+
+
+def _refuse_hidden(prof: profile.Profile, look: storage.MountLook) -> None:
+    """Raise HiddenVolume when a handle on P reaches another mount than the one visible at P by the table (#992). A
+    handle that could not be taken (P gone, or a volume whose daemon is gone) is not refused here: what a lock does at
+    P then is what it did before."""
+    if look.hidden():
+        types = [_mount_type(look.reached_kind)] if look.reached_kind else ["?"]
+        log.event("vault.lock-other-mount", profile=prof.name, types=types)
+        raise HiddenVolume(prof.name, types)
+
+
+def _look_or_refuse(box: Container, prof: profile.Profile) -> storage.MountLook:
+    """A strict look at P for a lock (#1050), refused when P's volume is hidden by a mount above it (#992)."""
+    try:
+        look = box._look_at_mountpoint(strict_table=True)
+    except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop (storage.UnresolvedFolder, #1109)
+        raise storage.mount_check_failed(printable(prof.name), exc) from None
+    _refuse_hidden(prof, look)
+    return look
+
+
 def _volume_visible_or_refuse(box: Container, prof: profile.Profile) -> bool:
     """With P.vault refused, by the mount table's type field alone (#1111, option 2): whether anything is mounted at
     P, when the mount visible there (the top one, which an unmount at P takes) is a gocryptfs volume, alone or over
     another file system, or nothing is. Anything else visible there (SSHFS alone or over the volume) raises
     OtherFileSystem, which names it. Visible as serves_own_volume() reads it: the last row at P that no other row
     there has as its parent. Strict, as every look of a lock (#1050): a table that cannot be read, or P a link loop,
-    raises mount_check_failed."""
-    try:
-        rows = box._mounts_at_mountpoint(strict_table=True)
-    except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop (storage.UnresolvedFolder, #1109)
-        raise storage.mount_check_failed(printable(prof.name), exc) from None
+    raises mount_check_failed. A volume whose row is visible at P while a path lookup of P reaches a file system
+    mounted over a folder above it raises HiddenVolume, an OtherFileSystem: fusermount at P would take nothing of the
+    profile's (#992)."""
+    look = _look_or_refuse(box, prof)
+    rows = [(row.mount, row.parent, row.kind, row.source) for row in look.rows]
     if not rows:
         return False
     covered = {parent for _mount, parent, _kind, _source in rows}
