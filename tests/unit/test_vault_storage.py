@@ -11815,7 +11815,8 @@ class VisibleVolumeTest(StorageCase):
         # (#1438), but it is not alone at P, and an engine started on the folder's volume under it before the cover
         # may still use it. With one row at P, the one-row check took four layouts as alone that the unlock's rule
         # refuses: another folder's volume, a folder of the volume (root "/sub"), the volume hidden by a mount above
-        # P, and a handle on P whose mount could not be read. They now wait the grace period too.
+        # P, and a handle on P whose mount could not be read. They now wait the grace period too, but for the volume
+        # hidden by a mount above P: since #1496 _Engine refuses it (HiddenVolume) before it reads the engine's lock.
         prof, _ = self.encrypted_profile()
         peers = [self._row(prof, b"40", b"35"), self._row(prof, b"41", b"36")]
         stacked = [*peers, self._row(prof, b"42", b"40"), self._row(prof, b"43", b"41")]
@@ -12059,21 +12060,26 @@ class VisibleVolumeTest(StorageCase):
         # cover, not the mount the volume's row is on, and it is not the volume: refused as hidden, before anything is
         # read, and nothing is unmounted. With P.vault refused (a link) too. The table is the one `unshare -rm` showed
         # (the volume 814 on 140, a cover 818 on 140 over P's parent, and 821 on 818 at P, reached): a FUSE file system
-        # cannot be mounted inside the gocryptfs cover here, as fusermount cannot reach it without allow_root.
+        # cannot be mounted inside the gocryptfs cover here, as fusermount cannot reach it without allow_root. The
+        # inner mount is tmpfs, or a gocryptfs volume that a FUSE program names as the profile's own (type, source and
+        # root as the volume's), which only its device tells from the volume.
         prof, _ = self.encrypted_profile()
         volume = self._row(prof, b"814", b"140").replace(b" 0:98 ", b" 0:112 ")
         cover = b"818 140 0:113 / " + mount_field(prof.path.parent) + b" rw - tmpfs cover rw"
-        inside = b"821 818 0:114 / " + mount_field(prof.path) + b" rw - tmpfs inner rw"
-        rows = [volume, cover, inside]
+        inners = {
+            "tmpfs": b"821 818 0:114 / " + mount_field(prof.path) + b" rw - tmpfs inner rw",
+            "named as the volume": self._row(prof, b"821", b"818").replace(b" 0:98 ", b" 0:114 "),
+        }
         box = storage.Container(prof.path)
         link, moved = box.root, box.root.with_name(box.root.name + ".kept")
-        for refused in (False, True):
+        for (inner, inside), refused in itertools.product(inners.items(), (False, True)):
+            rows = [volume, cover, inside]
             if refused:
                 link.rename(moved)
                 os.symlink(self.tmp / "nowhere", link)
             try:
                 with (
-                    self.subTest(vault_folder_refused=refused),
+                    self.subTest(inner=inner, vault_folder_refused=refused),
                     self._table(rows, reached=b"821") as table,
                     mock.patch.object(profile.Profile, "running_pid", side_effect=AssertionError("read through the cover")),
                 ):

@@ -580,7 +580,8 @@ class Container:
         another encrypted folder alone, or under the profile's own (an unlock takes the own volume over it for the open
         profile, #1438),
         the volume hidden by a mount over a folder above P, and a handle on P that could not be taken or whose mount
-        could not be read (the watcher then waits its grace period, _Engine). With the volume's daemon gone, a handle
+        could not be read (the watcher then waits its grace period, _Engine; a hidden volume never gets there, as
+        _Engine refuses it before it reads the engine's lock, #1496). With the volume's daemon gone, a handle
         on P is still taken: O_PATH opens nothing in the file system it reaches."""
         look = self._look_at_mountpoint()
         every_row_own = bool(look.rows) and all(self._whole_own_volume(row) for row in look.rows)

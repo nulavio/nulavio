@@ -640,7 +640,8 @@ class _Engine:
     one-row check, _protection_volume). Alone: by the rule an unlock goes by, with every row at P the whole volume too
     (Container.volume_alone), so not a second volume over or under the first either (#1076 review), while a peer of
     the volume at P is the volume (#1494). What that rule refuses, a handle on P whose mount could not be read
-    included, waits the grace period as any lock that cannot be read.
+    included, waits the grace period as any lock that cannot be read; a volume hidden by a mount above P is refused
+    before that, below (#1496).
 
     Before every read of the engine's lock, which goes through P, the stack at P is looked at, as a lock request looks
     since #992, with P.vault refused or not (#1496): a volume hidden by a file system mounted over a folder above P, or
