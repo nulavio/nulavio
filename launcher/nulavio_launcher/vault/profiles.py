@@ -433,11 +433,12 @@ class OtherFileSystem(storage.StorageError):
 
 
 class HiddenVolume(OtherFileSystem):
-    """A lock request, or the watcher, on a profile whose volume's row is in the mount table at its folder P while a
-    path lookup of P reaches another file system, one mounted over a folder above P (#992): "storage-failed", as
-    OtherFileSystem, naming that file system. The engine's lock is read through P and an unmount runs at P, so the
-    lock would have read, and with --force signalled, the engine of whatever profile that file system has there, or
-    run fusermount on it; it reads nothing, signals nothing and unmounts nothing."""
+    """A lock request on a profile whose volume's row is in the mount table at its folder P while a path lookup of P
+    reaches another file system, one mounted over a folder above P (#992): "storage-failed", as OtherFileSystem,
+    naming that file system. The engine's lock is read through P and an unmount runs at P, so the lock would have
+    read, and with --force signalled, the engine of whatever profile that file system has there, or run fusermount on
+    it; it reads nothing, signals nothing and unmounts nothing. The watcher gets it only with P.vault refused, through
+    _volume_visible_or_refuse(); otherwise it still follows the engine's lock by path (#992, left open)."""
 
     def __init__(self, name: str, types: list[str]):
         storage.StorageError.__init__(

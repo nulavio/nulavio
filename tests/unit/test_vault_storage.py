@@ -11274,13 +11274,17 @@ class VisibleVolumeTest(StorageCase):
             "a folder of the volume over it": [self._row(prof, b"40", b"35"), self._row(prof, b"41", b"40", root=b"/sub")],
         }
         for name, rows in cases.items():
-            with self.subTest(name), self._table(rows, reached=rows[-1].split(b" ")[0]):
+            with self._table(rows, reached=rows[-1].split(b" ")[0]):
                 box = profiles.container(prof)
-                self.assertIsNotNone(box.own_volume_refusal())
-                self.assertFalse(box.serves_own_volume())
-                self.assertEqual(box.mount_kinds(), (False, True))
-                self.assertEqual(box.mount_kinds(strict=True), (False, True))
-                self.assertTrue(profiles.status(prof)["locked"])
+                with self.subTest(name, reader="own_volume_refusal"):
+                    self.assertIsNotNone(box.own_volume_refusal())
+                with self.subTest(name, reader="serves_own_volume"):
+                    self.assertFalse(box.serves_own_volume())
+                with self.subTest(name, reader="mount_kinds"):
+                    self.assertEqual(box.mount_kinds(), (False, True))
+                    self.assertEqual(box.mount_kinds(strict=True), (False, True))
+                with self.subTest(name, reader="status"):
+                    self.assertTrue(profiles.status(prof)["locked"])
         with self.subTest("the volume alone"), self._table([self._row(prof, b"40", b"35")], reached=b"40"):
             box = profiles.container(prof)
             self.assertIsNone(box.own_volume_refusal())
@@ -11326,14 +11330,19 @@ class VisibleVolumeTest(StorageCase):
         box.vault_path.write_bytes(key_file)
         os.chmod(box.vault_path, 0o600)
         self.assertTrue(box.gocryptfs_mounted())  # the volume's row is still at P
-        self.assertIsNotNone(box.own_volume_refusal())
-        self.assertFalse(box.serves_own_volume())
-        self.assertEqual(box.mount_kinds(), (False, True))
-        self.assertFalse(box.records(vault))
-        with self.assertRaises(storage.StorageError) as ctx:
-            profiles.unlock(prof, password=PASSWORD)
-        self.assertEqual(ctx.exception.code, "storage-failed")
-        vault.lock()
+        self.addCleanup(vault.lock)
+        with self.subTest(reader="own_volume_refusal"):
+            self.assertIsNotNone(box.own_volume_refusal())
+        with self.subTest(reader="serves_own_volume"):
+            self.assertFalse(box.serves_own_volume())
+        with self.subTest(reader="mount_kinds"):
+            self.assertEqual(box.mount_kinds(), (False, True))
+        with self.subTest(reader="records"):
+            self.assertFalse(box.records(vault))
+        with self.subTest(reader="an unlock of the open profile"):
+            with self.assertRaises(storage.StorageError) as ctx:
+                profiles.unlock(prof, password=PASSWORD)
+            self.assertEqual(ctx.exception.code, "storage-failed")
 
     def _lock_hidden(self, *, refused: bool) -> None:
         # Case 2, the lock: it read the engine's lock through the cover (Profile.running_pid), and with --force it

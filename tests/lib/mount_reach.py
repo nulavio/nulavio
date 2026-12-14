@@ -30,9 +30,11 @@ class VisibleMount(bytes):
 def faked_reach(storage):
     """A patcher for `storage.reached_mount_id`: VisibleMount while `storage.mountinfo_lines` is a mock, else the real
     id."""
-    real = storage.reached_mount_id
+    real = getattr(storage, "reached_mount_id", None)  # absent before #992: the tests of #992 then fail, not error
 
     def reached(handle: int):
-        return VisibleMount(b"0") if isinstance(storage.mountinfo_lines, mock.Mock) else real(handle)
+        if isinstance(storage.mountinfo_lines, mock.Mock) or real is None:
+            return VisibleMount(b"0")
+        return real(handle)
 
-    return mock.patch.object(storage, "reached_mount_id", side_effect=reached)
+    return mock.patch.object(storage, "reached_mount_id", side_effect=reached, create=True)
