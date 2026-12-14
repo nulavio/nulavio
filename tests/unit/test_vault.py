@@ -48,8 +48,10 @@ from nulavio_launcher.vault.phone import (
     remove_phone,
     request_signing_input,
     response_key,
+    seal,
     seal_json,
     unseal,
+    unseal_json,
 )
 from nulavio_launcher import log
 from nulavio_launcher.vault import providers
@@ -781,8 +783,45 @@ class FinalStatusTest(VaultTestCase):
                 self.assertEqual(ctx.exception.code, code)
                 self.assertEqual(phone.desktops, {})
 
-    # The body must be the canonical bytes, as Nv1.openStatus reads it: `true` and `1.0` are not the version 1.
+    # The body must read as the status body, as Nv1.openStatus compares it: `true` and `1.0` are not the version 1.
     LOOSE_VERSIONS = (("true", True), ("1.0", 1.0))
+
+    # The status body in an encoding Json.java does not read: only UTF-8, with no byte order mark (#1498).
+    @staticmethod
+    def foreign_encodings(body: dict) -> tuple[tuple[str, bytes], ...]:
+        text = json.dumps(body, separators=(",", ":"), sort_keys=True)
+        return (("UTF-8 with a byte order mark", b"\xef\xbb\xbf" + text.encode()), ("UTF-16", text.encode("utf-16")),
+                ("UTF-16 with no byte order mark", text.encode("utf-16-le")), ("UTF-32", text.encode("utf-32")))  # fmt: skip
+
+    def test_a_sealed_body_is_read_only_as_utf_8(self):
+        key, ad = bytes(sodium.random_bytes(32)), b"nv1-test"
+        body = {"t": "paired", "v": 1}
+        self.assertEqual(unseal_json(key, seal(key, canonical(body), ad), ad), body)
+        for name, plain in self.foreign_encodings(body):
+            with self.subTest(name):
+                with self.assertRaises(ProtocolError) as ctx:
+                    unseal_json(key, seal(key, plain, ad), ad)
+                self.assertEqual(ctx.exception.code, "bad-message")
+
+    def test_a_paired_sealed_in_another_encoding_records_nothing(self):
+        for name, plain in self.foreign_encodings({"t": "paired", "v": 1}):
+            with self.subTest(name):
+                pairing, phone = self.confirmed()
+                box = seal(bytes(pairing._status_key), plain, pairing.invite_id.encode())
+                with self.assertRaises(PhoneRejected) as ctx:
+                    phone.on_paired({"t": "paired", "v": 1, "box": box})
+                self.assertEqual(ctx.exception.code, "bad-status")
+                self.assertEqual(phone.desktops, {})
+
+    def test_an_ok_sealed_in_another_encoding_is_not_a_success(self):
+        for name, plain in self.foreign_encodings({"t": "ok", "v": 1}):
+            with self.subTest(name):
+                unlock, phone, request, _ = self.unlocked()
+                req_id = request["r"]["req_id"]
+                box = seal(bytes(unlock.status[req_id]), plain, req_id.encode())
+                with self.assertRaises(PhoneRejected) as ctx:
+                    phone.on_unlocked({"t": "ok", "v": 1, "box": box})
+                self.assertEqual(ctx.exception.code, "bad-status")
 
     def test_a_paired_sealed_with_a_loose_version_records_nothing(self):
         for name, version in self.LOOSE_VERSIONS:

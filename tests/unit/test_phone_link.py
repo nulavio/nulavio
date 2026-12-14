@@ -61,6 +61,8 @@ class LinkTest(unittest.TestCase):
 
     def test_bad_input_is_refused(self):
         for data, code in ((b"not json\n", "bad-message"), (b'{"no": "type"}\n', "bad-message"), (b"[1]\n", "bad-message"),
+                           (b'\xef\xbb\xbf{"t":"ok"}\n', "bad-message"),  # a byte order mark, which Link.java refuses
+                           ('{"t":"ok"}'.encode("utf-16") + b"\n", "bad-message"),
                            (b"x" * (link.MAX_LINE + 10), "too-large")):  # fmt: skip
             with self.subTest(code=code, data=data[:12]):
                 channel, peer = self.channel_pair()

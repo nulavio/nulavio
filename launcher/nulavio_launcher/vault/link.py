@@ -113,7 +113,7 @@ class Channel:
         line = bytes(self._buffer[:end])
         del self._buffer[: end + 1]
         try:
-            message = json.loads(line)
+            message = json.loads(line.decode("utf-8"))  # UTF-8 only, as Link.java reads a line (#1498)
         except Exception:
             # Not only ValueError: a decoder that gives up on a deep line raises RecursionError (Python 3.12,
             # #687). Whatever the line does to the parser, it is a bad message the caller can skip (U-T29).
