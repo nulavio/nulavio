@@ -659,9 +659,9 @@ const LINK_TO_PATH = "/home/me/work-profile"; // a link to the profile's folder
 const FOREIGN_VOLUME = ["fuse.gocryptfs", "/home/me/Private.vault/cipher"];
 // #1495: a bind mount of one of the profile's own volume's folders: its type and source, the folder as its root.
 const FOLDER_BIND = ["fuse.gocryptfs", null, "/Default"];
-// A profile under a parent folder that is a link (/home/me/profiles -> /data/profiles).
 // #1513: the mount table layouts at P that the launcher's own_volume_refusal() is checked against too.
 const LAYOUTS = JSON.parse(readFileSync(new URL("./mount_layouts.json", import.meta.url), "utf8"));
+// A profile under a parent folder that is a link (/home/me/profiles -> /data/profiles).
 const LINKED_PARENT = {
   path: "/home/me/profiles/other",
   realPaths: [
