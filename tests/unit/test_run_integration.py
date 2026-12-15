@@ -77,6 +77,9 @@ class ContainerMountTest(unittest.TestCase):
             ):
                 self.assertEqual(run[run.index(mount) - 1], "-v", mount)
             self.assertTrue(artifacts.is_dir() and asan.is_dir())
+            # The container is told which image it is: the site's captures name it in their provenance (#908).
+            named = f"NULAVIO_INTEGRATION_IMAGE={IMAGE}"
+            self.assertEqual(run[run.index(named) - 1], "-e", named)
 
     def test_a_path_with_a_colon_is_refused_before_anything_is_built_or_made(self):
         """#891: `podman run -v src:dst` splits at ':', so such a path would be refused by podman or read as another
@@ -101,6 +104,37 @@ class ContainerMountTest(unittest.TestCase):
                 # Neither directory was made, the one with the colon included.
                 expected = {"bin", script.parents[2].name, "install", install.name}
                 self.assertEqual(sorted(p.name for p in tmp.iterdir()), sorted(expected))
+
+    def test_a_clean_named_link_to_a_path_with_a_colon_is_refused_by_its_resolved_path(self):
+        """#1540: the runner resolves the install directory and the two directories before it checks them, so a link
+        whose own name is clean but whose target has a ':' is refused too, naming the target, and nothing is made in
+        it. (The checkout is mounted by the path the script was run from, not resolved, so a link to it mounts as is.)"""
+        for case in ("install", "artifacts", "asan"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                tmp = Path(directory)
+                script, install, log, env = self.scaffold(tmp)
+                artifacts, asan = tmp / "artifacts", tmp / "asan"
+                target = tmp / "ta:rget"
+                if case == "install":
+                    self.install(target)
+                    install = tmp / "linked"
+                else:
+                    target.mkdir()
+                    if case == "artifacts":
+                        artifacts = tmp / "linked" / "run"
+                    else:
+                        asan = tmp / "linked" / "logs"
+                (tmp / "linked").symlink_to(target, target_is_directory=True)
+                env |= {"NULAVIO_TEST_ARTIFACTS": str(artifacts), "NULAVIO_ASAN_LOG_DIR": str(asan)}
+                done = self.run_script(script, install, env)
+                self.assertEqual(done.returncode, 2, done.stderr)
+                named = {"install": "ta:rget", "artifacts": "ta:rget/run", "asan": "ta:rget/logs"}[case]
+                self.assertIn(f"/{named} has a ':', which podman's -v cannot mount", done.stderr)
+                self.assertFalse(log.exists(), done.stderr)  # not even the image was built
+                # Nothing was made, in the link's target or beside it.
+                expected = {"bin", script.parents[2].name, "install", "linked", "ta:rget"}
+                self.assertEqual(sorted(p.name for p in tmp.iterdir()), sorted(expected))
+                self.assertEqual(sorted(p.name for p in target.iterdir()), ["nulavio"] if case == "install" else [])
 
     def test_the_host_mode_mounts_nothing_and_is_not_checked(self):
         """Without NULAVIO_INTEGRATION_IMAGE the suite runs on this host: no path is mounted, so none is refused. The

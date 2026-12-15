@@ -9,7 +9,7 @@ a development package of this tree):
 1. **capture** (needs the build; runs where the integration tests run). Each scene drives a throwaway
    profile of tests/lib/harness.GeckoProfileSession through Marionette, as the integration tests do,
    and writes the window's own pixels (WebDriver:TakeScreenshot of the browser window) as PNG frames,
-   plus ``timeline.json``: when each frame is shown, where the scripted cursor is, the clicks, the
+   plus ``timeline.json``: when each frame is shown (and its SHA-256), where the scripted cursor is, the clicks, the
    captions and a transcript read from the DOM. Standard library only. It is started by name through
    the integration runner, which runs it in the release test container (FUSE for the Vault):
 
@@ -306,7 +306,8 @@ class Recorder:
         self.scale = size[0] / inner
         name = f"{len(self.frames):04d}.png"
         (self.dir / name).write_bytes(data)
-        self.frames.append({"t": round(self.t, 3), "file": name})
+        # Its hash too: scene_stills.py cuts this frame only, not one of the same name and size another run left (#908).
+        self.frames.append({"t": round(self.t, 3), "file": name, "sha256": hashlib.sha256(data).hexdigest()})
         if poster:
             self.poster = name
         return name
@@ -941,14 +942,32 @@ def torn_down(s) -> None:
     """Clean the session up, then check that its folder is gone. The clean-up (tests/lib/harness.GeckoProfileSession,
     #1046, #1289) stops the session's processes, unmounts the Vault volumes under the folder, reads the mount table again
     and raises while one is still mounted, naming what was left and keeping the folder; then it removes the folder,
-    ignoring errors. That error is the one the scene raises: the folder is checked only once the clean-up returned, since
-    an error raised by a later teardown step would replace it (ExitStack chains nothing when the scene itself passed). A
+    ignoring errors. That error is the one the scene raises: the folder is checked only once the clean-up returned, and
+    the step after this one (`after_an_error`) adds its own error to it as a note instead of replacing it (#1540). A
     folder still there after a clean-up that returned means something of the session was left, so the scene fails.
     Nothing here unmounts first: a lazy detach before the processes stop would take a volume out of the mount table
     that the clean-up checks while it was still in use."""
     s.cleanup()
     if os.path.lexists(s.tmp):
         raise RuntimeError(f"the session's folder {s.tmp} is still there after its clean-up")
+
+
+def after_an_error(step, what: str):
+    """A teardown step for ExitStack.push that runs `step` and does not replace an error already raised: the clean-up's
+    names what was left, the scene's what failed. Its own error is added to that one as a note (ExitStack would raise it
+    instead and, when the scene itself passed, drop the earlier one, #1540); with no error before it, it fails the
+    scene."""
+
+    def exit_(_kind, error, _tb) -> bool:
+        try:
+            step()
+        except Exception as later:
+            if error is None:
+                raise
+            error.add_note(f"{what} failed too: {later!r}")
+        return False
+
+    return exit_
 
 
 # -- capture: scenes -----------------------------------------------------------------------------
@@ -1053,7 +1072,7 @@ class Scenes:
         others: list = []
         with contextlib.ExitStack() as teardown:  # last in, first out; each step runs whatever the others did
             fixtures = Fixtures(locale)
-            teardown.callback(fixtures.close)
+            teardown.push(after_an_error(fixtures.close, "closing the fixture server"))
             s = self.session(locale)
             teardown.callback(torn_down, s)
             teardown.callback(quit_all, others)
