@@ -8,6 +8,15 @@ through the running instance. With the Downloads and data folders reached
 through symlinks, the confined browser uses the real profile and a download
 lands in the real folder (#711); so it does with the home folder itself a
 symlink in a hidden folder, which also keeps the desktop's settings (#722).
+
+The profile chooser's check of a protected profile's folder (#1495: a handle on it through js-ctypes, its mount read
+from /proc/self/fdinfo) cannot run here as test_profile_chooser.py runs it (#1514): `nulavio run --confined` starts a
+launcher profile with `--profile`, which is not in the engine's profile group, so the Shell does not open the chooser
+there (NulavioProfiles.availability, "unregistered"); the group's profiles are started by the engine, never confined
+(docs/security/phase5-spikes.md); and inside, only the profile and Downloads are put back (confine.wrap), so `P.vault`,
+the other profiles' folders and the Vault's helper are not there, and the chooser would read any folder it could see
+as a plain profile, before it takes a handle. What test_05 checks instead is the part confinement could change: the
+engine's parent process takes such a handle on its own profile folder and reads its mount, as the chooser does.
 """
 
 from __future__ import annotations
@@ -150,6 +159,41 @@ class ConfinedRunTest(unittest.TestCase):
         result = self.session.nulavio("run", "--confined", "--dry-run", "--allow-weakened", "--profile", "confined", check=False)
         self.assertEqual(result.returncode, 1)
         self.assertIn("already open", result.stderr)
+
+    def test_05_the_engine_reads_the_mount_a_handle_on_its_profile_folder_is_on(self):
+        """#1514: what the chooser's check of a folder does (browser/shell/chooser/chooser.mjs, `mounted` and `mountOf`,
+        #1495), from the confined engine's parent process: open(2) through js-ctypes with O_PATH | O_CLOEXEC on the
+        profile's folder, its links followed as nsIFile's normalize() follows them, `mnt_id` read from
+        /proc/self/fdinfo, and that id found among the rows of /proc/self/mountinfo at that folder (here the profile's
+        own bind mount), the paths compared byte for byte after the table's escapes are undone."""
+        seen = self.chrome_async(
+            "const [given] = arguments;"
+            "const file = Cc['@mozilla.org/file/local;1'].createInstance(Ci.nsIFile); file.initWithPath(given);"
+            "file.normalize(); const where = file.path;"
+            'const { ctypes } = ChromeUtils.importESModule("resource://gre/modules/ctypes.sys.mjs");'
+            "const lib = ctypes.open('a.out');"
+            "try {"
+            " const open = lib.declare('open', ctypes.default_abi, ctypes.int, ctypes.char.ptr, ctypes.int, ctypes.int);"
+            " const close = lib.declare('close', ctypes.default_abi, ctypes.int, ctypes.int);"
+            " const fd = open(where, 0o10000000 | 0o2000000, 0);"  # O_PATH | O_CLOEXEC, as the chooser's
+            " if (fd < 0) { return {handle: false, errno: ctypes.errno}; }"
+            " let info, table;"
+            " try {"
+            "  info = new TextDecoder().decode(await IOUtils.read(`/proc/self/fdinfo/${fd}`, {maxBytes: 4096}));"
+            "  table = await IOUtils.read('/proc/self/mountinfo', {maxBytes: 4 * 1024 * 1024});"
+            " } finally { close(fd); }"
+            " const bytewise = new TextDecoder('windows-1252');"
+            " const unescape = f => f.replace(/\\\\([0-7]{3})/g, (_m, o) => String.fromCharCode(parseInt(o, 8)));"
+            " const wanted = bytewise.decode(new TextEncoder().encode(where));"
+            " const rows = bytewise.decode(table).split('\\n').map(line => line.split(' '))"
+            "  .filter(fields => unescape(fields[4] ?? '') === wanted).map(fields => fields[0]);"
+            " return {handle: true, mount: /^mnt_id:\\s*(\\d+)\\s*$/m.exec(info)?.[1] ?? null, rows, where};"
+            "} finally { lib.close(); }",
+            [str(self.session.profile_dir)],
+        )
+        self.assertTrue(seen.get("handle"), seen)
+        self.assertIsNotNone(seen["mount"], seen)
+        self.assertIn(seen["mount"], seen["rows"], seen)
 
 
 @unittest.skipUnless(harness.engine_available() and bwrap_works(), "needs a Gecko engine and a working bubblewrap")

@@ -254,12 +254,10 @@ class ProfileChooserTest(unittest.TestCase):
         self.stop_instance(path)
         self.assert_locks_again(path)
 
-    def test_01b_an_unlocked_profile_reads_as_unlocked_and_starts_without_its_secret(self):
-        """#1080. The chooser read the mount table with IOUtils.readUTF8, which reads as many bytes as the file's size,
-        and /proc's files have none: no volume was ever seen at a profile's folder. An unlocked protected profile then
-        read as locked, its card said so, and choosing it did not start it."""
-        profile_id = self.create_protected("Aberto")
-        path = self.profile_path(profile_id)
+    def starts_unlocked(self, profile_id: int, path: Path) -> None:
+        """Unlocks the protected profile at `path` as the Vault's unlock page does, without its watcher, then chooses it in
+        the chooser: its card has no lock, and it starts as it is, with no unlock step and no notice (test_01b,
+        test_01c)."""
         helper = "const { helper } = ChromeUtils.importESModule(args[0] + '/NulavioVault.sys.mjs');"
 
         def lock() -> None:
@@ -272,7 +270,7 @@ class ProfileChooserTest(unittest.TestCase):
 
         self.addCleanup(lock)
         self.addCleanup(stop)  # run first (last in, first out): never locked under its engine
-        # Unlocked as the Vault's unlock page does it, without its watcher: nothing locks it again during the test.
+        # Without its watcher: nothing locks it again during the test.
         unlocked = self.call(
             helper + "return helper({op: 'unlock', path: args[1], method: 'password', secret: args[2], autolock: false});",
             SHELL,
@@ -291,13 +289,52 @@ class ProfileChooserTest(unittest.TestCase):
             "dialog": (self.dialog() or {}).get("headline"),
             "started": bool(self.instances(path)),
         }
-        # Its card has no lock, and chosen it starts as it is: no unlock step, no notice.
+        # Its card has no lock, and chosen it starts as it is: no unlock step, no notice. A profile whose folder could
+        # not be checked has no lock on its card either (lockStates), but choosing it shows a notice and starts nothing.
         self.assertEqual(seen, {"lock": None, "described as locked": False, "dialog": None, "started": True})
         self.assertTrue(harness.wait_until(lambda: self.call("return !W();"), timeout=10), "the chooser stayed open")
         self.assertTrue(
             harness.wait_until(lambda: (path / "lock").is_symlink(), timeout=60), "the engine did not take the profile"
         )
         self.stop_instance(path)
+
+    def test_01b_an_unlocked_profile_reads_as_unlocked_and_starts_without_its_secret(self):
+        """#1080. The chooser read the mount table with IOUtils.readUTF8, which reads as many bytes as the file's size,
+        and /proc's files have none: no volume was ever seen at a profile's folder. An unlocked protected profile then
+        read as locked, its card said so, and choosing it did not start it."""
+        profile_id = self.create_protected("Aberto")
+        self.starts_unlocked(profile_id, self.profile_path(profile_id))
+
+    def test_01c_a_profile_whose_folder_has_non_ascii_characters_starts_the_same(self):
+        """#1514. Since #1495 the chooser takes a handle on the profile's folder with open(2) through js-ctypes, the path
+        passed as a JS string for a `char*` (Firefox 162's CTypes.cpp writes it as UTF-8 and refuses a lone surrogate),
+        and compares it byte for byte with the mount table's. A folder named by the engine has only its salt and the
+        localized default name, so this one is made by the test with non-ASCII characters in its name and handed to the
+        profile service as an existing folder, as the engine's own ``createNewProfile`` takes one."""
+        folder = "perfil-joão-ç"
+        profile_id = self.call(
+            "const { helper } = ChromeUtils.importESModule(args[0] + '/NulavioVault.sys.mjs');"
+            "const dir = Services.dirsvc.get('DefProfRt', Ci.nsIFile); dir.append(args[1]);"
+            "await IOUtils.makeDirectory(dir.path, {permissions: 0o700, ignoreExisting: false});"
+            "const profile = await SPS.createNewProfile(false, dir, 'nulavio-shell');"
+            "await SPS.createProfileInitialFiles(dir, 'nulavio-shell');"
+            "await profile.setNameAsync(args[2]);"
+            # As NulavioVault.createProtected: a profile left without its protection is removed, not kept.
+            "try { await helper({op: 'encrypt', path: profile.path, password: args[3], keyring: false}); }"
+            "catch (e) { await P.remove(profile.id, {lastUnprotected: true}).catch(console.error); throw e; }"
+            "return profile.id;",
+            SHELL,
+            folder,
+            "João",
+            PASSWORD,
+        )
+        path = self.profile_path(profile_id)
+        # The path the chooser gets is the one made here, its non-ASCII characters and all, and it is protected.
+        self.assertEqual(path.name, folder)
+        self.assertFalse(str(path).isascii(), path)
+        self.assertTrue(storage.Container(path).vault_path.is_file())
+        self.assertFalse(storage.Container(path).mounted())
+        self.starts_unlocked(profile_id, path)
 
     def test_02_going_back_starts_nothing_and_the_recovery_code_is_offered(self):
         profile_id = self.create_protected("Trabalho")
