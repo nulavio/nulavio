@@ -407,8 +407,10 @@ class LockedGroupProfileTest(unittest.TestCase):
         try:
             self.m.navigate("about:blank")
             self.m.chrome("if (window.gDialogBox?.isOpen) { window.gDialogBox.dialog?.close(); }")
-            self.m.chrome(TYPE_JS, [self.server.url("/page/ruled-beside-the-mount")])
-            time.sleep(0.3)  # as the other typed addresses here: the address bar takes the text before the Enter key
+            typed = self.server.url("/page/ruled-beside-the-mount")
+            self.m.chrome(TYPE_JS, [typed])
+            held_text = lambda: self.m.chrome("return gURLBar.untrimmedValue ?? gURLBar.value;")  # noqa: E731
+            self.assertEqual(harness.wait_until(lambda: held_text() == typed, timeout=10), True, held_text())
             self.m.chrome(TYPE_JS.replace("gURLBar.select();", ""), ["\n"])
             tabs = lambda: self.m.chrome("return gBrowser.browsers.map(b => b.currentURI.spec);")  # noqa: E731
             blocked = harness.wait_until(lambda: [u for u in tabs() if "/routing/blocked.html" in u], timeout=60)
