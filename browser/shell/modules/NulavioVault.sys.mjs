@@ -74,11 +74,21 @@ function checkSecret(value) {
   return value;
 }
 
+// What the helper's "storage-failed" says beside it for a folder at `P.plaintext-migrating` with a file system mounted
+// at a folder inside it (the launcher's storage.MOUNTED_INSIDE, #991): refused, since it may be the protection's own
+// folder, and kept as it is, the mount included. The Shell says it as "staging-mounted-inside" (#1493), whose words
+// (err_*, the chooser's notice) name that folder and say to move nothing, as `nulavio run` and `nulavio vault status`
+// do; any other "storage-failed" stays as it is.
+const MOUNTED_INSIDE = "a folder with a file system mounted inside it";
+
 /** One request to the Vault helper; resolves to its JSON answer or throws its error code. */
 export async function helper(request, timeoutMs = TIMEOUT_MS) {
   try {
     return await lazy.callTool(["vault", "api"], request, timeoutMs);
   } catch (e) {
+    if (e?.code === "storage-failed" && e?.what === MOUNTED_INSIDE) {
+      fail("staging-mounted-inside");
+    }
     fail(e.code ?? "helper-failed");
   }
 }

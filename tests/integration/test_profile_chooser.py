@@ -27,10 +27,12 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
+from fuse_cleanup import unmount_under
 from vault_interrupt import INTERRUPTED_MIGRATION
 
 from nulavio_launcher import profile
 from nulavio_launcher.vault import sodium, storage
+from nulavio_launcher.vault.core import Vault
 
 PASSWORD = "artificial pass 43"
 READY = sodium.available() and storage.tools_available()
@@ -931,6 +933,124 @@ class ProfileChooserTest(unittest.TestCase):
         os.symlink(target, new)
         os.utime(new, (made, made), follow_symlinks=False)
         return new
+
+    def test_02j_a_staged_folder_with_a_file_system_mounted_inside_it_is_named_and_kept(self):
+        """#1493. A folder at `P.plaintext-migrating` with a file system mounted at a folder inside it is refused by the
+        helper's `status` as "storage-failed" (#991), which the chooser said as any "storage-failed": "migrating", try
+        again in a moment, naming neither the folder nor what to do. It says "staging-mounted-inside" now: the staged
+        folder named, move nothing, the mount included. The protection is stopped as test_02f stops it (no key file
+        yet), and the file system is another container's gocryptfs volume mounted by this user at a folder inside the
+        staged one, as tests/unit/test_vault_storage.py's mount_other() mounts one (TB6)."""
+        profile_id = self.call("return P.create({name: 'Montado'});")
+        path = self.profile_path(profile_id)
+        staging = path.with_name(path.name + ".plaintext-migrating")
+        box = storage.Container(path)
+        script = self.session.tmp / "vault-interrupt.py"
+        script.write_text(INTERRUPTED_MIGRATION)
+        files = [f"file{i}.txt" for i in range(10)]
+        launcher = Path(storage.__file__).resolve().parents[2]
+        sub = staging / "sub"
+        marker = "the mount's own file"
+
+        def stop() -> None:
+            # A failure below must not leave an engine on P: asked to stop, then killed if it did not, as test_02f does.
+            for sig, wait in ((signal.SIGTERM, 30), (signal.SIGKILL, 10)):
+                self.signal_instances(path, sig)
+                if harness.wait_until(lambda: not self.instances(path), timeout=wait):
+                    return
+
+        def unmount() -> None:
+            # Nothing stays mounted, whatever failed: the folder inside the staged one, or inside P had it been moved
+            # back there with the mount (an undo that went past it). Detached lazily, as the unit tests' clean-up does,
+            # and never under an engine still on P: one that outlived the kill leaves the mounts to the session's
+            # clean-up, which stops its processes before it unmounts (#1038).
+            for root in (staging, path):
+                if self.instances(path):
+                    return
+                unmount_under(Path(os.path.realpath(root)), storage.mounted_paths())
+
+        self.addCleanup(unmount)
+        self.addCleanup(stop)  # run first (last in, first out); an error in it does not skip the unmount
+
+        for name in files:
+            (path / name).write_text(f"kept {name}")
+        done = subprocess.run(  # nosemgrep: nulavio-py-secret-in-argv -- artificial password of a throwaway test vault
+            [sys.executable, "-I", str(script), str(launcher), str(path), "kill-after-rename", PASSWORD],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        self.assertTrue(staging.is_dir())
+        self.assertFalse(path.exists())
+        self.assertFalse(box.vault_path.exists())
+
+        # Another container's volume, mounted at a folder inside the staged one, with a file of its own in it.
+        other = storage.Container(self.session.tmp / "montado-other")
+        other.root.mkdir(mode=0o700)
+        vault = Vault.create(other.vault_path)
+        vault.add_password(PASSWORD, {"ops": 1, "mem": 8 * 1024 * 1024})
+        vault.save()
+        other.init(vault)
+        sub.mkdir()
+        other._gocryptfs(["-q", "-nosyslog", str(other.cipher), str(sub)], storage.storage_password(vault))
+        self.assertTrue(os.path.ismount(sub))
+        (sub / "kept.txt").write_text(marker)
+
+        self.open_chooser()
+        try:
+            # The card's click goes to the chooser's launchProfile (its LaunchProfile event), which does not hand back
+            # what it decided: the launch it starts is kept on the window, to be awaited once the notice is closed.
+            self.call(
+                "const s = S(); const launch = s.launchProfile;"
+                "s.launchProfile = (...a) => (W().nulavioLaunch = launch.apply(s, a));"
+                "card(args[0]).click(); return true;",
+                profile_id,
+            )
+            self.assertTrue(harness.wait_until(lambda: (self.dialog() or {}).get("open"), timeout=30), "nothing was said")
+            notice = self.dialog()
+            said = self.call(
+                "return new Localization(['nulavio/chooser.ftl'])"
+                ".formatValue('nulavio-chooser-staging-mounted-inside', {entry: args[0], folder: args[1]});",
+                str(staging),
+                str(path),
+            )
+            self.assertIn(str(staging), said)
+            self.assertNotEqual(said, self.word("migrating"))
+            expected = (self.word("staging-mounted-inside-headline"), said)
+            self.assertEqual((notice["headline"], notice["status"]), expected, notice)
+            self.assertEqual(notice["described"], said)  # #1146: the folder is read on entry
+            self.assertFalse(notice["password"] or notice["recovery"])
+            self.shoot("10-staging-mounted-inside")
+            self.call("D().getElementById('nulavio-unlock-cancel').click(); return true;")
+            self.assertTrue(harness.wait_until(lambda: self.dialog() is None, timeout=5))
+            # The launch is over: a launch that went on starts the engine (synchronously) and then closes the chooser.
+            ended = (
+                "const w = W(); if (!w) return 'closed'; if (!w.nulavioLaunch) return 'not asked';"
+                "await w.nulavioLaunch; return w.closed ? 'closed' : 'kept';"
+            )
+            self.assertEqual(self.call(ended), "kept", "the launch went on")
+            self.assertEqual(self.instances(path), [], "started beside the staged folder")
+            # Kept as it was: the staged files, the mount and its file; no P and no key file made.
+            self.assertTrue(staging.is_dir())
+            self.assertTrue(set(files) <= {p.name for p in staging.iterdir()}, sorted(p.name for p in staging.iterdir()))
+            self.assertTrue(os.path.ismount(sub))
+            self.assertEqual((sub / "kept.txt").read_text(), marker)
+            self.assertFalse(path.exists())
+            self.assertFalse(box.vault_path.exists())
+
+            # The mount alone was refused: once it is gone, the chooser settles the protection (undone) and lets the
+            # launch go on, as in test_02f's first window; the profile is plain again for the tests after this one.
+            subprocess.run(["fusermount3", "-u", str(sub)], check=True, capture_output=True)
+            self.assertIs(self.call("return S().nulavio.beforeLaunch(D(), await SPS.getProfile(args[0]));", profile_id), True)
+            self.assertFalse(staging.exists())
+            self.assertEqual(box.mount_kinds(), (False, False))
+            self.assertFalse(box.root.exists())
+            self.assertTrue(set(files) <= {p.name for p in path.iterdir()}, sorted(p.name for p in path.iterdir()))
+            self.assertIsNone(self.dialog())
+            self.assertEqual(self.instances(path), [])
+        finally:
+            self.close_chooser()
 
     def test_03_at_start_up_the_unlocked_profile_is_the_one_handed_to_the_engine(self):
         """The start-up chooser is the same page with the engine's parameter block (window.arguments): on launch it
