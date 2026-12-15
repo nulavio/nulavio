@@ -2460,7 +2460,8 @@ class VaultFolderTest(StorageCase):
         # #991: with nothing mounted in P.vault at destroy()'s strict look, a file system mounted at a folder inside it
         # after that look (here as P is removed) was walked, made writable and deleted by path (shutil.rmtree), and only
         # its mount point's removal failed (EBUSY). P.vault is deleted through handles now, each folder's on the mount
-        # P.vault's parent is on (device and mount id): "busy", and the files on that mount are kept.
+        # P.vault's parent is on, by mount id alone (a Btrfs subvolume has a device of its own on the same mount): "busy",
+        # and the files on that mount are kept.
         box, _vault = self.new_container("late-vault-mount")
         late: list = []
         real_rmdir = os.rmdir
