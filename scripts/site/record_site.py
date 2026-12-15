@@ -236,6 +236,22 @@ def vtt_time(seconds: float) -> str:
     return f"{at // 3_600_000:02d}:{at // 60_000 % 60:02d}:{at // 1000 % 60:02d}.{at % 1000:03d}"
 
 
+def shown_at(t: float) -> float:
+    """When the encoded video first shows what was captured at t: at its first frame at or after t, since each video
+    frame shows the last capture at or before its own time (compose_frames, frame_at). scene_stills.shown_s follows
+    the same rule."""
+    i = max(0, math.ceil(t * FPS) - 1)
+    while i / FPS < t:
+        i += 1
+    return round(i / FPS, 3)
+
+
+def shown_captions(captions: list[dict]) -> list[dict]:
+    """The captions as the video shows them: each one from the first frame that shows the capture it describes, so a
+    cue that names the window a scene cuts to never comes up before the window does."""
+    return [{**cue, "t": shown_at(cue["t"])} for cue in captions]
+
+
 def webvtt(captions: list[dict], end: float) -> str:
     """WebVTT for the scene's captions: each one lasts until the next starts, the last until the end."""
     lines = ["WEBVTT", ""]
@@ -299,7 +315,9 @@ class Recorder:
         self.t += seconds
 
     def watch(self, m, seconds: float, until=None, after: float = 0.6) -> None:
-        """Frames at the real pace for `seconds`, or until `until()` holds and `after` more seconds have passed."""
+        """Frames at the real pace for `seconds`, or until `until()` holds and `after` more seconds have passed. Once it
+        holds, the frames go on for `after` seconds even past `seconds`: a state first seen on the last allowed look
+        is still filmed, and what the scene reads from it is on screen."""
         start, t0, met = time.monotonic(), self.t, None
         while True:
             self.t = t0 + (time.monotonic() - start)
@@ -307,7 +325,8 @@ class Recorder:
             now = time.monotonic() - start
             if until is not None and met is None and until():
                 met = now
-            if (met is not None and now - met >= after) or now >= seconds:
+            done = (now - met >= after) if met is not None else now >= seconds
+            if done:
                 break
         self.t = t0 + (time.monotonic() - start)
         if until is not None and met is None:
@@ -723,20 +742,25 @@ def prepare_profile(harness, path: Path, locale: str) -> None:
     add_prefs(harness, path, recording_prefs(locale))
 
 
+# Waits until each tab of `tabs` has finished loading an http address, then sets `loaded` to each tab's address and the
+# address of the document it shows, for `pages_loaded` to check: a tab that could not load its page has finished too,
+# with the address it asked for and Gecko's error page as its document.
 TABS_LOADED = """
   await Promise.all(tabs.map(t => new Promise(resolve => {
     const check = () => (t.linkedBrowser.currentURI.spec.startsWith('http') && !t.hasAttribute('busy'))
       ? resolve() : setTimeout(check, 100);
     setTimeout(check, 300);
   })));
+  const loaded = tabs.map(t => [t.linkedBrowser.currentURI.spec, t.linkedBrowser.documentURI?.spec ?? null]);
 """
 OPEN_PAGES = (
     "const old = [...gBrowser.tabs]; const tabs = args[0].map(u => gBrowser.addTrustedTab(u));"
     "gBrowser.selectedTab = tabs[0]; for (const t of old) gBrowser.removeTab(t);"
     + TABS_LOADED
-    + "gBrowser.selectedBrowser.focus(); gURLBar.blur();"
+    + "gBrowser.selectedBrowser.focus(); gURLBar.blur(); return loaded;"
 )
-RELOAD_PAGES = "const tabs = [...gBrowser.tabs]; for (const t of tabs) gBrowser.reloadTab(t);" + TABS_LOADED
+RELOAD_PAGES = "const tabs = [...gBrowser.tabs]; for (const t of tabs) gBrowser.reloadTab(t);" + TABS_LOADED + "return loaded;"
+SELECTED_LOADED = "const tabs = [gBrowser.selectedTab];" + TABS_LOADED + "return loaded;"
 # The bundled content blocker says on its button when a tab loaded before it was ready: its "-loading" icon, or a "!".
 # That can happen when the script opens a page in the first seconds of a profile's first start. Reloading the tabs is
 # what clears it.
@@ -744,6 +768,36 @@ BLOCKER_LATE = (
     "return [...document.querySelectorAll('.unified-extensions-item-action-button')].some(b =>"
     " b.getAttribute('badge') === '!' || (b.getAttribute('style') ?? '').includes('-loading.'));"
 )
+
+
+def pages_loaded(loaded: list) -> None:
+    """Each tab shows the page at its address. While Gecko shows its own error page (a refused connection, a reset,
+    a certificate), the tab keeps the address it asked for and is no longer busy: only the document's address tells
+    them apart (`about:neterror`, `about:certerror`). A window or a routed tab is filmed only once this holds."""
+    wrong = [f"{asked} shows {shown or 'no document'}" for asked, shown in loaded if shown != asked]
+    if not loaded or wrong:
+        raise RuntimeError(f"a tab did not load its page: {wrong or 'no tab'}")
+
+
+BLOCKER_RELOADS = 10  # reloads of a window whose tabs the content blocker marks as late, before the scene fails
+
+
+def blocker_settled(m) -> None:
+    """Two seconds without the content blocker's late mark on any tab, looked for after the pages open and again
+    after each reload, the last one included: the window is filmed only once it held."""
+    for reloads in range(BLOCKER_RELOADS + 1):
+        late = False
+        for _poll in range(8):
+            time.sleep(0.25)
+            late = late or m.chrome(BLOCKER_LATE)
+        if not late:
+            return
+        if reloads == BLOCKER_RELOADS:
+            break
+        pages_loaded(chrome_async(m, RELOAD_PAGES))
+    raise RuntimeError(
+        f"the content blocker still marks the window's tabs as loaded before it was ready, after {BLOCKER_RELOADS} reloads"
+    )
 
 
 def window_ready(m, pages: list[str], locale: str) -> None:
@@ -759,17 +813,8 @@ def window_ready(m, pages: list[str], locale: str) -> None:
         m.set_context("content")
     chrome_async(m, "return await L.apply(window, 'lateral');")
     m.chrome("SidebarController.hide?.(); gNotificationBox.removeAllNotifications?.(true);")
-    chrome_async(m, OPEN_PAGES, pages)
-    for _attempt in range(10):  # a window is not recorded while the content blocker says it was late: 2 s without it
-        late = False
-        for _poll in range(8):
-            time.sleep(0.25)
-            late = late or m.chrome(BLOCKER_LATE)
-        if not late:
-            break
-        chrome_async(m, RELOAD_PAGES)
-    else:
-        raise RuntimeError("the content blocker still marks the window's tabs as loaded before it was ready")
+    pages_loaded(chrome_async(m, OPEN_PAGES, pages))
+    blocker_settled(m)  # a window is not recorded while the content blocker says it was late: 2 s without it
     follow_selected_tab(m)
 
 
@@ -873,17 +918,14 @@ def quit_all(clients: list) -> None:
             client.quit()
 
 
-def unmount_vaults(tmp: Path) -> None:
-    """Lazily, as the Vault's tests detach a throwaway volume: an instance that never connected can still hold the
-    mount busy, and the session's cleanup ends it only afterwards."""
-    for vault in tmp.rglob("*.vault"):
-        mountpoint = vault.with_name(vault.name[: -len(".vault")])
-        subprocess.run(["fusermount3", "-u", "-z", str(mountpoint)], capture_output=True, check=False)
-
-
-def make_removable(tmp: Path) -> None:
-    for dirpath, _d, _f in os.walk(tmp):
-        os.chmod(dirpath, 0o700)
+def torn_down(tmp: Path) -> None:
+    """The session's folder is gone after its clean-up. The clean-up (tests/lib/harness.GeckoProfileSession, #1046,
+    #1289) stops the session's processes, unmounts the Vault volumes under the folder, reads the mount table again and
+    raises while one is still mounted; then it removes the folder, ignoring errors. A folder still there means something
+    of the session was left, so the scene fails. Nothing here unmounts first: a lazy detach before the processes stop
+    would take a volume out of the mount table that the clean-up checks while it was still in use."""
+    if os.path.lexists(tmp):
+        raise RuntimeError(f"the session's folder {tmp} is still there after its clean-up")
 
 
 # -- capture: scenes -----------------------------------------------------------------------------
@@ -990,9 +1032,8 @@ class Scenes:
             fixtures = Fixtures(locale)
             teardown.callback(fixtures.close)
             s = self.session(locale)
+            teardown.callback(torn_down, s.tmp)  # runs after the clean-up below
             teardown.callback(s.cleanup)
-            teardown.callback(make_removable, s.tmp)
-            teardown.callback(unmount_vaults, s.tmp)
             teardown.callback(quit_all, others)
             transcript = getattr(self, scene.replace("-", "_"))(rec, s, fixtures, locale, others)
             rec.notes.append(FIXTURE_NOTE)
@@ -1111,6 +1152,7 @@ class Scenes:
         )
         said = wait(lambda: child.chrome(notice), 15, "the band's note that the rule opened it")
         wait(lambda: not child.chrome("return gBrowser.selectedTab.hasAttribute('busy');"), 15, "the routed page loaded")
+        pages_loaded(chrome_async(child, SELECTED_LOADED))  # the page itself, not an error page at its address
         time.sleep(ROUTED_SETTLE)  # the tab's own loading animation is over before the frame the poster is made from
         if fx.hits.count("/intranet") != 1:
             raise RuntimeError(f"the routed page was requested {fx.hits.count('/intranet')} times")
@@ -1256,7 +1298,19 @@ def compose_frames(src: Path, timeline: dict, work: Path) -> tuple[int, int, int
 
 
 def ffmpeg(*args: str) -> None:
-    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args], check=True)
+    """ffmpeg never reads the terminal: a `q` typed during an encode would end it early, with status 0."""
+    command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *args]
+    subprocess.run(command, stdin=subprocess.DEVNULL, check=True)
+
+
+def video_frames(path: Path) -> int:
+    """The frames of an encoded video, counted by decoding it (ffprobe, which comes with ffmpeg)."""
+    done = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=nb_read_frames",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
+    )  # fmt: skip
+    return int(done.stdout.strip())
 
 
 def encode(work: Path, out_base: Path) -> list[Path]:
@@ -1305,9 +1359,10 @@ def describe(path: Path) -> dict:
 
 def compose(frames_root: Path, out: Path = OUT) -> int:
     """The whole set, every scene in both languages, from the capture's `frames_root`: made in a private temporary
-    directory, which replaces `out` only when all of them encoded and every check passed (sizes, the loop's length
-    read from its file and the window it shows, captions that can be read, no personal value). A capture with a scene
-    missing, or a failed check, leaves `out` as it was: a run makes the whole set again or nothing."""
+    directory, which replaces `out` only when all of them encoded and every check passed (sizes, each video's frames
+    and the loop's length read from their files, the window the loop shows, captions that can be read, no personal
+    value). A capture with a scene missing, or a failed check, leaves `out` as it was: a run makes the whole set again
+    or nothing (replace_dir). Each caption starts at the first video frame that shows it (shown_captions)."""
     keys = [(scene, locale) for scene in SCENES for locale in LOCALES]
     missing = [
         f"{scene}-{locale}" for scene, locale in keys if not (frames_root / f"{scene}-{locale}" / "timeline.json").is_file()
@@ -1316,8 +1371,8 @@ def compose(frames_root: Path, out: Path = OUT) -> int:
         print(f"compose: no timeline.json under {frames_root} for {', '.join(missing)}: pass the recordings/ directory"
               " of a capture in which every scene passed", file=sys.stderr)  # fmt: skip
         return 2
-    if not shutil.which("ffmpeg"):
-        print("compose needs ffmpeg (Fedora: ffmpeg-free)", file=sys.stderr)
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        print("compose needs ffmpeg and ffprobe (Fedora: ffmpeg-free)", file=sys.stderr)
         return 2
     composed = {
         "utc": dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1338,6 +1393,11 @@ def compose(frames_root: Path, out: Path = OUT) -> int:
             w, h, count = compose_frames(src, timeline, work)
             end = count / FPS  # the encoded video's length
             files = encode(work, base)
+            for video in files:  # read back from each file: an encode cut short is never published
+                encoded = video_frames(video)
+                if encoded != count:
+                    problems.append(f"{video.name} has {encoded} frames, not the {count} composed")
+            captions = shown_captions(timeline["captions"])
             span = loop_window(timeline, end)
             if timeline["cuts"] and not span[0] <= timeline["cuts"][-1]["t"] <= span[1] - LOOP_SHOWS + 1e-6:
                 problems.append(f"{key}: the loop ({span[0]:.2f} to {span[1]:.2f} s) does not show the window the scene cuts to")
@@ -1350,11 +1410,9 @@ def compose(frames_root: Path, out: Path = OUT) -> int:
             files.append(loop)
             files.append(poster_webp(src / timeline["poster"], base.with_name(f"{key}-poster.webp")))
             vtt = base.with_suffix(".vtt")
-            vtt.write_text(webvtt(timeline["captions"], end), encoding="utf-8")
+            vtt.write_text(webvtt(captions, end), encoding="utf-8")
             files.append(vtt)
-            problems += [
-                f"{vtt.name}: more than {CAPTION_CPS} characters a second ({cue})" for cue in fast_cues(timeline["captions"], end)
-            ]
+            problems += [f"{vtt.name}: more than {CAPTION_CPS} characters a second ({cue})" for cue in fast_cues(captions, end)]
             shutil.rmtree(work)
             described = [describe(f) for f in files]
             problems += [
@@ -1374,7 +1432,7 @@ def compose(frames_root: Path, out: Path = OUT) -> int:
                 "loop_ms": loop_ms,
                 "cuts": timeline["cuts"],
                 "transcript": timeline["transcript"],
-                "captions": timeline["captions"],
+                "captions": captions,  # when the video shows each one, as its WebVTT file says
                 "notes": timeline["notes"],
                 # The capture says when it ran, on which engine build and with which script (git's id of the file):
                 # it runs on a copy of the tree without git's data, so it cannot name a commit. `composed` is the
@@ -1412,10 +1470,35 @@ def compose(frames_root: Path, out: Path = OUT) -> int:
             print("compose: nothing written to " + str(out) + ":\n  " + "\n  ".join(problems), file=sys.stderr)
             return 1
         (stage / "manifest.json").write_text(text, encoding="utf-8")
-        if out.exists():
-            shutil.rmtree(out)
-        shutil.copytree(stage, out)
+        replace_dir(stage, out)
     return 0
+
+
+def replace_dir(stage: Path, out: Path) -> None:
+    """`out` becomes a copy of `stage`, or stays as it was. The copy is made beside `out` first, on its file system:
+    a copy that fails (a full disk) is removed and `out` is untouched. Then only renames, which need no space: `out`
+    moves aside, the copy takes its name, and the old set is removed; a rename that fails puts `out` back. Should that
+    fail too, the old set is kept where it was moved, and the error names it."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    hold = Path(tempfile.mkdtemp(prefix=f".{out.name}-", dir=out.parent))
+    fresh, old = hold / "new", hold / "old"
+    try:
+        shutil.copytree(stage, fresh)
+        if out.exists():
+            os.rename(out, old)
+        try:
+            os.rename(fresh, out)
+        except BaseException:
+            if old.exists():
+                os.rename(old, out)
+            raise
+    except BaseException as error:
+        if old.exists():
+            error.add_note(f"the previous set is kept in {old}")
+            raise
+        shutil.rmtree(hold)
+        raise
+    shutil.rmtree(hold)
 
 
 def main(argv: list[str] | None = None) -> int:

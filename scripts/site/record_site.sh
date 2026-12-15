@@ -23,6 +23,15 @@ unset CDPATH
 install=$(realpath -- "$1")
 repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 cache=${XDG_CACHE_HOME:-$HOME/.cache}
+# The integration runner mounts the checkout, the install directory and the work directory (made in the cache
+# directory, mounted by its resolved path) with `podman run -v src:dst`, which splits at ':'. A path with one would be
+# refused by podman or read as another field: refused here, before anything is made.
+for path in "$repo" "$install" "$(realpath -m -- "$cache")"; do
+    if [[ $path == *:* ]]; then
+        printf "record_site: %q has a ':', which podman's -v cannot mount; use a path without one\n" "$path" >&2
+        exit 2
+    fi
+done
 mkdir -p -- "$cache"
 work=$(mktemp -d -- "$cache/nulavio-record.XXXXXX")
 step=capture

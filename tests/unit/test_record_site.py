@@ -195,11 +195,124 @@ class CaptionsTest(unittest.TestCase):
                 rec.save("", {})
             self.assertEqual(list(rec.dir.iterdir()), [])
 
+    def test_a_caption_starts_at_the_first_video_frame_that_shows_its_capture(self):
+        """#891: a cue that names the window a scene cuts to came up to one frame before the video showed that window.
+        The six cue times #891 measured, and the frame each window first shows at in the encoded video."""
+        measured = {3.943: 3.967, 3.999: 4.0, 6.451: 6.467, 6.399: 6.4, 9.29: 9.3, 9.311: 9.333}
+        for captured, shown in measured.items():
+            self.assertEqual(record_site.shown_at(captured), shown, captured)
+        fps = record_site.FPS
+        for at in (0.0, 1 / fps, 0.5, 6.4, 6.4001, 6.438, 6.467, 9.3, 12.0):
+            # The rule compose_frames shows the captures by (and scene_stills.shown_s reads stills by).
+            frames = [{"t": 0.0, "file": "0000.png"}, {"t": round(at, 3), "file": "0001.png"}]
+            timeline = {"frames": frames, "cursor": [], "end": 13.0}
+            first = next(i for i in range(record_site.frame_count(timeline))
+                         if record_site.frame_at(timeline["frames"], i / fps) == "0001.png")  # fmt: skip
+            self.assertEqual(record_site.shown_at(round(at, 3)), round(first / fps, 3), at)
+        cues = [{"t": 0.0, "text": "Um"}, {"t": 6.451, "text": "Dois"}]
+        self.assertEqual(record_site.shown_captions(cues), [{"t": 0.0, "text": "Um"}, {"t": 6.467, "text": "Dois"}])
+        self.assertEqual(cues[1]["t"], 6.451)  # the timeline keeps its capture times
+
     def test_every_scene_has_captions_in_both_languages_with_the_same_count(self):
         for scene in record_site.SCENES:
             counts = {locale: len(record_site.TEXT[locale]["cap"][scene]) for locale in record_site.LOCALES}
             self.assertEqual(len(set(counts.values())), 1, (scene, counts))
             self.assertGreaterEqual(counts["pt-BR"], 2)
+
+
+class WindowReadyTest(unittest.TestCase):
+    """What a window must show before it is filmed (#891)."""
+
+    def test_a_tab_on_gecko_s_error_page_is_not_loaded(self):
+        page = "http://127.0.0.1:4040/recipes"
+        record_site.pages_loaded([[page, page], ["http://localhost:4040/intranet", "http://localhost:4040/intranet"]])
+        error = "about:neterror?e=connectionFailure&u=http%3A//127.0.0.1%3A4040/recipes"
+        for loaded in ([[page, error]], [[page, page], [page, "about:certerror?e=x"]], [[page, None]], []):
+            with self.subTest(loaded=loaded), self.assertRaisesRegex(RuntimeError, "did not load its page"):
+                record_site.pages_loaded(loaded)
+
+    def test_the_scripts_that_wait_for_the_pages_return_what_each_tab_shows(self):
+        self.assertIn("documentURI", record_site.TABS_LOADED)
+        for script in (record_site.OPEN_PAGES, record_site.RELOAD_PAGES, record_site.SELECTED_LOADED):
+            self.assertIn(record_site.TABS_LOADED, script)
+            self.assertTrue(script.endswith("return loaded;"), script)
+
+    def settle(self, clears_after: int | None):
+        """blocker_settled on a window whose late mark goes once `clears_after` reloads were made (never, for None)."""
+        reloads, looks = [], []
+        page = "http://127.0.0.1:4040/recipes"
+
+        def chrome(script):
+            self.assertEqual(script, record_site.BLOCKER_LATE)
+            looks.append(len(reloads))
+            return clears_after is None or len(reloads) < clears_after
+
+        def reload(_m, script):
+            self.assertEqual(script, record_site.RELOAD_PAGES)
+            reloads.append(script)
+            return [[page, page]]
+
+        with (
+            unittest.mock.patch.object(record_site, "chrome_async", reload),
+            unittest.mock.patch.object(record_site.time, "sleep"),
+        ):
+            try:
+                record_site.blocker_settled(unittest.mock.Mock(chrome=chrome))
+                error = None
+            except RuntimeError as raised:
+                error = raised
+        return error, len(reloads), looks
+
+    def test_a_mark_that_clears_on_the_last_reload_is_looked_for_again(self):
+        error, reloads, looks = self.settle(clears_after=record_site.BLOCKER_RELOADS)
+        self.assertIsNone(error)
+        self.assertEqual(reloads, record_site.BLOCKER_RELOADS)
+        self.assertEqual(looks[-8:], [record_site.BLOCKER_RELOADS] * 8)  # two seconds without the mark after it
+
+    def test_a_window_still_marked_after_the_last_reload_fails(self):
+        error, reloads, looks = self.settle(clears_after=None)
+        self.assertIsInstance(error, RuntimeError)
+        self.assertEqual(reloads, record_site.BLOCKER_RELOADS)
+        self.assertEqual(looks[-1], record_site.BLOCKER_RELOADS)  # observed after the last reload, then failed
+
+    def test_a_window_that_is_never_marked_is_not_reloaded(self):
+        self.assertEqual(self.settle(clears_after=0)[:2], (None, 0))
+
+
+class WatchTest(unittest.TestCase):
+    """Recorder.watch on a fake clock: each frame takes 0.25 s."""
+
+    def watch(self, seconds: float, until, after: float):
+        clock = [0.0]
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = record_site.Recorder(Path(tmp), "protected-unlocks", "en-US")
+
+            def shot(_m):
+                rec.frames.append({"t": round(rec.t, 3), "file": f"{len(rec.frames):04d}.png"})
+                clock[0] += 0.25
+
+            rec.shot = shot
+            with unittest.mock.patch.object(record_site, "time", unittest.mock.Mock(monotonic=lambda: clock[0])):
+                rec.watch(None, seconds, until=until and (lambda: until(clock[0])), after=after)
+        return rec
+
+    def test_a_state_first_seen_at_the_limit_is_still_filmed_for_after_seconds(self):
+        """#891: the unlock page's success came on the last allowed look; no frame showed it, yet the transcript quoted it."""
+        rec = self.watch(1.0, until=lambda now: now >= 1.0, after=0.6)
+        shown = [f["t"] for f in rec.frames if f["t"] >= 1.0]  # taken once the state held
+        self.assertEqual(shown, [1.0, 1.25, 1.5])
+        self.assertGreaterEqual(rec.t - 1.0, 0.6)
+
+    def test_a_state_seen_early_ends_the_watch_after_seconds(self):
+        rec = self.watch(25.0, until=lambda now: now >= 0.5, after=0.5)
+        self.assertEqual([f["t"] for f in rec.frames], [0.0, 0.25, 0.5, 0.75])
+        self.assertEqual(rec.t, 1.0)
+
+    def test_a_watch_without_a_state_lasts_its_seconds_and_one_that_never_comes_fails(self):
+        rec = self.watch(1.0, until=None, after=0.6)
+        self.assertEqual(([f["t"] for f in rec.frames], rec.t), ([0.0, 0.25, 0.5, 0.75], 1.0))
+        with self.assertRaisesRegex(RuntimeError, "did not come in 1.0 s"):
+            self.watch(1.0, until=lambda _now: False, after=0.6)
 
 
 class ComposeChecksTest(unittest.TestCase):
@@ -367,10 +480,148 @@ class ComposeChecksTest(unittest.TestCase):
             self.assertEqual(list(out.iterdir()), [])
 
 
+class ComposeOutputTest(unittest.TestCase):
+    """What compose writes, and how it replaces the set (#891). No encoder runs: each step that would call one is a
+    stand-in that writes what the test needs."""
+
+    COUNT = 300  # frames composed: 10 s
+
+    def compose(self, tmp: str, frames_in_file: int = COUNT, copytree=None) -> tuple[int, Path, str]:
+        root, out = Path(tmp) / "recordings", Path(tmp) / "set" / "2026-11"
+        src = root / "link-routed-en-US"
+        src.mkdir(parents=True, exist_ok=True)
+        (src / "0000.png").write_bytes(png(2, 2))
+        (src / "0001.png").write_bytes(png(2, 2))
+        timeline = {
+            **ComposeChecksTest.TIMELINE,
+            "frames": [{"t": 0.0, "file": "0000.png"}, {"t": 6.451, "file": "0001.png"}],
+            "poster": "0001.png",
+            "captions": [{"t": 0.0, "text": "First."}, {"t": 6.451, "text": "The window it opens in."}],
+            "cuts": [{"t": 6.451, "to": "Work", "real_seconds_cut": 2.0}],
+            "highlight": 2.0, "end": 9.4, "size": [2, 2], "window_css": [2, 2], "scale": 1, "notes": [],
+            "buildid": "1", "firefox": "1", "transcript": "On screen: nothing.",
+        }  # fmt: skip
+        (src / "timeline.json").write_text(json.dumps(timeline), encoding="utf-8")
+
+        def frames(_src, _timeline, work):
+            work.mkdir()
+            return 2, 2, self.COUNT
+
+        def encode(_work, base):
+            videos = [base.with_suffix(".webm"), base.with_suffix(".mp4")]
+            for video in videos:
+                video.write_bytes(b"video")
+            return videos
+
+        def loop(_work, _span, dest):
+            dest.write_bytes(webp(1, [1000]))
+            return dest
+
+        with contextlib.ExitStack() as stack:
+            for name, replacement in {
+                "SCENES": ("link-routed",),
+                "LOCALES": ("en-US",),
+                "compose_frames": frames,
+                "encode": encode,
+                "video_frames": lambda _video: frames_in_file,
+                "loop_webp": loop,
+                "poster_webp": lambda frame, _dest: frame,
+                "git": lambda *_: "abc1234",
+            }.items():
+                stack.enter_context(unittest.mock.patch.object(record_site, name, replacement))
+            stack.enter_context(unittest.mock.patch.object(record_site.shutil, "which", return_value="/usr/bin/x"))
+            if copytree is not None:
+                stack.enter_context(unittest.mock.patch.object(record_site.shutil, "copytree", copytree))
+            stack.enter_context(unittest.mock.patch.dict(os.environ, {"USER": "nv-test-user-q7", "HOME": "/nv-test-home-q7"}))
+            stack.enter_context(unittest.mock.patch.object(os, "uname", return_value=unittest.mock.Mock(nodename="nv-q7")))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            errors = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            status = record_site.compose(root, out)
+        return status, out, errors.getvalue()
+
+    def test_ffmpeg_never_reads_the_terminal(self):
+        """#891: a `q` typed during an encode ended it early, with status 0."""
+        with unittest.mock.patch.object(record_site.subprocess, "run") as run:
+            record_site.ffmpeg("-i", "x")
+        self.assertIn("-nostdin", run.call_args.args[0])
+        self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        with unittest.mock.patch.object(record_site.subprocess, "run", return_value=unittest.mock.Mock(stdout="310\n")) as run:
+            self.assertEqual(record_site.video_frames(Path("a.webm")), 310)
+        self.assertEqual(run.call_args.args[0][0], "ffprobe")
+        self.assertIn("-count_frames", run.call_args.args[0])
+        self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    def test_a_video_shorter_than_its_frames_is_not_published(self):
+        """#891: compose took the length from the frames it composed; it reads each video's frames back from the file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            status, out, errors = self.compose(tmp)
+            self.assertEqual(status, 0, errors)
+            before = {p.name: p.read_bytes() for p in out.iterdir()}
+            status, out, errors = self.compose(tmp, frames_in_file=self.COUNT - 40)
+            self.assertEqual(status, 1)
+            self.assertIn(f"link-routed-en-US.webm has {self.COUNT - 40} frames, not the {self.COUNT} composed", errors)
+            self.assertIn("link-routed-en-US.mp4 has", errors)
+            self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, before)
+
+    def test_captions_start_when_the_video_shows_their_capture(self):
+        """#891: the cue that names the window the scene cuts to starts at the first video frame that shows the window,
+        in the WebVTT file and in the manifest."""
+        with tempfile.TemporaryDirectory() as tmp:
+            status, out, errors = self.compose(tmp)
+            self.assertEqual(status, 0, errors)
+            self.assertIn("00:00:06.467 --> 00:00:10.000", (out / "link-routed-en-US.vtt").read_text(encoding="utf-8"))
+            recording = json.loads((out / "manifest.json").read_text(encoding="utf-8"))["recordings"]["link-routed-en-US"]
+            self.assertEqual([c["t"] for c in recording["captions"]], [0.0, 6.467])
+            self.assertEqual(recording["cuts"][0]["t"], 6.451)  # the capture's own times stay where they are
+
+    def test_a_copy_that_fails_leaves_the_set_as_it_was_and_nothing_beside_it(self):
+        """#891: the old set was removed before the new one was copied; a full disk left part of a set."""
+
+        def full(src, dst, **_kwargs):
+            Path(dst).mkdir()
+            (Path(dst) / "manifest.json").write_text("{", encoding="utf-8")
+            raise OSError(28, "No space left on device")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            status, out, errors = self.compose(tmp)
+            self.assertEqual(status, 0, errors)
+            before = {p.name: p.read_bytes() for p in out.iterdir()}
+            with self.assertRaisesRegex(OSError, "No space left"):
+                self.compose(tmp, copytree=full)
+            self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, before)
+            self.assertEqual([p.name for p in out.parent.iterdir()], ["2026-11"])  # nothing left beside it
+            status, out, errors = self.compose(tmp)  # and a set that replaces another leaves nothing beside it either
+            self.assertEqual((status, [p.name for p in out.parent.iterdir()]), (0, ["2026-11"]), errors)
+
+    def test_a_rename_that_fails_puts_the_set_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage, out = Path(tmp) / "stage", Path(tmp) / "set" / "2026-11"
+            stage.mkdir()
+            (stage / "new.txt").write_text("new", encoding="utf-8")
+            out.mkdir(parents=True)
+            (out / "old.txt").write_text("old", encoding="utf-8")
+            real = os.rename
+
+            def rename(src, dst):
+                if Path(dst) == out and Path(src).name == "new":
+                    raise OSError("the rename failed")
+                real(src, dst)
+
+            with unittest.mock.patch.object(record_site.os, "rename", rename), self.assertRaises(OSError):
+                record_site.replace_dir(stage, out)
+            self.assertEqual([p.name for p in out.iterdir()], ["old.txt"])
+            self.assertEqual([p.name for p in out.parent.iterdir()], ["2026-11"])
+            record_site.replace_dir(stage, out)
+            self.assertEqual([p.name for p in out.iterdir()], ["new.txt"])
+            self.assertEqual([p.name for p in out.parent.iterdir()], ["2026-11"])
+
+
 class TeardownTest(unittest.TestCase):
     """A scene's teardown: every step runs whatever the others did, and only a case that passed leaves a timeline."""
 
-    def record(self, tmp: str, cleanup_fails: bool, unmount_fails: bool = False):
+    def record(self, tmp: str, cleanup_fails: bool, leaves_folder: bool = False):
+        """The session's clean-up, as tests/lib/harness's: it raises and keeps the folder when a volume is still mounted
+        (`cleanup_fails`), and otherwise removes the folder, ignoring errors (`leaves_folder`: one it could not remove)."""
         done = []
 
         home = Path(tmp) / "session"
@@ -382,6 +633,8 @@ class TeardownTest(unittest.TestCase):
                 done.append("session")
                 if cleanup_fails:
                     raise RuntimeError("the session could not be cleaned up")
+                if not leaves_folder:
+                    shutil.rmtree(home)
 
         class Fixtures:
             def __init__(self, _locale):
@@ -401,17 +654,19 @@ class TeardownTest(unittest.TestCase):
         scenes.out, scenes.meta = Path(tmp) / "recordings", {}
         scenes.session = lambda _locale: Session()
         scenes.link_routed = scene
-        unmount = unittest.mock.Mock(side_effect=OSError("no fusermount3") if unmount_fails else None)
+        run = unittest.mock.Mock()
         with (
             unittest.mock.patch.object(record_site, "Fixtures", Fixtures),
-            unittest.mock.patch.object(record_site.subprocess, "run", unmount),
+            unittest.mock.patch.object(record_site.subprocess, "run", run),
         ):
             try:
                 scenes.record("link-routed", "en-US")
                 error = None
-            except (RuntimeError, OSError) as raised:
+            except RuntimeError as raised:
                 error = raised
-        self.assertEqual(unmount.call_args.args[0][:3], ["fusermount3", "-u", "-z"])
+        # #891: no lazy detach before the clean-up stops the engines: it would take a volume still in use out of the
+        # mount table that the clean-up reads to decide whether the folder can go.
+        run.assert_not_called()
         return error, done, sorted(p.name for p in (scenes.out / "link-routed-en-US").iterdir())
 
     def test_a_scene_that_passed_and_was_torn_down_leaves_its_timeline(self):
@@ -429,10 +684,14 @@ class TeardownTest(unittest.TestCase):
             self.assertIsInstance(error, RuntimeError)
             self.assertEqual(done, ["session", "fixtures"])
             self.assertEqual(files, ["timeline.json.part"])  # compose reads timeline.json only
+
+    def test_a_session_folder_left_after_the_clean_up_fails_the_scene(self):
+        """#891: the clean-up removes the folder ignoring errors; a folder still there is checked."""
         with tempfile.TemporaryDirectory() as tmp:
-            error, done, files = self.record(tmp, cleanup_fails=False, unmount_fails=True)
-            self.assertIsInstance(error, OSError)
-            self.assertEqual(done, ["session", "fixtures"])  # after the unmount could not even start
+            error, done, files = self.record(tmp, cleanup_fails=False, leaves_folder=True)
+            self.assertIsInstance(error, RuntimeError)
+            self.assertIn("is still there after its clean-up", str(error))
+            self.assertEqual(done, ["session", "fixtures"])
             self.assertEqual(files, ["timeline.json.part"])
 
 
@@ -591,6 +850,28 @@ class OutsideTheSuiteTest(unittest.TestCase):
             self.assertEqual(len(kept), 1, done.stderr)
             self.assertIn(f"the capture failed (status 2); its files are kept in {kept[0]}/recordings", done.stderr)
             self.assertNotIn("compose them again", done.stderr)  # a capture that failed is not composed
+
+    def test_the_wrapper_refuses_a_path_that_podman_cannot_mount_before_making_anything(self):
+        """#891: the integration runner mounts with `podman run -v src:dst`, which splits at ':'."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path, log = self.podman(tmp)
+            for name in ("in:stall", "install"):
+                install = Path(tmp) / name
+                install.mkdir()
+                (install / "nulavio").write_text("#!/bin/sh\n", encoding="utf-8")
+                (install / "nulavio").chmod(0o755)
+            colon = Path(tmp) / "a:b"  # the wrapper's cache directory is made under it
+            colon.mkdir()
+            for home, install, named in ((tmp, "in:stall", "in:stall"), (str(colon), "install", "a:b/not there/yet")):
+                with self.subTest(named=named):
+                    done, kept = self.wrapper(home, str(Path(tmp) / install), path=path)
+                    self.assertEqual(done.returncode, 2, done.stderr)
+                    self.assertIn("which podman's -v cannot mount", done.stderr)
+                    self.assertIn(named.split("/")[0], done.stderr)
+                    self.assertEqual(kept, [])
+                    self.assertFalse(log.exists(), done.stderr)  # refused before podman
+                    self.assertNotIn("its files are kept", done.stderr)
+            self.assertEqual(list(colon.iterdir()), [])  # not even the cache directory was made
 
     def test_the_wrapper_takes_the_install_directory_and_nothing_else(self):
         with tempfile.TemporaryDirectory() as tmp:
