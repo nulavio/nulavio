@@ -77,6 +77,9 @@ class ContainerMountTest(unittest.TestCase):
             ):
                 self.assertEqual(run[run.index(mount) - 1], "-v", mount)
             self.assertTrue(artifacts.is_dir() and asan.is_dir())
+            # The container is told which image it is: the site's captures name it in their provenance (#908).
+            named = f"NULAVIO_INTEGRATION_IMAGE={IMAGE}"
+            self.assertEqual(run[run.index(named) - 1], "-e", named)
 
     def test_a_path_with_a_colon_is_refused_before_anything_is_built_or_made(self):
         """#891: `podman run -v src:dst` splits at ':', so such a path would be refused by podman or read as another

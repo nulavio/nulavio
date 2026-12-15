@@ -5,6 +5,7 @@ drawing and encoding need Pillow and ffmpeg and are checked by running them (doc
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import fnmatch
 import hashlib
@@ -158,6 +159,21 @@ class FramesTest(unittest.TestCase):
         self.assertEqual(record_site.png_size(png(3, 2)), (3, 2))
         with self.assertRaises(ValueError):
             record_site.png_size(b"GIF89a" + bytes(30))
+
+
+class FrameHashTest(unittest.TestCase):
+    def test_each_frame_is_recorded_with_the_hash_of_its_bytes(self):
+        """#908: scene_stills.py cuts the frame the timeline describes, not one of the same name and size that another
+        run left in the folder: the timeline holds each frame's SHA-256, of the bytes written."""
+        data = png(4, 2)
+        m = unittest.mock.Mock()
+        m.send.return_value = {"value": base64.b64encode(data).decode()}
+        m.execute.side_effect = [None, 4]  # the remotecontrol attribute removed, then innerWidth
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = record_site.Recorder(Path(tmp), "link-routed", "en-US")
+            name = rec.shot(m)
+            self.assertEqual(rec.frames, [{"t": 0.0, "file": name, "sha256": hashlib.sha256(data).hexdigest()}])
+            self.assertEqual((rec.dir / name).read_bytes(), data)
 
 
 class CaptionsTest(unittest.TestCase):

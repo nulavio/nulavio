@@ -59,7 +59,8 @@ podman build -q -t "$image" -f "$repo/ci/containers/$name.Containerfile" "$repo/
 args=(--rm --security-opt label=disable --device /dev/fuse --cap-add SYS_ADMIN
       "--userns=keep-id:uid=1000,gid=1000"
       -v "$repo:/src:ro" -v "$install:/opt/nulavio-built:ro" -e "NULAVIO_REQUIRE_NETWORK=$NULAVIO_REQUIRE_NETWORK"
-      -e "NULAVIO_BUILT_FROM_TREE=$NULAVIO_BUILT_FROM_TREE")
+      -e "NULAVIO_BUILT_FROM_TREE=$NULAVIO_BUILT_FROM_TREE"
+      -e "NULAVIO_INTEGRATION_IMAGE=$name") # which image this is: the site's captures name it (#908)
 if [[ -n ${NULAVIO_TEST_ARTIFACTS:-} ]]; then
     mkdir -p "$NULAVIO_TEST_ARTIFACTS"
     args+=(-v "$(realpath "$NULAVIO_TEST_ARTIFACTS"):/artifacts" -e NULAVIO_TEST_ARTIFACTS=/artifacts)

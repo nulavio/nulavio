@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "scripts" / "brand"))
 sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import build_site  # noqa: E402
+from capture_manifest import personal_values  # noqa: E402
 import verify_live  # noqa: E402
 import waitlist_remove  # noqa: E402
 from child_env import child_env  # noqa: E402
@@ -145,6 +146,13 @@ CLAUSE = re.compile(
     rf"(?i)[;:](?=\s)|[()—–]|\s-\s|,\s*(?:and|e)\b(?!\.)|\b(?:so|então)\b"
     rf"|{_SUBORDINATE}((?:(?!{_OTHER_JOIN})[^,;:()—–]|{_BROWSER_ASIDE})*),|{_SUBORDINATE}"
 )
+
+
+def home_in(text: str) -> list[str]:
+    """This machine's home directory, if a media manifest (`text`, as written) holds it, looked for as the capture
+    tools do before they write one (capture_manifest.personal_values): with HOME=/ every path starts there, and
+    the root is nobody's (#908)."""
+    return personal_values(text, [], str(Path.home()), "", "localhost")
 
 
 def unqualified_server_claim(sentence: str) -> bool:
@@ -843,9 +851,10 @@ class SiteTest(unittest.TestCase):
                         self.assertEqual(kinds, [kind], (attr, svg.attrs))
 
     def test_shots_match_the_manifest_and_transcripts_are_on_the_page(self):
-        manifest = json.loads((SHOTS / "manifest.json").read_text(encoding="utf-8"))
+        text = (SHOTS / "manifest.json").read_text(encoding="utf-8")
+        manifest = json.loads(text)
         entries = {f["file"]: f for f in manifest["files"]}
-        self.assertNotIn(str(Path.home()), json.dumps(manifest), "the manifest must not hold personal paths")
+        self.assertEqual(home_in(text), [], "the manifest must not hold personal paths")
         for shot in sorted(SHOTS.glob("*.webp")):
             with self.subTest(shot=shot.name):
                 self.assertIn(shot.name, entries)
@@ -908,13 +917,15 @@ class SiteTest(unittest.TestCase):
                 self.assertIn(build_site.seconds(cut, locale) + (" s cortados" if locale == "pt-BR" else " s cut"), line)
 
     def test_recorded_scenes_match_the_manifest_and_say_what_they_show(self):
-        manifest = json.loads((CLIPS / "manifest.json").read_text(encoding="utf-8"))
-        self.assertNotIn(str(Path.home()), json.dumps(manifest), "the manifest must not hold personal paths")
+        text = (CLIPS / "manifest.json").read_text(encoding="utf-8")
+        manifest = json.loads(text)
+        self.assertEqual(home_in(text), [], "the manifest must not hold personal paths")
         listed = {f["file"]: f for clip in manifest["recordings"].values() for f in clip["files"]}
         # The stills are cut from the same captures' frames by scene_stills.py, which records each one.
-        record = json.loads((CLIPS / "stills.json").read_text(encoding="utf-8"))
+        text = (CLIPS / "stills.json").read_text(encoding="utf-8")
+        record = json.loads(text)
         stills = record["stills"]
-        self.assertNotIn(str(Path.home()), json.dumps(record))
+        self.assertEqual(home_in(text), [], "stills.json must not hold personal paths")
         on_disk = {p.name for p in CLIPS.iterdir()} - {"manifest.json", "stills.json"}
         self.assertEqual(on_disk, set(listed) | set(stills), "every served file is in a manifest, and nothing else is served")
         for name, entry in sorted(stills.items()):
@@ -2009,6 +2020,18 @@ class LinkPreviewTest(unittest.TestCase):
                 self.assertEqual(self.card(self.page(noindex)), {})
                 with self.assertRaisesRegex(build_site.BuildError, "behind noindex"):
                     build_site.link_preview(self.page(noindex + '<meta property="og:title" content="Mine">\n'), "x")
+
+
+class HomeInManifestTest(unittest.TestCase):
+    def test_the_home_directory_is_looked_for_unless_it_is_the_root(self):
+        """#908: with HOME=/ the home directory is part of every path, and looking for it failed every manifest."""
+        text = json.dumps({"script": "scripts/site/capture_site.py", "where": "/nv-home-q7/frames"})
+        with mock.patch.object(Path, "home", lambda: Path("/")):
+            self.assertEqual(home_in(text), [])
+        with mock.patch.object(Path, "home", lambda: Path("/nv-home-q7")):
+            self.assertEqual(home_in(text), ["/nv-home-q7"])
+        with mock.patch.object(Path, "home", lambda: Path("/nv-elsewhere-q7")):
+            self.assertEqual(home_in(text), [])
 
 
 @requires_pillow
