@@ -26,6 +26,7 @@ from .storage import (
     MOUNTED_INSIDE,
     REKEY,
     Container,
+    MountedAtProfile,
     MountedInProfile,
     StorageError,
     UnsafeStaging,
@@ -215,6 +216,30 @@ MOUNTED_IN_PROFILE_WORDS = (
 )
 
 
+# A plain profile not protected because a file system is mounted at its folder P or at P.vault itself
+# (storage.MountedAtProfile, #1526): "storage-failed", whose own words ("encrypted storage could not be opened or
+# checked") are about storage a plain profile does not have yet and named neither the cause nor the folder. These name
+# the mount point. The refusal comes before anything is made or moved, so the profile is plain and in place.
+# At P.vault they give the step, as MOUNTED_IN_PROFILE_WORDS do, since it is safe there: Nulavio never mounts anything at
+# P.vault itself (its volume at P, a maintenance or new-key mount at a folder inside P.vault), so what is there is a
+# file system the person or an administrator put there, and unmounting it is all the step asks; what that does to its
+# files is that file system's (a tmpfs keeps nothing), never Nulavio's. A retry then uses the folder under it only when
+# it is empty, and one that holds anything is refused ("exists") and kept.
+# At P they give no step, and say why: Nulavio cannot tell what is mounted there, and unmounting it may close the only
+# copy that opens of the files it shows: the profile's own encrypted volume, still open after its key file P.vault/
+# vault.json was lost (the volume needs that key file to open again, Container.mount()), or a tmpfs. Before #1526 that
+# refusal gave no step either. Nor do they say to try again, which would protect only the folder under P. "Nothing was
+# moved or deleted", never "nothing was changed": check_root() may have made a P.vault 0700; not "nothing in the
+# profile's folder", which at P is the mount's.
+MOUNTED_AT_PROFILE_WORDS = {
+    False: "the profile was not protected: a file system is mounted at {mount}, the profile's folder itself, and a "
+    "protection neither copies nor protects the files on it. Nothing was moved or deleted. Unmount nothing until you know "
+    "what that file system is: unmounting it may close the only copy that opens of the files it shows",
+    True: "the profile was not protected: a file system is mounted at {mount}, the folder its encrypted files would be "
+    "kept in. Nothing was moved or deleted. To protect it, unmount {mount} first, then try again",
+}
+
+
 def names_entry(exc: Exception) -> bool:
     """Whether a refusal is said with the entry at P.plaintext-migrating (staging_refused()): the staging codes, and a
     file system mounted inside that folder (storage-failed, #991)."""
@@ -243,11 +268,14 @@ def _as_text(path: str) -> str:
 def refusal(exc: VaultError | StorageError, fallback: str) -> str:
     """The words for a refused command: its MESSAGES entry, or `fallback` for a code with none; an entry refused at
     P.plaintext-migrating names that entry and what it is, so that the person knows what to move away (#1069), and a
-    protection refused for a file system mounted inside the profile names that mount point (#991 review)."""
+    protection refused for a file system mounted inside the profile (#991 review), or at the profile's folder or at
+    P.vault (#1526), names that mount point."""
     if names_entry(exc):
         return staging_refused(exc.entry, exc.what, exc.code)
     if isinstance(exc, MountedInProfile):  # names the mount point (#991 review)
         return MOUNTED_IN_PROFILE_WORDS.format(mount=_pasted(exc.mount))
+    if isinstance(exc, MountedAtProfile):
+        return MOUNTED_AT_PROFILE_WORDS[exc.at_vault].format(mount=_pasted(exc.mount))
     return MESSAGES.get(exc.code, fallback)
 
 
