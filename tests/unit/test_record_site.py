@@ -714,9 +714,12 @@ class ComposeOutputTest(unittest.TestCase):
 class TeardownTest(unittest.TestCase):
     """A scene's teardown: every step runs whatever the others did, and only a case that passed leaves a timeline."""
 
-    def record(self, tmp: str, cleanup_fails: bool, leaves_folder: bool = False):
+    def record(
+        self, tmp: str, cleanup_fails: bool, leaves_folder: bool = False, close_fails: bool = False, scene_fails: bool = False
+    ):
         """The session's clean-up, as tests/lib/harness's: it raises and keeps the folder when a volume is still mounted
-        (`cleanup_fails`), and otherwise removes the folder, ignoring errors (`leaves_folder`: one it could not remove)."""
+        (`cleanup_fails`), and otherwise removes the folder, ignoring errors (`leaves_folder`: one it could not remove).
+        `close_fails`: the fixture server, the last step of the teardown, raises too; `scene_fails`: the scene raises."""
         done = []
 
         home = Path(tmp) / "session"
@@ -737,11 +740,15 @@ class TeardownTest(unittest.TestCase):
 
             def close(self):
                 done.append("fixtures")
+                if close_fails:
+                    raise OSError("the fixture server would not stop")
 
         def scene(rec, _session, _fixtures, _locale, others):
             others.append(unittest.mock.Mock(quit=unittest.mock.Mock(side_effect=OSError("gone"))))
             rec.size, rec.scale = (2, 2), 1.5
             rec.frames.append({"t": 0.0, "file": "0000.png"})
+            if scene_fails:
+                raise RuntimeError("the scene failed")
             return "On screen: nothing."
 
         (home / "home" / "Banking.vault").mkdir(parents=True)
@@ -757,7 +764,7 @@ class TeardownTest(unittest.TestCase):
             try:
                 scenes.record("link-routed", "en-US")
                 error = None
-            except RuntimeError as raised:
+            except (RuntimeError, OSError) as raised:
                 error = raised
         # #891: no lazy detach before the clean-up stops the engines: it would take a volume still in use out of the
         # mount table that the clean-up reads to decide whether the folder can go.
@@ -785,6 +792,36 @@ class TeardownTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             error, _done, _files = self.record(tmp, cleanup_fails=True)
             self.assertEqual(str(error), "the session could not be cleaned up")
+
+    def test_a_clean_up_error_is_what_the_scene_raises_when_closing_the_fixture_server_fails_too(self):
+        """#1540: the fixture server is closed after the clean-up, and its error does not replace the clean-up's, which
+        names what was left (the clean-up's own and the one of a folder left after it). It is kept as a note."""
+        for cleanup_fails, leaves_folder, said in (
+            (True, False, "the session could not be cleaned up"),
+            (False, True, "is still there after its clean-up"),
+        ):
+            with self.subTest(said=said), tempfile.TemporaryDirectory() as tmp:
+                error, done, files = self.record(tmp, cleanup_fails, leaves_folder, close_fails=True)
+                self.assertIsInstance(error, RuntimeError)
+                self.assertIn(said, str(error))
+                self.assertIn("the fixture server would not stop", "\n".join(getattr(error, "__notes__", [])))
+                self.assertEqual(done, ["session", "fixtures"])
+                self.assertEqual(files, ["timeline.json.part"])
+
+    def test_a_scene_error_is_kept_when_closing_the_fixture_server_fails_too(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            error, done, _files = self.record(tmp, cleanup_fails=False, close_fails=True, scene_fails=True)
+            self.assertEqual(str(error), "the scene failed")
+            self.assertIn("the fixture server would not stop", "\n".join(getattr(error, "__notes__", [])))
+            self.assertEqual(done, ["session", "fixtures"])
+
+    def test_a_fixture_server_that_fails_to_close_fails_a_scene_that_was_torn_down(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            error, done, files = self.record(tmp, cleanup_fails=False, close_fails=True)
+            self.assertIsInstance(error, OSError)
+            self.assertEqual(str(error), "the fixture server would not stop")
+            self.assertEqual(done, ["session", "fixtures"])
+            self.assertEqual(files, ["timeline.json.part"])
 
     def test_a_session_folder_left_after_the_clean_up_fails_the_scene(self):
         """#891: the clean-up removes the folder ignoring errors; a folder still there is checked."""
