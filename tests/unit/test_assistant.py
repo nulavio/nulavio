@@ -25,6 +25,10 @@ sys.path.insert(0, str(ROOT / "tests" / "lib"))
 from fake_keyring import FAKE_SECRET_TOOL  # noqa: E402
 from fake_llm import FakeProvider, Reply  # noqa: E402
 from node_tool import requires_node  # noqa: E402
+import lookup_guard  # noqa: E402
+
+# A test that looks a name up on this computer without pinning the lookup fails, naming the test and the name (#1530).
+load_tests = lookup_guard.load_tests
 
 PROFILE = "/home/u/.local/share/nulavio/profiles/pessoal"
 KEY = "sk-artificial-test-key-123"
