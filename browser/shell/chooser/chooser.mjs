@@ -51,8 +51,9 @@ const SETTLED = { finished: "recovery-finished", undone: "recovery-undone", unse
 const UNAVAILABLE = new Set(["tools-missing", "storage-unavailable", "helper-failed"]);
 // The helper's refusals of what is at `P.plaintext-migrating` for what it is, each with a notice of its own
 // (stagingRefused): wherever the chooser meets one, its `status` before the lock state, its `status` for a locked
-// profile, or the unlock step's `unlock`, an entry that came after the chooser's own look included (#1132).
-const STAGING = new Set(["staging-refused", "staging-unproven", "profile-folder-refused"]);
+// profile, or the unlock step's `unlock`, an entry that came after the chooser's own look included (#1132). And a folder
+// there with a file system mounted inside it, the helper's "storage-failed" said as "staging-mounted-inside" (#1493).
+const STAGING = new Set(["staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside"]);
 
 // -- words ----------------------------------------------------------------------------------------
 
@@ -67,7 +68,8 @@ const IDS = [
   "recovery-finished", "recovery-undone", "recovery-unsettled", "recovery-unknown", "not-recorded", "locked-again",
   "open-unread", "copy-guide", "guide-copied", "guide-copy-failed",
   "must-choose", "agent-headline", "agent-window", "migrating-headline", "migrating", "staging-refused-headline",
-  "staging-unproven-headline", "profile-folder-refused-headline", "other-mount-headline", "busy-headline", "busy",
+  "staging-unproven-headline", "profile-folder-refused-headline", "staging-mounted-inside-headline", "other-mount-headline",
+  "busy-headline", "busy",
   "helper-failed-headline", "helper-failed",
 ];
 let l10n = null;
@@ -689,7 +691,9 @@ function visiblePath(path) {
  * with `kind` "staging-unproven" (#1181), a folder whose records match this profile's protection beside a protected
  * copy that cannot be shown to be complete: keep both. Or, with `kind` "profile-folder-refused" (#1192), a folder there
  * beside a profile's folder that is a file, a link or another user's: that folder named too (`folder`, written out as
- * the entry is), and nothing to move. Every notice is given both paths; each uses the ones its words name.
+ * the entry is), and nothing to move. Or, with `kind` "staging-mounted-inside" (#1493), a folder there with a file system
+ * mounted at a folder inside it, which may be the protection's own: nothing to move, the mount included, as `nulavio run`
+ * says it. Every notice is given both paths; each uses the ones its words name.
  */
 async function stagingRefused(document, profile, kind = "staging-refused") {
   const entry = PathUtils.join(PathUtils.parent(profile.path), `${PathUtils.filename(profile.path)}.plaintext-migrating`);
@@ -821,7 +825,8 @@ export async function beforeLaunch(document, profile) {
         if (STAGING.has(e?.code)) {
           // "staging-refused": a folder of another user's, a mount (#1069), or one beside a P with files (#1131);
           // "staging-unproven": this profile's, beside an unproven protected copy (#1181); "profile-folder-refused": P
-          // is a file, a link or another user's, and is named (#1192).
+          // is a file, a link or another user's, and is named (#1192); "staging-mounted-inside": a folder with a file
+          // system mounted inside it, which may be the protection's own (#991, #1493).
           return await stagingRefused(document, profile, e.code);
         }
         // It could not be settled (another file system at P, say).
