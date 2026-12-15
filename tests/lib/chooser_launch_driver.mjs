@@ -998,6 +998,9 @@ const cases = {
   // #1464: the tools are there (without them the profile starts unheld) and did not answer: not the "missing" words.
   startup_unlocked_helper_failed: () => launch({ lock: "unlocked", startup: true, holdFails: "helper-failed" }),
   startup_unlocked_failed: () => launch({ lock: "unlocked", startup: true, holdFails: "storage-failed" }),
+  // #1532: the hold met a file system mounted inside the staged folder, which NulavioVault's helper says as
+  // "staging-mounted-inside" from what the helper says beside "storage-failed".
+  startup_unlocked_mounted_inside: () => launch({ lock: "unlocked", startup: true, holdFails: "staging-mounted-inside" }),
   startup_unlocked_no_tools: () => launch({ lock: "unlocked", startup: true, noTools: true }),
   startup_plain: () => launch({ startup: true }),
   startup_locked_unlocked: () => launch({ lock: "locked", startup: true, unlock: () => ((state.lock = "unlocked"), {}) }),

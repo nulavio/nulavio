@@ -682,6 +682,11 @@ const cases = {
   unlocked_hold_busy_no_window: () => launch({ lock: "unlocked", running: false, holdFails: "hold-busy", noWindow: true }),
   switch_unlocked_hold_storage_failed: () => launch({ lock: "unlocked", running: false, holdFails: "storage-failed" }, switchTo),
   switch_unlocked_hold_hold_failed: () => launch({ lock: "unlocked", running: false, holdFails: "hold-failed" }, switchTo),
+  // #1532: the hold met a file system mounted inside the staged folder, which NulavioVault's helper says as
+  // "staging-mounted-inside" from what the helper says beside "storage-failed".
+  unlocked_hold_mounted_inside: () => launch({ lock: "unlocked", running: false, holdFails: "staging-mounted-inside" }),
+  switch_unlocked_hold_mounted_inside: () =>
+    launch({ lock: "unlocked", running: false, holdFails: "staging-mounted-inside" }, switchTo),
   plain_cold: () => launch({ running: false, holds: true }),
   locked: () => launch({ lock: "locked", urls: ["https://example.org/moved"] }),
   locked_gone: () => launch({ lock: "locked", urls: ["https://example.org/moved"], unlockGone: true }),

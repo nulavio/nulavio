@@ -7375,6 +7375,63 @@ class InterruptedMigrationTest(StorageCase):
         self.assertEqual(storage.recover_interrupted(path), "finished")
         self.assertFalse(staging.exists())
 
+    def test_the_hold_before_an_engine_starts_names_a_file_system_mounted_in_the_staged_folder(self):
+        # #1532: the hold before the Shell starts an engine on a profile it read as unlocked (the helper's
+        # `hold-for-engine`, #1108) settles the profile too (profiles.container), and meets the same refusal as `status`
+        # for a real file system mounted at a folder inside the staged folder. The detached `vault hold` and the helper's
+        # spawn_hold passed on the code alone, so the Shell said what it says for any "storage-failed"; they say the
+        # entry and what it is beside it now, as the helper's other answers do since #1493. Nothing is held, settled or
+        # deleted: the staged files, the files on that mount, the marker of a complete copy and P.vault are kept.
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        kept = self.mount_other(staging / "sub")
+        named = {"error": "storage-failed", "entry": str(staging), "what": storage.MOUNTED_INSIDE}
+        result = self.nulavio("vault", "api", stdin=json.dumps({"op": "hold-for-engine", "path": str(path)}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), named)
+        self.assertEqual(kept.read_text(), MARKER)
+        self.assertTrue((box.root / storage.MIGRATED).exists())
+        self.assertTrue(box.vault_path.exists())
+        self.assertEqual(len(list(staging.iterdir())), 11)
+        with box._state_lock(wait=0):  # nothing held
+            pass
+        subprocess.run(["fusermount3", "-u", str(staging / "sub")], check=True, capture_output=True)
+        self.assertEqual(storage.recover_interrupted(path), "finished")
+        self.assertFalse(staging.exists())
+
+    def test_the_hold_passes_on_the_entry_only_for_a_file_system_mounted_in_the_staged_folder(self):
+        # #1532: spawn_hold passes on what `vault hold` says beside "storage-failed" only for that refusal, and only as
+        # text; every other answer of the hold stays as it was: the code alone for its refusals, "failed" for any other.
+        entry = str(self.tmp / "work.plaintext-migrating")
+        inside = storage.MOUNTED_INSIDE
+        named = {"error": "storage-failed", "entry": entry, "what": inside}
+        answers = (
+            (named, named),
+            ({**named, "detail": "more"}, named),
+            ({"error": "storage-failed"}, {"error": "storage-failed"}),
+            ({"error": "storage-failed", "what": inside}, {"error": "storage-failed"}),
+            ({"error": "storage-failed", "entry": entry, "what": "a folder whose mounts cannot be checked (OSError)"},
+             {"error": "storage-failed"}),
+            ({"error": "storage-failed", "entry": 7, "what": inside}, {"error": "storage-failed"}),
+            ({"error": "storage-failed", "entry": entry, "what": [inside]}, {"error": "storage-failed"}),
+            ({"error": "busy", "entry": entry, "what": inside}, {"error": "busy"}),
+            ({"error": "locked", "entry": entry, "what": inside}, {"error": "locked"}),
+            ({"error": "staging-refused", "entry": entry, "what": inside}, {"error": "failed"}),
+            ({"error": "failed"}, {"error": "failed"}),
+            ({"held": True, "entry": entry, "what": inside}, {"held": True}),
+        )  # fmt: skip
+        prof = profile.Profile(name="work", path=self.tmp / "work")
+        for answer, expected in answers:
+            with self.subTest(answer=answer):
+                read, write = os.pipe()
+                os.write(write, json.dumps(answer).encode() + b"\n")
+                os.close(write)
+                holder = mock.Mock(stdout=os.fdopen(read, "rb"))
+                with mock.patch.object(vault_cli.subprocess, "Popen", return_value=holder):
+                    self.assertEqual(vault_cli.spawn_hold(prof, timeout=5.0), expected)
+                holder.kill.assert_not_called()
+
     def test_the_undo_deletes_nothing_through_a_file_system_mounted_in_the_vault_folder_after_its_look(self):
         # #991: the undo's look at the mount table comes before it removes P and deletes what is in P.vault; a file
         # system mounted at a folder inside P.vault after it was walked, made writable and deleted through. P.vault is
@@ -8440,6 +8497,15 @@ class InterruptedMigrationTest(StorageCase):
             self.assertEqual(
                 json.loads(out.getvalue()), {"error": "storage-failed", "entry": str(staging), "what": storage.MOUNTED_INSIDE}
             )
+
+            # #1532: and the hold before an engine starts (`vault hold`, which the helper's `hold-for-engine` starts),
+            # which answered the code alone.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                vault_cli._hold(argparse.Namespace(path=str(prof.path), name=None))
+            self.assertEqual(
+                json.loads(out.getvalue()), {"error": "storage-failed", "entry": str(staging), "what": storage.MOUNTED_INSIDE}
+            )
         self.assertEqual((staging / "sub" / "kept.txt").read_text(), MARKER)
         self.assertEqual(sorted(os.listdir(staging)), ["sub"])
 
@@ -8456,6 +8522,13 @@ class InterruptedMigrationTest(StorageCase):
                     contextlib.redirect_stdout(out),
                 ):
                     vault_cli._api(argparse.Namespace())
+                self.assertEqual(json.loads(out.getvalue()), {"error": "storage-failed"})
+                out = io.StringIO()
+                with (
+                    mock.patch.object(profiles, "hold_for_engine", side_effect=refused),
+                    contextlib.redirect_stdout(out),
+                ):
+                    vault_cli._hold(argparse.Namespace(path=str(prof.path), name=None))
                 self.assertEqual(json.loads(out.getvalue()), {"error": "storage-failed"})
 
     @unittest.skipUnless(sys.getfilesystemencoding() == "utf-8", "only a UTF-8 file system encoding gives a lone surrogate")

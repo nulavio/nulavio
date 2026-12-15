@@ -2,9 +2,9 @@
 // NulavioTools.sys.mjs `callTool`) against a stand-in for the helper's process, and prints, as JSON, what each case
 // answered: the helper's answer, or the error code the Shell's pages and the chooser get. The helper refuses a folder at
 // P.plaintext-migrating with a file system mounted at a folder inside it as "storage-failed", with the entry and what it
-// is beside it (#991); the Shell says it as "staging-mounted-inside", whose words name that folder (#1493). Any other
-// "storage-failed" stays as it is. Used by tests/unit/test_shell.py; the real helper's answer is tested in
-// tests/unit/test_vault_storage.py.
+// is beside it (#991); the Shell says it as "staging-mounted-inside", whose words name that folder (#1493), and so does
+// its hold before an engine starts (holdForStart, `hold-for-engine`, #1532). Any other "storage-failed" stays as it is.
+// Used by tests/unit/test_shell.py; the real helper's answer is tested in tests/unit/test_vault_storage.py.
 //
 //     node tests/lib/vault_helper_refusal_driver.mjs <NulavioTools module> <NulavioVault module> <what>
 //
@@ -77,6 +77,7 @@ const entry = "/profiles/work.plaintext-migrating";
 // name -> [the call, the helper's answer]
 const status = () => helper({ op: "status", path: "/profiles/work" });
 const unlock = () => helper({ op: "unlock", path: "/profiles/work", method: "password", secret: "a password" });
+const hold = () => holdForStart("/profiles/work");
 const CASES = {
   mounted_inside: [status, { error: "storage-failed", entry, what: mountedInside }],
   mounted_inside_unlock: [unlock, { error: "storage-failed", entry, what: mountedInside }],
@@ -87,7 +88,13 @@ const CASES = {
   what_of_another_code: [status, { error: "staging-refused", entry, what: mountedInside }],
   staging_refused: [status, { error: "staging-refused" }],
   answered: [status, { encrypted: true, locked: true, methods: [] }],
-  hold_storage_failed: [() => holdForStart("/profiles/work"), { error: "storage-failed" }],
+  hold_storage_failed: [hold, { error: "storage-failed" }],
+  // #1532: the hold, refused for a file system mounted inside the staged folder, with the entry and what it is.
+  hold_mounted_inside: [hold, { error: "storage-failed", entry, what: mountedInside }],
+  hold_other_what: [hold, { error: "storage-failed", entry, what: "a folder whose mounts cannot be checked (OSError)" }],
+  hold_busy: [hold, { error: "busy" }],
+  hold_locked: [hold, { error: "locked" }],
+  hold_held: [hold, { held: true }],
 };
 
 const out = {};

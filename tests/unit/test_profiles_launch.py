@@ -367,6 +367,7 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
         ("unlocked_hold_storage_failed", "storage-failed"),
         ("unlocked_hold_hold_failed", "hold-failed"),
         ("unlocked_hold_helper_failed", "helper-failed"),
+        ("unlocked_hold_mounted_inside", "staging-mounted-inside"),  # #1532
         ("staged_plain_left", "migrating"),
         ("staged_tools_missing", "migrating"),
         ("staged_file", "staging-refused"),
@@ -399,6 +400,7 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
             "unlocked_hold_storage_failed": "switch_unlocked_hold_storage_failed",
             "unlocked_hold_hold_failed": "switch_unlocked_hold_hold_failed",
             "unlocked_hold_helper_failed": "switch_unlocked_hold_failed",
+            "unlocked_hold_mounted_inside": "switch_unlocked_hold_mounted_inside",  # #1532
             "staged_plain_left": "switch_staged_left",
             "staged_tools_missing": "switch_staged_tools_missing",
             "staged_file": "switch_staged_file",
@@ -499,6 +501,7 @@ class SwitchToTest(unittest.TestCase):
             ("switch_unlocked_hold_failed", "helper-failed"),
             ("switch_unlocked_hold_storage_failed", "storage-failed"),
             ("switch_unlocked_hold_hold_failed", "hold-failed"),
+            ("switch_unlocked_hold_mounted_inside", "staging-mounted-inside"),  # #1532
         ):
             with self.subTest(name):
                 case = self.cases[name]
@@ -910,6 +913,19 @@ class ChooserLaunchTest(unittest.TestCase):
         said = {"headline": "nulavio-chooser-headline", "password": False}
         self.assertEqual((case["answer"], case["dialogs"][-1], case["holds"]), (False, said, 1), case)
         self.assertEqual(case["described"][-1]["description"], "nulavio-chooser-locked-again", case)
+
+    def test_at_start_up_a_hold_refused_for_a_mount_inside_the_staged_folder_gets_the_notice_that_names_it(self):
+        """#1532: the hold before the engine starts (#1108) settles the profile too, and meets a file system mounted at
+        a folder inside the staged folder there when it came after the chooser's look. Its "storage-failed" was said as
+        an unexpected error; the helper says the entry and what it is beside it now, NulavioVault's helper says it as
+        "staging-mounted-inside", and the chooser shows the notice that names the staged folder and says to move
+        nothing, as for the same refusal met by its `status` (#1493). Nothing is started."""
+        case = self.cases["startup_unlocked_mounted_inside"]
+        headline = "nulavio-chooser-staging-mounted-inside-headline"
+        self.assertEqual((case["answer"], case["holds"]), (False, 1), case)
+        self.assertEqual(case["dialogs"], [{"headline": headline, "password": False}], case)
+        args = [f["args"] for f in case["formatted"] if f["id"] == "nulavio-chooser-staging-mounted-inside"]
+        self.assertEqual(args, [{"entry": "/profiles/other.plaintext-migrating", "folder": "/profiles/other"}], case)
 
     def test_the_mount_table_is_read_with_a_bound_and_one_past_it_is_not_taken_as_read(self):
         """#1080: /proc's files stat as empty, and without maxBytes the engine reads no more than that, so the chooser

@@ -796,15 +796,29 @@ def spawn_phone_session(request: dict, timeout: float = 20.0) -> dict:
     return answer
 
 
-# What the hold answers before an engine starts (#1108): its refusals by code, anything else as "failed".
+# What the hold answers before an engine starts (#1108): its refusals by code, anything else as "failed". With
+# "storage-failed" for a folder at P.plaintext-migrating with a file system mounted inside it, the entry and what it is
+# beside the code too (mounted_inside(), #1532), as the helper's other answers say it since #1493.
 HOLD_REFUSALS = frozenset({"locked", "busy", "storage-failed"})
+
+
+def mounted_inside(exc: Exception) -> dict:
+    """What an answer of the helper's (`_api`) or of `vault hold` says beside "storage-failed" for a folder at
+    P.plaintext-migrating with a file system mounted at a folder inside it (storage.MOUNTED_INSIDE, #991): the entry, as
+    text, and what it is, as the listing's JSON says them, so that the Shell can say it in words of its own (#1493,
+    #1532). Nothing for any other refusal, whose answer stays the code alone."""
+    if isinstance(exc, UnsafeStaging) and exc.what == MOUNTED_INSIDE:
+        return {"entry": _as_text(str(exc.entry)), "what": exc.what}
+    return {}
 
 
 def spawn_hold(prof: profile.Profile, timeout: float = profiles.LAUNCH_HOLD_WAIT + 10.0) -> dict:
     """The helper's `hold-for-engine` (#1108): a detached `vault hold` that takes the profile's state lock, sees its
     volume open and keeps the lock until an engine holds the profile (profiles.hold_for_engine). Returns its first
     answer, {"held": true} once it holds the lock, or {"error": <code>}; the Shell starts the engine only after the
-    first. A holder that answers nothing in `timeout` is ended, and this fails."""
+    first. For "storage-failed" with a file system mounted inside the staged folder, with the entry and what it is
+    beside the code (mounted_inside(), #1532), and only as text; anything else the holder says beside a code is dropped.
+    A holder that answers nothing in `timeout` is ended, and this fails."""
     launcher_dir = Path(__file__).resolve().parents[2]
     bootstrap = "import sys; sys.path.insert(0, sys.argv[1]); from nulavio_launcher.cli import main; sys.exit(main(sys.argv[2:]))"
     holder = subprocess.Popen(
@@ -832,7 +846,12 @@ def spawn_hold(prof: profile.Profile, timeout: float = profiles.LAUNCH_HOLD_WAIT
         holder.kill()
         raise VaultError("failed", "the hold did not start")
     code = answer["error"]
-    return {"error": code if isinstance(code, str) and code in HOLD_REFUSALS else "failed"}
+    if not isinstance(code, str) or code not in HOLD_REFUSALS:
+        return {"error": "failed"}
+    entry, what = answer.get("entry"), answer.get("what")
+    if code == "storage-failed" and what == MOUNTED_INSIDE and isinstance(entry, str):
+        return {"error": code, "entry": entry, "what": what}
+    return {"error": code}
 
 
 def _reauth(vault, current: str) -> None:
@@ -1010,12 +1029,9 @@ def _api(args) -> int:
             raise VaultError("bad-request")
         result = api_request(request)
     except (VaultError, StorageError) as exc:
-        result = {"error": exc.code}
-        if isinstance(exc, UnsafeStaging) and exc.what == MOUNTED_INSIDE:
-            # A file system mounted inside the staged folder (#991) is "storage-failed" with the entry and what it is
-            # beside it, as the listing's JSON says it, so that the Shell can say it in words of its own (#1493). Any
-            # other "storage-failed" stays the code alone.
-            result.update(entry=_as_text(str(exc.entry)), what=exc.what)
+        # A file system mounted inside the staged folder (#991) is "storage-failed" with the entry and what it is
+        # beside it (mounted_inside(), #1493). Any other "storage-failed" stays the code alone.
+        result = {"error": exc.code, **mounted_inside(exc)}
     except profile.ProfileInUse:
         result = {"error": "in-use"}
     except (profile.ProfileError, ValueError, OSError) as exc:
@@ -1038,8 +1054,11 @@ def _autolock(args) -> int:
 
 def _hold(args) -> int:
     """`vault hold`, started by the helper's `hold-for-engine` (spawn_hold): one JSON line, {"held": true} once it holds
-    the profile's state lock with its volume open, or {"error": <code>}; then, held, it waits for the engine (#1108)."""
+    the profile's state lock with its volume open, or {"error": <code>}; then, held, it waits for the engine (#1108).
+    "storage-failed" for a file system mounted inside the staged folder says the entry and what it is beside the code,
+    as the helper's `status` and `unlock` do (mounted_inside(), #1532)."""
     answered = False
+    said: dict = {}
 
     def ready() -> None:
         nonlocal answered
@@ -1051,13 +1070,14 @@ def _hold(args) -> int:
         profiles.hold_for_engine(target(args), ready=ready)
     except (VaultError, StorageError) as exc:
         code = exc.code
+        said = mounted_inside(exc)
     except (profile.ProfileError, OSError, ValueError):
         code = "failed"
     else:
         return 0
     if not answered:
         with contextlib.suppress(OSError):  # the helper gone: nothing to tell
-            print(json.dumps({"error": code}), flush=True)
+            print(json.dumps({"error": code, **said}), flush=True)
     return 0
 
 

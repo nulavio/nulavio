@@ -106,7 +106,9 @@ const NO_TOOLS = new Set(["tools-missing", "storage-unavailable"]);
  * volume is gone by now (the caller turns the launch into an unlock), or the helper's refusal ("storage-failed",
  * "failed", "helper-failed"; "hold-failed" for an answer that is no hold), and nothing may be started then. The
  * helper's "busy" is "hold-busy" here (#1464): it means that another change holds the profile's state lock, which
- * err_busy's words (files of the profile still in use) do not say.
+ * err_busy's words (files of the profile still in use) do not say. A file system mounted inside the staged folder,
+ * which the hold meets as it settles the profile, is "staging-mounted-inside", as helper() says it for `status`
+ * (#1493, #1532).
  */
 export async function holdForStart(path) {
   let answer;
