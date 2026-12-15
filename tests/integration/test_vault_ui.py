@@ -1162,7 +1162,7 @@ class VaultUiTest(unittest.TestCase):
         self.assertIn(".plaintext-migrating", said)
         self.assertNotEqual(said, msg("err_storage_failed"))
         self.click(row)
-        self.assertTrue(harness.wait_until(self.status_text, timeout=60), "the panel said nothing")
+        self.assertTrue(harness.wait_until(lambda: self.status_text() == said, timeout=60), self.status_text())
         line = self.status_line()
         self.assertEqual((line["text"], line["level"]), (said, "error"), line)
         self.assertTrue(self.m.execute("return document.querySelector(arguments[0]) !== null;", [row]), "the panel closed")
@@ -1221,7 +1221,6 @@ class VaultUiTest(unittest.TestCase):
         profile_id, _code = self.create_via_api("Chave nova", password=PASSWORD, keyring=False)
         path = self.profile_path(profile_id)
         box = storage.Container(path)
-        key_file = box.vault_path.read_bytes()
         staging = path.with_name(path.name + ".plaintext-migrating")
 
         def tidy() -> None:  # after the mount's clean-up (registered first, so it runs last): the folders made here
@@ -1238,6 +1237,7 @@ class VaultUiTest(unittest.TestCase):
         self.click("#rekey")
         asked = lambda: self.m.execute("return Boolean(document.querySelector('dialog[open]'));")  # noqa: E731
         self.assertTrue(harness.wait_until(asked, 20), "the new key's check did not pass")
+        key_file = box.vault_path.read_bytes()  # as it is once the page and the check read it
         staging.mkdir(mode=0o700)
         staged.mount()
         self.click("dialog[open] button[value=confirm]")
