@@ -367,7 +367,7 @@ def _copy_staged(staging: Path, target: Path) -> None:
     _remove_tree() goes) before anything is read from it; one whose mount id cannot be read is refused too. A refusal
     is "storage-failed" before the receipt, so the caller undoes the protection and the staged files and the mount are
     kept. Anything but a folder, a link or a regular file (a FIFO, a socket) is refused, as the copy by path failed on
-    it. The volume itself is written by path, as before."""
+    it."""
     parent = os.open(staging.parent, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         home = _mount_id(parent)
