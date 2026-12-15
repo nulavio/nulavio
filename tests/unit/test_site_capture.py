@@ -880,8 +880,8 @@ class PublishSetTest(unittest.TestCase):
         seen, real = [], os.replace
 
         def replace(src, dst):
-            if not seen:
-                os.kill(os.getpid(), signal.SIGTERM)  # as `kill` from another shell, after the first rename began
+            if not seen:  # as `kill` from another shell, after the first rename began: any thread may take it
+                os.kill(os.getpid(), signal.SIGTERM)
             seen.append(dst)
             return real(src, dst)
 

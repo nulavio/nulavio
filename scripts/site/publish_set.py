@@ -10,8 +10,10 @@ one's hash and time. The tree must never hold a manifest beside pictures it does
 * `exclusive` holds a lock on a folder from before its manifest is read until the new set is in place, so two
   runs in one checkout never stage the same names or merge against the same manifest: the second one stops.
 
-SIGKILL or a power cut during the renames can still leave part of a set (and ``.part`` or ``.old`` files); the
-folders are in Git, where ``git status`` shows it and ``git restore`` puts the published set back.
+A signal sent to the process can reach any of its threads, so on the main thread the four signals' handlers are
+also swapped for one that only notes them, and the signals noted are raised again once the set is in place. SIGKILL
+or a power cut during the renames can still leave part of a set (and ``.part`` or ``.old`` files); the folders
+are in Git, where ``git status`` shows it and ``git restore`` puts the published set back.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import contextlib
 import fcntl
 import os
 import signal
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -40,6 +43,27 @@ def exclusive(folder: Path) -> Iterator[None]:
         os.close(fd)  # closing the descriptor releases the lock
 
 
+@contextlib.contextmanager
+def held_signals() -> Iterator[None]:
+    """Hold HELD while the body runs: masked for this thread, and on the main thread (where Python runs every
+    signal's handler) noted by a stand-in handler wherever the signal arrives. Each is delivered after the body."""
+    came: list[int] = []
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in sorted(HELD):
+            if signal.getsignal(sig) is not None:  # None: a handler set outside Python, which cannot be put back
+                previous[sig] = signal.signal(sig, lambda signum, _frame: came.append(signum))
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, HELD)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)  # one pending for this thread reaches the stand-in now
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        for sig in dict.fromkeys(came):
+            signal.raise_signal(sig)  # to the handler it was meant for: Ctrl-C raises KeyboardInterrupt here
+
+
 def publish(files: dict[Path, bytes]) -> None:
     """Write `files` (path -> bytes, the manifest last) as described above: all of them, or none."""
     staged: list[tuple[Path, Path]] = []
@@ -52,10 +76,9 @@ def publish(files: dict[Path, bytes]) -> None:
         for part, _ in staged:
             part.unlink(missing_ok=True)
         raise
-    held = signal.pthread_sigmask(signal.SIG_BLOCK, HELD)
     backups: dict[Path, Path] = {}
     replaced: list[Path] = []
-    try:
+    with held_signals():
         try:
             for _, path in staged:  # a second name for each file about to be replaced: no copy, no space
                 if path.exists():
@@ -78,5 +101,3 @@ def publish(files: dict[Path, bytes]) -> None:
                 part.unlink(missing_ok=True)
             for backup in backups.values():
                 backup.unlink(missing_ok=True)
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, held)  # a signal that came meanwhile is delivered here
