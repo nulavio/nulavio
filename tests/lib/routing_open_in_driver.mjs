@@ -709,6 +709,9 @@ Object.assign(results, {
   staged_folder_refused: await openIn(2, bank, { staged: true, settle: helperRefuses("staging-refused") }),
   staged_folder_unproven: await openIn(2, bank, { staged: true, settle: helperRefuses("staging-unproven") }),
   staged_profile_folder_refused: await openIn(2, bank, { staged: true, settle: helperRefuses("profile-folder-refused") }),
+  // #1493: a file system mounted inside the staged folder, the helper's "storage-failed" that NulavioVault's helper says
+  // as "staging-mounted-inside".
+  staged_mounted_inside: await openIn(2, bank, { staged: true, settle: helperRefuses("staging-mounted-inside") }),
   staged_folder_refused_locked: await openIn(2, bank, { staged: true, lock: "locked", settle: helperRefuses("staging-refused") }),
   staged_folder_refused_deleted: await openIn(2, bank, { staged: true, settle: () => (profiles.delete(2), helperRefuses("staging-refused")()) }),
   staged_open: await openIn(2, bank, { lock: "unlocked", staged: true, settle: undone, engine: "running" }),
@@ -753,6 +756,7 @@ results.rule = {
   staged_folder_refused_locked: await routed({ staged: true, lock: "locked", settle: helperRefuses("staging-refused") }),
   staged_folder_unproven: await routed({ staged: true, settle: helperRefuses("staging-unproven") }),
   staged_profile_folder_refused: await routed({ staged: true, settle: helperRefuses("profile-folder-refused") }),
+  staged_mounted_inside: await routed({ staged: true, settle: helperRefuses("staging-mounted-inside") }),
   staged_open: await routed({ lock: "unlocked", staged: true, settle: undone, engine: "running" }),
   staged_open_silent: await routed({ staged: true, settle: undone, engine: "running", running: false }),
   staged_open_exits_finished: await routed({ staged: true, settle: finished, engine: "running", running: false, exitOnSend: true }),
@@ -1028,7 +1032,7 @@ results.vault = {
 // #1389: the helper unlocked the profile, and the window after it (openIn with the held link, switchTo() without one,
 // and the same after the phone's unlock) was refused. The Vault answers that refusal, not a failed unlock; the helper's
 // own refusal still fails it.
-const STAGING_CODES = ["staging-refused", "staging-unproven", "profile-folder-refused"];
+const STAGING_CODES = ["staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside"];
 const unlockThen = (conditions, url) => vault({ running: false, ...conditions }, V => V.unlock(2, "password", "secret", url, url ? PROFILE : null));
 const phoneThen = (conditions, url) => vault({ running: false, ...conditions }, V => V.phoneOpen(2, url, url ? PROFILE : null));
 // Without a link the window is switchTo()'s, whose own refusals run in tests/unit/test_profiles_launch.py with the

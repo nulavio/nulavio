@@ -414,6 +414,7 @@ out.after_unlock = {
   staging_refused: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused("staging-refused") }),
   staging_unproven: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused("staging-unproven") }),
   profile_folder_refused: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused("profile-folder-refused") }),
+  staging_mounted_inside: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused("staging-mounted-inside") }),
   migrating: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused("migrating") }),
   agent_window: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused("agent-window") }),
   // A refusal with no words of its own (the Vault answers an uncoded error as "unexpected"; a code the Shell has no

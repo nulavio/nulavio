@@ -64,13 +64,14 @@ const GESTURE_PREF = "dom.user_activation.transient.timeout";
 const REFUSED_BAR = "nulavio-open-in-refused";
 const REFUSAL_WAIT_MS = 5000; // how long a link menu refusal waits for its tab's new window to adopt it (#1167)
 // What NulavioProfiles.settledForLaunch refuses a launch for, failed with as it is (#1186): an interrupted protection
-// it cannot settle now, or an entry at the staging path refused for what it is, whose words say what to do. Anything
-// else it might answer is "migrating", never "locked", which would offer the unlock page for a refused profile.
-const SETTLE_REFUSALS = new Set(["migrating", "staging-refused", "staging-unproven", "profile-folder-refused"]);
+// it cannot settle now, or an entry at the staging path refused for what it is (a folder there with a file system
+// mounted inside it too, "staging-mounted-inside", #1493), whose words say what to do. Anything else it might answer
+// is "migrating", never "locked", which would offer the unlock page for a refused profile.
+const SETTLE_REFUSALS = new Set(["migrating", "staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside"]);
 // The refusals a rule's held link keeps for its blocked page to say (#1389): an entry refused at the staging path, which
 // waits for the person, and whose words say what to do. Not "migrating", which may clear by itself ("could not be
 // opened" and "Try again" say enough), nor anything else; hold() drops any other code.
-const HELD_REFUSALS = new Set(["staging-refused", "staging-unproven", "profile-folder-refused"]);
+const HELD_REFUSALS = new Set(["staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside"]);
 
 function fail(code, message) {
   throw new RoutingError(code, message);

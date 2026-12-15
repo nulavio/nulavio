@@ -39,7 +39,7 @@ function webUrl(raw) {
 }
 
 function setState(state, message = "", level = "info", error = null) {
-  guide.hidden = !["staging-refused", "staging-unproven", "profile-folder-refused"].includes(error?.message ?? error);
+  guide.hidden = !["staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside"].includes(error?.message ?? error);
   guideFeedback.textContent = "";
   document.body.dataset.state = state;
   announce(message, level);

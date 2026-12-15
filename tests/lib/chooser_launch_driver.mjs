@@ -922,6 +922,11 @@ const profileFolderRefused = () => {
 const unproven = () => {
   throw Object.assign(new Error("a folder without a matching completion record"), { code: "staging-unproven" });
 };
+// Refused because a file system is mounted at a folder inside the staged folder (#991): the helper's "storage-failed",
+// which NulavioVault's helper says as "staging-mounted-inside" from what the helper says beside it (#1493).
+const mountedInside = () => {
+  throw Object.assign(new Error("a folder with a file system mounted inside it"), { code: "staging-mounted-inside" });
+};
 
 // An unlock that settled a recovery code replacement left unfinished (#187): the step shows its note, and its "Open"
 // reads the lock state again. The volume is mounted now, so the profile's files read as unlocked.
@@ -945,10 +950,12 @@ const cases = {
   locked_staging_refused: () => launch({ lock: "locked", settle: notAProtections }),
   locked_staging_unproven: () => launch({ lock: "locked", settle: unproven }),
   locked_profile_folder_refused: () => launch({ lock: "locked", settle: profileFolderRefused }),
+  locked_staging_mounted_inside: () => launch({ lock: "locked", settle: mountedInside }),
   // ...and its unlock step's `unlock`, refused so while the step is up: the notice replaces the step.
   unlock_staging_refused: () => launch({ lock: "locked", unlock: notAProtections }),
   unlock_staging_unproven: () => launch({ lock: "locked", unlock: unproven }),
   unlock_profile_folder_refused: () => launch({ lock: "locked", unlock: profileFolderRefused }),
+  unlock_staging_mounted_inside: () => launch({ lock: "locked", unlock: mountedInside }),
   // Any other refusal of the unlock stays in the step, under its field, as before.
   unlock_refused_otherwise: () => launch({ lock: "locked", unlock: refused }),
   // #1099: the note's "Open" after an unlock that settled a recovery code replacement. Still unlocked: opened. Locked
@@ -1080,6 +1087,8 @@ const cases = {
   // A folder there beside a profile folder that is a file, a link or another user's (#1192): said with both paths.
   staged_folder_profile_folder_refused: () => launch({ staged: true, settle: profileFolderRefused }),
   staged_folder_profile_folder_refused_bidi: () => launch({ staged: true, settle: profileFolderRefused, path: BIDI_PATH }),
+  // A folder there with a file system mounted inside it (#991, #1493): named, with nothing to move, the mount included.
+  staged_folder_mounted_inside: () => launch({ staged: true, settle: mountedInside }),
   // #1164: a right-to-left override in the profile's parent folder (NULAVIO_HOME, XDG_DATA_HOME), for both notices.
   staged_file_bidi: () => launch({ staged: "file", path: BIDI_PATH }),
   staged_folder_unproven_bidi: () => launch({ staged: true, settle: unproven, path: BIDI_PATH }),

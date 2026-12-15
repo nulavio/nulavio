@@ -373,6 +373,7 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
         ("staged_folder_refused", "staging-refused"),
         ("staged_folder_unproven", "staging-unproven"),
         ("staged_profile_folder_refused", "profile-folder-refused"),
+        ("staged_mounted_inside", "staging-mounted-inside"),  # #1493
         ("staged_deleted_refused", "not-found"),
     )
 
@@ -404,6 +405,7 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
             "staged_folder_refused": "switch_staged_folder_refused",
             "staged_folder_unproven": "switch_staged_folder_unproven",
             "staged_profile_folder_refused": "switch_staged_profile_folder_refused",
+            "staged_mounted_inside": "switch_staged_mounted_inside",
             "staged_deleted_refused": "switch_staged_deleted_refused",
         }
         for name, code in self.MENU_REFUSALS:
@@ -576,6 +578,7 @@ class SwitchToTest(unittest.TestCase):
             "switch_staged_folder_refused": "staging-refused",
             "switch_staged_folder_unproven": "staging-unproven",
             "switch_staged_profile_folder_refused": "profile-folder-refused",
+            "switch_staged_mounted_inside": "staging-mounted-inside",  # a mount inside the staged folder (#1493)
             "switch_staged_locked_folder_refused": "staging-refused",
             "switch_staged_other_code": "migrating",
         }
@@ -595,7 +598,7 @@ class SwitchToTest(unittest.TestCase):
             with self.subTest(locale):
                 messages = ROOT / "browser" / "shell" / "_locales" / locale / "messages.json"
                 words = json.loads(messages.read_text(encoding="utf-8"))
-                for code in ("staging-refused", "staging-unproven", "profile-folder-refused"):
+                for code in ("staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside"):
                     self.assertIn(f"err_{code.replace('-', '_')}", words)
 
     def test_the_reading_of_settled_decides_the_refusal_not_a_second_look(self):
@@ -1330,6 +1333,19 @@ class ChooserLaunchTest(unittest.TestCase):
         written = "/home/me/data\\u202eatad/other"
         self.assertEqual(args, [{"entry": f"{written}.plaintext-migrating", "folder": written}], case)
 
+    def test_a_folder_with_a_file_system_mounted_inside_it_gets_the_notice_that_names_it(self):
+        """#1493: the helper refuses a staged folder with a file system mounted at a folder inside it as
+        "storage-failed" (#991), which the chooser said as "migrating" (try again in a moment), naming neither that
+        folder nor what to do; NulavioVault's helper says it as "staging-mounted-inside" now, from what the helper says
+        beside it. Its notice names the entry, and nothing is unlocked or started. Any other "storage-failed" there
+        stays "migrating" (staged_plain_refused)."""
+        case = self.cases["staged_folder_mounted_inside"]
+        self.assertEqual((case["answer"], case["helper"], case["reads"], case["staged"]), (False, ["status"], 0, True), case)
+        headline = "nulavio-chooser-staging-mounted-inside-headline"
+        self.assertEqual(case["dialogs"], [{"headline": headline, "password": False}], case)
+        args = [f["args"] for f in case["formatted"] if f["id"] == "nulavio-chooser-staging-mounted-inside"]
+        self.assertEqual(args, [{"entry": "/profiles/other.plaintext-migrating", "folder": "/profiles/other"}], case)
+
     def test_a_staging_refusal_met_by_the_locked_profile_s_status_gets_its_notice(self):
         """#1132: an entry at the staging path that came after the chooser's own look (a restore writing it meanwhile)
         is refused by the helper's `status` for the locked profile. That handler said "unexpected"; it shows the notice
@@ -1338,6 +1354,7 @@ class ChooserLaunchTest(unittest.TestCase):
             "locked_staging_refused": "staging-refused",
             "locked_staging_unproven": "staging-unproven",
             "locked_profile_folder_refused": "profile-folder-refused",
+            "locked_staging_mounted_inside": "staging-mounted-inside",
         }
         for name, kind in kinds.items():
             with self.subTest(name):
@@ -1356,6 +1373,7 @@ class ChooserLaunchTest(unittest.TestCase):
             "unlock_staging_refused": "staging-refused",
             "unlock_staging_unproven": "staging-unproven",
             "unlock_profile_folder_refused": "profile-folder-refused",
+            "unlock_staging_mounted_inside": "staging-mounted-inside",
         }
         for name, kind in kinds.items():
             with self.subTest(name):
@@ -1543,6 +1561,7 @@ class ChooserLaunchTest(unittest.TestCase):
             "staging-refused-headline": "staging-refused",
             "staging-unproven-headline": "staging-unproven",
             "profile-folder-refused-headline": "profile-folder-refused",
+            "staging-mounted-inside-headline": "staging-mounted-inside",  # a mount inside the staged folder (#1493)
             "other-mount-headline": "other-mount",
             "busy-headline": "busy",  # the hold refused while another change holds the profile (#1108)
             "helper-failed-headline": "helper-failed",  # the tools did not answer the hold (#1464)
