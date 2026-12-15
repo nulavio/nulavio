@@ -641,6 +641,89 @@ class ContainerTest(StorageCase):
         self.assertFalse(box.root.exists())
         self.assertIsNone(storage._migration_id(plain))
 
+    def test_a_protection_copies_nothing_through_a_file_system_mounted_in_the_staged_folder_after_its_look(self):
+        # #991: the strict look before the rename refuses a file system mounted inside P, but one mounted in the staged
+        # folder after it (here as soon as the volume is mounted, before the copy) was read by path: its files went
+        # into the volume in place of the ones it covers, the receipt was published, and once it was unmounted the
+        # next use finished the protection and deleted the covered originals, which the volume never had. The copy
+        # goes through handles now and refuses that mount before the receipt: the protection is undone, the mount and
+        # the files it covers are kept, and nothing of the mount is in the profile.
+        # Twice: with a file on that mount, and with a link alone there, which only the folder's own mount id refuses.
+        real_mount = storage.Container.mount
+        for number, link_alone in enumerate((False, True)):
+            with self.subTest(link_alone=link_alone):
+                plain = self.tmp / f"mounted-later-{number}"
+                plain.mkdir()
+                (plain / "places.sqlite").write_text(MARKER)
+                (plain / "sub").mkdir()
+                (plain / "sub" / "under.txt").write_text("the only copy")
+                staging = plain.with_name(plain.name + ".plaintext-migrating")
+                box = storage.Container(plain)
+                vault = Vault.create(box.vault_path)
+                vault.add_password(PASSWORD, FAST)
+                late: list = []
+
+                def mount(container, *args, _late=late, _staging=staging, _number=number, _alone=link_alone, **kwargs):
+                    done = real_mount(container, *args, **kwargs)
+                    if not _late:
+                        _late.append(self.mount_other(_staging / "sub", f"mounted-later-other-{_number}", nonempty=True))
+                        if _alone:
+                            _late[0].unlink()
+                            os.symlink("elsewhere", _staging / "sub" / "link")
+                    return done
+
+                with mock.patch.object(storage.Container, "mount", mount), self.assertRaises(storage.StorageError) as ctx:
+                    storage.encrypt_existing(plain, vault)
+                self.assertEqual(ctx.exception.code, "storage-failed", str(ctx.exception))
+                self.assertFalse((box.root / storage.MIGRATED).exists())  # refused before the receipt: undone, not finished
+                self.assertIn("nothing on it is copied", str(ctx.exception))
+                self.assertFalse(staging.exists())
+                self.assertFalse(box.root.exists())
+                on_mount = plain / "sub" / ("link" if link_alone else "kept.txt")  # moved back along with its folder
+                self.assertTrue(os.path.lexists(on_mount))
+                unmount_under(plain / "sub", storage.mounted_paths())
+                self.assertEqual(storage.recover_interrupted(plain), None)
+                self.assertEqual((plain / "sub" / "under.txt").read_text(), "the only copy")
+                self.assertEqual((plain / "places.sqlite").read_text(), MARKER)
+                self.assertFalse(os.path.lexists(on_mount))
+
+    def test_a_protection_copies_links_modes_times_and_attributes_as_before(self):
+        # #991: the copy into the volume goes through handles now, not shutil.copytree and shutil.copy2 by path. What
+        # they kept is still kept: a link as a link (not followed), a folder's and a file's mode and modification time,
+        # and a file's extended attribute.
+        plain = self.tmp / "kept-as-is"
+        plain.mkdir()
+        (plain / "places.sqlite").write_text(MARKER)
+        (plain / "storage" / "default").mkdir(parents=True)
+        (plain / "storage" / "default" / "site.txt").write_text("site")
+        os.symlink("places.sqlite", plain / "lock")
+        os.symlink("../../places.sqlite", plain / "storage" / "default" / "link")
+        os.chmod(plain / "places.sqlite", 0o640)
+        os.utime(plain / "places.sqlite", ns=(1_000_000_000, 2_000_000_000))
+        os.utime(plain / "storage", ns=(3_000_000_000, 4_000_000_000))
+        attribute = True
+        try:
+            os.setxattr(plain / "places.sqlite", "user.nulavio.test", b"kept")
+        except OSError:
+            attribute = False  # a temporary folder on a file system without user attributes (tmpfs before Linux 6.6)
+        os.chmod(plain / "storage" / "default", 0o500)
+        box = storage.Container(plain)
+        vault = Vault.create(box.vault_path)
+        vault.add_password(PASSWORD, FAST)
+        storage.encrypt_existing(plain, vault)
+        box.mount(vault)
+        self.addCleanup(lambda: box.mounted() and box.unmount())
+        self.assertEqual(os.readlink(plain / "lock"), "places.sqlite")
+        self.assertEqual(os.readlink(plain / "storage" / "default" / "link"), "../../places.sqlite")
+        self.assertEqual((plain / "storage" / "default" / "site.txt").read_text(), "site")
+        self.assertEqual(mode(plain / "places.sqlite"), 0o640)
+        self.assertEqual(mode(plain / "storage" / "default"), 0o500)
+        self.assertEqual(os.stat(plain / "places.sqlite").st_mtime_ns, 2_000_000_000)
+        self.assertEqual(os.stat(plain / "storage").st_mtime_ns, 4_000_000_000)
+        if attribute:
+            self.assertEqual(os.getxattr(plain / "places.sqlite", "user.nulavio.test"), b"kept")
+        os.chmod(plain / "storage" / "default", 0o700)
+
     def test_nulavio_vault_encrypt_names_the_file_system_mounted_inside_the_profile(self):
         # #991 review: the refusal above reached `nulavio vault encrypt` as "storage-failed" alone, whose words ("the
         # profile's encrypted storage could not be opened or checked") are about storage a plain profile does not have
@@ -974,6 +1057,55 @@ class VaultFolderTest(StorageCase):
         self.assertTrue(box.vault_path.exists())
         self.assertTrue(box.exists())
         self.assertTrue((left / "left-behind").exists())
+
+    def _mounted_with_a_locked_folder(self, at: Path, name: str) -> tuple[Path, Path]:
+        """A real file system mounted at `at` (mount_other), with a file and a 0500 folder of its own: what a deletion
+        by path walked, made writable and deleted through (#991)."""
+        kept = self.mount_other(at, name)
+        locked = kept.parent / "locked"
+        locked.mkdir()
+        (locked / "inside.txt").write_text(MARKER)
+        os.chmod(locked, 0o500)
+        return kept, locked
+
+    def _still_mounted(self, at: Path, kept: Path, locked: Path) -> None:
+        self.assertIn(os.path.realpath(at), storage.mounted_paths())
+        self.assertEqual(kept.read_text(), MARKER)
+        self.assertEqual(mode(locked), 0o500)
+        self.assertEqual((locked / "inside.txt").read_text(), MARKER)
+
+    def test_forget_deletes_nothing_through_a_file_system_mounted_in_the_vault_folder(self):
+        # #991: the helper's `forget` made every folder in P.vault writable by path and deleted it with shutil.rmtree,
+        # through a file system mounted there (another of the user's, a maintenance mount left behind). It is refused
+        # now ("busy") before anything is deleted: the key file, the volume and the mount are as they were.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        kept, locked = self._mounted_with_a_locked_folder(box.root / "extra", "forget-other")
+        with self.assertRaises(VaultError) as ctx:
+            vault_cli.api_request({"op": "forget", "path": str(prof.path)})
+        self.assertEqual(ctx.exception.code, "busy", str(ctx.exception))
+        self._still_mounted(box.root / "extra", kept, locked)
+        self.assertTrue(box.vault_path.exists())
+        self.assertTrue(box.exists())
+
+    def test_forget_deletes_nothing_through_a_file_system_mounted_in_the_vault_folder_after_its_look(self):
+        # #991: one mounted in P.vault after forget's look is not deleted through either: the deletion goes through
+        # handles, each folder on the mount of P.vault's parent (_remove_tree), and stops with "busy", the mount kept.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        late: list = []
+
+        def mounted_paths(**kwargs):
+            seen = storage.mounted_paths(**kwargs)
+            if not late:
+                late.append(self._mounted_with_a_locked_folder(box.root / "extra", "forget-late"))
+            return seen
+
+        with mock.patch.object(vault_cli, "mounted_paths", mounted_paths), self.assertRaises(VaultError) as ctx:
+            vault_cli.api_request({"op": "forget", "path": str(prof.path)})
+        self.assertEqual(ctx.exception.code, "busy", str(ctx.exception))
+        self.assertIn("it is kept", str(ctx.exception))
+        self._still_mounted(box.root / "extra", *late[0])
 
     def test_an_open_profile_with_a_protection_left_is_still_locked_when_its_vault_folder_is_refused(self):
         # A protection stopped after its volume was mounted for the copy, and P.vault refused (put back 0755 on a
@@ -8869,6 +9001,37 @@ class RekeyTest(StorageCase):
         box = profiles.container(prof)
         return {"vault.json": box.vault_path.read_bytes(), "gocryptfs.conf": (box.cipher / "gocryptfs.conf").read_bytes()}
 
+    def test_removing_what_a_new_key_left_deletes_nothing_through_a_file_system_mounted_there(self):
+        # #991: undoing a new key (_rekey_remove_staging, rekey/cipher) and finishing one (_rekey_finish, cipher.old)
+        # made every folder there writable by path and deleted it with shutil.rmtree, through a file system mounted in
+        # it. They delete through handles now (_remove_tree) and stop at that mount ("busy", which recover_rekey()
+        # leaves for the next time), with the mount and its files kept.
+        cases = {
+            "undo": (lambda box: box.root / storage.REKEY / "cipher", storage._rekey_remove_staging),
+            "finish": (lambda box: box.root / "cipher.old", storage._rekey_finish),
+        }
+        for number, (name, (folder, step)) in enumerate(cases.items()):
+            with self.subTest(name):
+                box, _vault = self.new_container(f"rekey-left-{number}")
+                where = folder(box) / "sub"
+                where.mkdir(parents=True)
+                kept = self.mount_other(where, f"rekey-other-{number}")
+                locked = kept.parent / "locked"
+                locked.mkdir()
+                (locked / "inside.txt").write_text(MARKER)
+                os.chmod(locked, 0o500)
+                with self.assertRaises(storage.StorageError) as ctx:
+                    step(box)
+                self.assertEqual(ctx.exception.code, "busy", str(ctx.exception))
+                self.assertIn(os.path.realpath(where), storage.mounted_paths())
+                self.assertEqual(kept.read_text(), MARKER)
+                self.assertEqual(mode(locked), 0o500)
+                self.assertEqual((locked / "inside.txt").read_text(), MARKER)
+                self.assertTrue(box.exists())
+                unmount_under(where, storage.mounted_paths())
+                step(box)  # once it is gone, the folder is removed
+                self.assertFalse(folder(box).exists())
+
     def reads_the_files(self, prof: profile.Profile, kept: dict, secret: str, *, their_conf: bool) -> bool:
         """Whether `kept` and `secret` read the profile's files as they are now, outside Nulavio (gocryptfs alone)."""
         work = Path(tempfile.mkdtemp(prefix="outside-", dir=self.tmp))
@@ -9289,14 +9452,14 @@ class RekeyTest(StorageCase):
         # Round 2: only the old volume's directory is left to delete, and that fails: the volume and the key file
         # match, so the profile is used; the clean-up is tried again each time.
         box = profiles.container(self.prof)
-        real = shutil.rmtree
+        real = storage._remove_tree  # shutil.rmtree before #991, which deletes through handles now
 
-        def rmtree(target, *args, **kwargs):
+        def remove_tree(target, *args, **kwargs):
             if str(target).endswith("cipher.old"):
                 raise OSError(5, "Input/output error")
             return real(target, *args, **kwargs)
 
-        with mock.patch.object(storage.shutil, "rmtree", rmtree):
+        with mock.patch.object(storage, "_remove_tree", remove_tree):
             with self.assertRaises(VaultError) as ctx:
                 self.api(self.prof, "rekey", current=PASSWORD)
             self.assertEqual(ctx.exception.code, "rekey-unfinished")
