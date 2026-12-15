@@ -314,6 +314,8 @@ class ProfileChooserTest(unittest.TestCase):
         folder = "perfil-joão-ç"
         profile_id = self.call(
             "const { helper } = ChromeUtils.importESModule(args[0] + '/NulavioVault.sys.mjs');"
+            # As NulavioProfiles.create: the group's store set up through the Shell first, whatever ran before.
+            "await P.ensureStore();"
             "const dir = Services.dirsvc.get('DefProfRt', Ci.nsIFile); dir.append(args[1]);"
             "await IOUtils.makeDirectory(dir.path, {permissions: 0o700, ignoreExisting: false});"
             "const profile = await SPS.createNewProfile(false, dir, 'nulavio-shell');"
