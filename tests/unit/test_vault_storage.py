@@ -7348,6 +7348,33 @@ class InterruptedMigrationTest(StorageCase):
         self.assertEqual(storage.recover_interrupted(path), "finished")
         self.assertFalse(staging.exists())
 
+    def test_the_helper_answers_the_code_alone_for_a_file_system_mounted_in_the_staged_folder_after_its_look(self):
+        # #1493 review: the helper names the staged folder (`entry`, `what`) for a mount below it that its strict look
+        # finds. One mounted there after that look stops the deletion with a plain StorageError (#991), which the helper
+        # answers with the code alone, so the Shell says what it says for any "storage-failed", as the docs say. The next
+        # use, with that mount still there, finds it at its look and names the folder.
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        real_finish = storage._finish_migration
+        late: list = []
+
+        def finish(*args, **kwargs):
+            late.append(self.mount_other(staging / "sub"))
+            return real_finish(*args, **kwargs)
+
+        with mock.patch.object(storage, "_finish_migration", side_effect=finish):
+            self.assertEqual(json.loads(self.helper_status(path)), {"error": "storage-failed"})
+        self.assertEqual(len(late), 1)
+        self.assertEqual(late[0].read_text(), MARKER)
+        self.assertTrue((box.root / storage.MIGRATED).exists())
+        named = {"error": "storage-failed", "entry": str(staging), "what": storage.MOUNTED_INSIDE}
+        self.assertEqual(json.loads(self.helper_status(path)), named)
+        self.assertEqual(late[0].read_text(), MARKER)
+        subprocess.run(["fusermount3", "-u", str(staging / "sub")], check=True, capture_output=True)
+        self.assertEqual(storage.recover_interrupted(path), "finished")
+        self.assertFalse(staging.exists())
+
     def test_the_undo_deletes_nothing_through_a_file_system_mounted_in_the_vault_folder_after_its_look(self):
         # #991: the undo's look at the mount table comes before it removes P and deletes what is in P.vault; a file
         # system mounted at a folder inside P.vault after it was walked, made writable and deleted through. P.vault is
