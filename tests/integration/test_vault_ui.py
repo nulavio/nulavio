@@ -1213,10 +1213,11 @@ class VaultUiTest(unittest.TestCase):
         says err_staging_mounted_inside, which names the staged folder, as an error (never that the new key was
         interrupted), and the key file, the closed profile, the staged folder and the mount are as they were.
 
-        The page could not load beside such a folder (its first read is refused, as the unlock page's in test_16e), so
-        the folder is made here by the test, after the page was read and the new key's check passed, with the dialog
-        open: an empty folder of this user's with another container's volume mounted inside it
-        (tests/lib/staged_mount.py), no protection's. It is taken away before the profile is read again."""
+        Beside such a folder the page's first read is refused (as the unlock page's in test_16e): it says
+        vaultUnreadHeadline and the refusal and offers no new key. So the folder is made here by the test, after the
+        page was read and the new key's check passed, with the dialog open: an empty folder of this user's with another
+        container's volume mounted inside it (tests/lib/staged_mount.py), no protection's. It is taken away before the
+        profile is read again."""
         msg = lambda key: self.m.execute("return browser.i18n.getMessage(arguments[0]);", [key])  # noqa: E731
         profile_id, _code = self.create_via_api("Chave nova", password=PASSWORD, keyring=False)
         path = self.profile_path(profile_id)
