@@ -250,12 +250,14 @@ class StorageCase(unittest.TestCase):
         box.init(vault)
         return box, vault
 
-    def mount_other(self, at: Path, name: str = "other") -> Path:
+    def mount_other(self, at: Path, name: str = "other", *, nonempty: bool = False) -> Path:
         """A real file system mounted at the folder `at` (made if it is not there): another container's gocryptfs volume,
-        as a process of the user's could mount there (TB6), with a file of its own in it, whose path is returned (#991)."""
+        as a process of the user's could mount there (TB6), with a file of its own in it, whose path is returned (#991).
+        `nonempty`: over the files already in `at` (gocryptfs -nonempty), which the mount then hides."""
         other, vault = self.new_container(name)
         at.mkdir(exist_ok=True)
-        other._gocryptfs(["-q", "-nosyslog", str(other.cipher), str(at)], storage.storage_password(vault))
+        over = ["-nonempty"] if nonempty else []
+        other._gocryptfs(["-q", "-nosyslog", *over, str(other.cipher), str(at)], storage.storage_password(vault))
         (at / "kept.txt").write_text(MARKER)
         return at / "kept.txt"
 
@@ -2510,6 +2512,60 @@ class VaultFolderTest(StorageCase):
                 self.assertEqual((inside / "kept.txt").read_text(), MARKER)
                 box.destroy()  # read as it is: the same mount, deleted
                 self.assertFalse(box.root.exists())
+
+    def test_deleting_the_vault_folder_keeps_a_file_system_mounted_there_after_the_folder_is_held(self):
+        # #991 review: a file system mounted at a folder after the deletion took its handle is not what the handle holds,
+        # so the mount id check passes; what is removed through that handle is the folder underneath, and the removal of
+        # its name then fails on the mount point (EBUSY). That must stop the deletion ("busy" for a failed creation),
+        # with the mount and its files kept. The other tests mount before the handle is taken, where the mount id alone
+        # decides. Here a real file system is mounted right after the handle is taken: at a folder inside P.vault, and
+        # at P.vault itself. The file in the folder underneath, taken through the handle, is gone once it is unmounted.
+        real_mount_id = storage._mount_id
+        for number, where in enumerate(("P.vault/extra", "P.vault")):
+            with self.subTest(where):
+                box, _vault = self.new_container(f"held-{number}")
+                folder = box.root / "extra" if "/" in where else box.root
+                folder.mkdir(exist_ok=True)
+                (folder / "under.txt").write_text(MARKER)
+                target = os.path.realpath(folder)
+                late: list = []
+
+                def mount_id(fd, _target=target, _late=late, _number=number, _folder=folder):
+                    if not _late and os.readlink(f"/proc/self/fd/{fd}") == _target:
+                        _late.append(None)  # once, set first: making the other file system may look again
+                        _late[0] = self.mount_other(_folder, f"held-other-{_number}", nonempty=True)
+                    return real_mount_id(fd)
+
+                with mock.patch.object(storage, "_mount_id", mount_id), self.assertRaises(storage.StorageError) as ctx:
+                    box.destroy()
+                self.assertEqual(ctx.exception.code, "busy", str(ctx.exception))
+                self.assertIn("it is kept", str(ctx.exception))
+                self.assertEqual(len(late), 1)
+                self.assertEqual(late[0].read_text(), MARKER)
+                self.assertIn(target, storage.mounted_paths())
+                unmount_under(Path(target), storage.mounted_paths())
+                self.assertTrue(folder.is_dir())
+                self.assertFalse((folder / "under.txt").exists())
+
+    def test_deleting_the_vault_folder_stops_on_a_file_with_a_file_system_mounted_over_it(self):
+        # #991 review: a file with a file system mounted over it (a bind mount over a file, which a unit test cannot make
+        # without root) fails to be unlinked with EBUSY. Faked here for one file: the deletion stops ("busy" for a
+        # failed creation) and keeps that file, as it keeps a folder with a mount on it.
+        box, _vault = self.new_container("held-file")
+        held = box.root / "held.txt"
+        held.write_text(MARKER)
+        real_unlink = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path == "held.txt":
+                raise OSError(errno.EBUSY, os.strerror(errno.EBUSY), path)
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(storage.os, "unlink", unlink), self.assertRaises(storage.StorageError) as ctx:
+            box.destroy()
+        self.assertEqual(ctx.exception.code, "busy")
+        self.assertIn("it is kept", str(ctx.exception))
+        self.assertEqual(held.read_text(), MARKER)
 
     def test_the_watcher_with_its_vault_folder_refused_unmounts_only_a_gocryptfs_volume_visible_at_its_folder(self):
         # #1129: `nulavio vault autolock` on a profile whose P.vault is refused went on past the refusal and unmounted
