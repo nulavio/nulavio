@@ -37,24 +37,29 @@ def instant_wait(predicate, timeout=0.0, interval=0.0):
 
 
 @contextlib.contextmanager
-def on_a_clock(clock=None):
+def on_a_clock(clock=None, monotonic=None, sleep=None):
     """The waits on a clock that only their pauses move: confirm() waits on its own clock since round 1 of #1044, so
     without it a dialog that does not close takes `CONFIRM_WAIT` of real time.
 
     The clock is the calling thread's only (#1524): `spike.time` is the process's `time` module, and any other thread
     that pauses or reads the time meanwhile (one left running by an earlier test, on a loaded machine) gets the real
     functions. Shared, such a pause moved this clock, and a wait that had not reached its last second was over: a
-    dialog that closes in that second was "outcome unknown"."""
+    dialog that closes in that second was "outcome unknown".
+
+    `monotonic` and `sleep`, when given, stand for reading `clock` and for moving it by the pause, for a test whose
+    reads move its clock or whose pauses oversleep; they are the calling thread's only as well."""
     clock = clock if clock is not None else [0.0]
-    owner, monotonic, sleep = threading.get_ident(), time.monotonic, time.sleep
+    own_monotonic = monotonic or (lambda: clock[0])
+    own_sleep = sleep or (lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    owner, real_monotonic, real_sleep = threading.get_ident(), time.monotonic, time.sleep
 
     def fake_monotonic():
-        return clock[0] if threading.get_ident() == owner else monotonic()
+        return own_monotonic() if threading.get_ident() == owner else real_monotonic()
 
     def fake_sleep(seconds):
         if threading.get_ident() != owner:
-            return sleep(seconds)
-        clock[0] += seconds
+            return real_sleep(seconds)
+        own_sleep(seconds)
         return None
 
     with mock.patch.object(spike.time, "monotonic", fake_monotonic), mock.patch.object(spike.time, "sleep", fake_sleep):
@@ -1813,6 +1818,20 @@ class Issue1524Test(unittest.TestCase):
             spike.time.sleep(0.5)
             self.assertEqual((clock[0], spike.time.monotonic()), (0.5, 0.5))  # the test's own thread moves and reads it
 
+    def test_a_test_own_monotonic_and_sleep_are_the_test_thread_only(self):
+        # Pr1044RoundTwoTest's pauses oversleep and Pr1044RoundFourTest's reads move its clock. On 2e9a7e06 both
+        # patched spike.time themselves, and another thread's 1 s pause in the wait gave them "outcome unknown" and a
+        # single look; on_a_clock() had no `monotonic` or `sleep` for them.
+        own, read, before = [], [], time.monotonic()
+        with on_a_clock(monotonic=lambda: own.append("read") or 7.0, sleep=own.append) as clock:
+            other = threading.Thread(target=lambda: (spike.time.sleep(0.01), read.append(spike.time.monotonic())))
+            other.start()
+            other.join(5)
+            self.assertEqual(own, [])  # the other thread's pause and read reach neither of the test's own
+            self.assertGreaterEqual(read[0], before + 0.01)  # the real clock, after a real pause
+            spike.time.sleep(0.5)
+            self.assertEqual((spike.time.monotonic(), own, clock[0]), (7.0, [0.5, "read"], 0.0))
+
 
 class Pr1044RoundTwoTest(unittest.TestCase):
     """The independent check of round 1 on #1044: a pause that sleeps longer than it asked."""
@@ -1832,11 +1851,7 @@ class Pr1044RoundTwoTest(unittest.TestCase):
             clock[0] += 0.02
             return subprocess.CompletedProcess(cmd, 0, stdout="7", stderr="")
 
-        with (
-            mock.patch.object(spike, "run", run),
-            mock.patch.object(spike.time, "monotonic", lambda: clock[0]),
-            mock.patch.object(spike.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s + 0.2)),
-        ):
+        with mock.patch.object(spike, "run", run), on_a_clock(clock, sleep=lambda s: clock.__setitem__(0, clock[0] + s + 0.2)):
             outcome = watcher.confirm("7", ["Return"])
         self.assertEqual(outcome, "stayed open")
         self.assertGreaterEqual(min(looks), spike.SHORTEST_LOOK)
@@ -2040,11 +2055,7 @@ class Pr1044RoundFourTest(unittest.TestCase):
             return None
 
         watcher.query = query
-        with (
-            mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)),
-            mock.patch.object(spike.time, "monotonic", monotonic),
-            mock.patch.object(spike.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)),
-        ):
+        with mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)), on_a_clock(clock, monotonic=monotonic):
             self.assertEqual(watcher.confirm("7", ["Return"]), "outcome unknown")
         self.assertGreater(len(looks), 1)
         self.assertLessEqual(clock[0], spike.CONFIRM_WAIT)
