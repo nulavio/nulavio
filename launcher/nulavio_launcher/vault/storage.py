@@ -252,6 +252,73 @@ def _mount_id(fd: int) -> bytes | None:
     return None
 
 
+def _remove_tree(top: Path, *, keep_top: bool = False, code: str = "storage-failed") -> None:
+    """Delete the folder `top` and everything in it, never through another mount (#991): the clean-up's deletion of
+    P.vault (destroy(), the undo) and of the staged folder ("finished"). `keep_top`: only what is in it (the undo keeps
+    P.vault and its record until the profile is back). Nothing there is nothing to do.
+
+    A look at the mount table first is not enough: a file system mounted in the folder after it (an automounter, a
+    process of the user's) was walked, made writable and deleted through by shutil.rmtree, which goes by path. This
+    walks through handles instead (O_NOFOLLOW: never a link), and every folder's handle must be on the mount `top`'s
+    parent is on, by device and by mount id (_mount_id, /proc/self/fdinfo), before anything in it is listed, made
+    writable or removed; a folder whose mount id cannot be read is refused too. So a file system mounted at `top` or at
+    a folder in it before its handle is taken is refused, and one mounted there after it is not what the handle
+    holds: what is removed through it is the folder underneath, and the removal of that folder's name, or of a file
+    with a file system mounted over it, fails on the mount point (EBUSY). Either way StorageError(`code`), with what
+    is left kept as it is, the mount included. A folder that is not owner-writable and listable is made so (0700),
+    through its handle, before it is emptied, as the walk by path did."""
+    try:
+        parent = os.open(top.parent, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return
+    try:
+        home = (os.fstat(parent).st_dev, _mount_id(parent))
+        if home[1] is None:
+            raise StorageError(code, f"the mount of {printable(top.parent.name)} cannot be read: {printable(top.name)} is kept")
+        try:
+            _remove_folder(parent, top.name, home, top, keep=keep_top, code=code)
+        except FileNotFoundError:
+            pass
+    finally:
+        os.close(parent)
+
+
+def _remove_folder(parent: int, name: str, home: tuple[int, bytes | None], top: Path, *, keep: bool, code: str) -> None:
+    """_remove_tree()'s walk of the folder `name` in the folder whose handle is `parent`."""
+    held = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+    try:
+        if (os.fstat(held).st_dev, _mount_id(held)) != home:
+            raise StorageError(code, f"a file system is mounted in {printable(top.name)}, or its mount is unknown: it is kept")
+        mode = stat.S_IMODE(os.fstat(held).st_mode)
+        if mode & 0o700 != 0o700:
+            os.chmod(f"/proc/self/fd/{held}", 0o700)
+        folder = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=held)  # "." never crosses a mount
+    finally:
+        os.close(held)
+    try:
+        for entry in os.listdir(folder):
+            try:
+                if stat.S_ISDIR(os.lstat(entry, dir_fd=folder).st_mode):
+                    _remove_folder(folder, entry, home, top, keep=False, code=code)
+                else:
+                    os.unlink(entry, dir_fd=folder)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                if exc.errno == errno.EBUSY:
+                    raise StorageError(code, f"a file system is mounted in {printable(top.name)}: it is kept") from None
+                raise
+    finally:
+        os.close(folder)
+    if not keep:
+        try:
+            os.rmdir(name, dir_fd=parent)
+        except OSError as exc:
+            if exc.errno == errno.EBUSY:
+                raise StorageError(code, f"a file system is mounted at {printable(top.name)} or in it: it is kept") from None
+            raise
+
+
 class UnsafeVaultPath(StorageError, paths.UnsafePathError):
     """P.vault, or a file in it, that the Vault would follow to another folder or share with another file (I9, #841).
     A StorageError ("storage-failed") for the helper's answer and `nulavio vault`; a paths.UnsafePathError for the
@@ -1619,7 +1686,8 @@ class Container:
         there once it went, #1001 review; one at a folder inside either) is the user's, never walked, made writable or
         deleted through: "busy". P is then removed with a call that removes only an empty folder and fails on a mount
         point (EBUSY, "busy"), as the undo removes it (#1190): the bare mount point is all this leaves there, and a file
-        system mounted at P after the look is not walked. One mounted in P.vault after it still is (TB6)."""
+        system mounted at P after the look is not walked. P.vault is then deleted through handles, never on another
+        mount (_remove_tree, #991): one mounted in it after the look is "busy" too, and kept."""
         self.check_root()
 
         def look(ask):
@@ -1640,10 +1708,7 @@ class Container:
         except OSError as exc:
             code = "busy" if exc.errno == errno.EBUSY else "storage-failed"
             raise StorageError(code, f"{printable(self.mountpoint.name)} cannot be removed ({exc.strerror})") from None
-        if self.root.exists():
-            for dirpath, _dirs, _files in os.walk(self.root):
-                os.chmod(dirpath, 0o700)
-            shutil.rmtree(self.root)
+        _remove_tree(self.root, code="busy")  # never through a file system mounted in P.vault since the look (#991)
 
 
 MIGRATION_ATTR = "user.nulavio.migration.v1"  # on the original directory and P.vault, before the rename
@@ -1798,6 +1863,13 @@ def _start_migration(path: Path, root: Path) -> bytes:
     mounts = mounted_paths(strict=True)
     if str(folder) in mounts or str(root.resolve()) in mounts:
         raise StorageError("storage-failed", "a mounted directory cannot be used to stage a protection")
+    if any(_mounted_in(mount, folder) for mount in mounts):
+        # The rename moves such a mount along, the copy reads its files into the volume, and the staged folder's
+        # deletion took them away through it (#991). Refused from the same read, before anything is made.
+        raise StorageError(
+            "storage-failed",
+            "a file system is mounted at a folder inside the profile's folder: it is not protected, and nothing was changed",
+        )
     root.mkdir(mode=0o700, exist_ok=True)
     if any(root.iterdir()):
         raise StorageError("exists", printable(str(root)))
@@ -1918,7 +1990,7 @@ def _mark_complete(root: Path, operation: bytes) -> None:
 
 def _finish_migration(staging: Path, root: Path) -> None:
     _fsync_dir(root)  # also after a stop between publishing the receipt and syncing its directory
-    shutil.rmtree(staging)
+    _remove_tree(staging)  # never through a file system mounted in it since the strict look (#991)
     _fsync_dir(staging.parent)  # the receipt must survive as long as the staged folder can reappear
     os.removexattr(root, MIGRATION_ATTR)
     (root / MIGRATED).unlink()
@@ -1988,7 +2060,9 @@ def _undo(path: Path, staging: Path) -> None:
     refuses ("storage-failed") and leaves those mounts, P, P.vault and the staged files as they are. Unmounting the top
     one of two would leave P's clean-up deleting files through the one under it.
 
-    P itself is removed before anything in P.vault is (#1190, _remove_profile_folder): an empty folder only.
+    P itself is removed before anything in P.vault is (#1190, _remove_profile_folder): an empty folder only. Anything
+    mounted at or in P.vault is refused ("storage-failed") before anything is unmounted or removed, and what is in
+    P.vault is deleted through handles, never on another mount (_remove_tree, #991).
 
     The mount table is read strictly, here and in the unmount (#991): one that cannot be read is "storage-failed",
     never nothing at P. At the first look that is before anything is unmounted or removed; in the unmount's own looks
@@ -2004,19 +2078,25 @@ def _undo(path: Path, staging: Path) -> None:
         raise
     except (OSError, RuntimeError) as exc:
         raise mount_check_failed(path.name, exc) from None
+    # Anything mounted at or in P.vault (#991) is not the protection's to delete through: refused before anything is
+    # unmounted or removed, read strictly as the look above. One mounted there after this look is refused by the
+    # deletion itself (_remove_tree), with what is left of P.vault and the staged files kept.
+    try:
+        vault_folder = container.root.parent.resolve() / container.root.name
+        inside = any(Path(mount).is_relative_to(vault_folder) for mount in mounted_paths(strict=True))
+    except (OSError, RuntimeError) as exc:
+        raise mount_check_failed(path.name, exc) from None
+    if inside:
+        raise StorageError(
+            "storage-failed", "a file system is mounted in the profile's vault folder: the interrupted protection is not undone"
+        )
     if volume:
         container.unmount(lazy_after=True, strict=True)
         _left_by_protection(path, staging)  # check the directory the mount concealed
     _remove_profile_folder(path, staging)
     # Keep the root's stamp until the rename is durable. A second stop while removing a
     # partial volume can then be undone again, including when only an empty root remains.
-    for item in container.root.iterdir():
-        if item.is_dir() and not item.is_symlink():
-            for folder, _dirs, _files in os.walk(item):
-                os.chmod(folder, 0o700)
-            shutil.rmtree(item)
-        else:
-            item.unlink()
+    _remove_tree(container.root, keep_top=True)  # never through a file system mounted in P.vault since its look (#991)
     _fsync_dir(container.root)
     os.rename(staging, path)  # replaces only an empty directory (or an absent P)
     _fsync_dir(path.parent)

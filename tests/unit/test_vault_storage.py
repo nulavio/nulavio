@@ -250,6 +250,15 @@ class StorageCase(unittest.TestCase):
         box.init(vault)
         return box, vault
 
+    def mount_other(self, at: Path, name: str = "other") -> Path:
+        """A real file system mounted at the folder `at` (made if it is not there): another container's gocryptfs volume,
+        as a process of the user's could mount there (TB6), with a file of its own in it, whose path is returned (#991)."""
+        other, vault = self.new_container(name)
+        at.mkdir(exist_ok=True)
+        other._gocryptfs(["-q", "-nosyslog", str(other.cipher), str(at)], storage.storage_password(vault))
+        (at / "kept.txt").write_text(MARKER)
+        return at / "kept.txt"
+
     def encrypted_profile(self, name: str = "work", keyring: Keyring | None = None) -> tuple[profile.Profile, str]:
         return profiles.create(name, password=PASSWORD, keyring=keyring, kdf=FAST, recovery_kdf=FAST)
 
@@ -606,6 +615,29 @@ class ContainerTest(StorageCase):
         self.assertEqual((plain / "places.sqlite").read_text(), "data")
         self.assertFalse(box.root.exists())
         self.assertEqual(storage.mounted_paths() & {str(plain)}, set())
+
+    def test_a_profile_with_a_file_system_mounted_inside_it_is_not_protected(self):
+        # #991: encrypt_existing() refused a mount at P or P.vault itself, not one at a folder inside P. Its rename moved
+        # that mount along to P.plaintext-migrating, the copy read the mount's files into the volume, and the staged
+        # folder's deletion removed them through it, before it failed on the mount point. Refused now from the same
+        # strict read, before anything is made: P, its files and the mount's are as they were, nothing is staged and no
+        # record or key file is written.
+        plain = self.tmp / "mounted-inside"
+        plain.mkdir()
+        (plain / "places.sqlite").write_text(MARKER)
+        kept = self.mount_other(plain / "sub")
+        box = storage.Container(plain)
+        vault = Vault.create(box.vault_path)
+        vault.add_password(PASSWORD, FAST)
+        with self.assertRaises(storage.StorageError) as ctx:
+            storage.encrypt_existing(plain, vault)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIn("inside the profile's folder", str(ctx.exception))
+        self.assertEqual(kept.read_text(), MARKER)
+        self.assertEqual((plain / "places.sqlite").read_text(), MARKER)
+        self.assertFalse((self.tmp / "mounted-inside.plaintext-migrating").exists())
+        self.assertFalse(box.root.exists())
+        self.assertIsNone(storage._migration_id(plain))
 
 
 def mode(path: Path) -> int:
@@ -2386,6 +2418,27 @@ class VaultFolderTest(StorageCase):
                 self.assertEqual((folder / "kept.txt").read_text(), MARKER)
                 self.assertTrue(box.mountpoint.is_dir())
                 self.assertTrue((box.cipher / "gocryptfs.conf").is_file())
+
+    def test_deleting_a_profile_deletes_nothing_through_a_file_system_mounted_in_its_vault_folder_after_its_look(self):
+        # #991: with nothing mounted in P.vault at destroy()'s strict look, a file system mounted at a folder inside it
+        # after that look (here as P is removed) was walked, made writable and deleted by path (shutil.rmtree), and only
+        # its mount point's removal failed (EBUSY). P.vault is deleted through handles now, each folder's on the mount
+        # P.vault's parent is on (device and mount id): "busy", and the files on that mount are kept.
+        box, _vault = self.new_container("late-vault-mount")
+        late: list = []
+        real_rmdir = os.rmdir
+
+        def rmdir(target, *args, **kwargs):
+            if not late and Path(target) == box.mountpoint:
+                late.append(self.mount_other(box.root / "extra"))
+            return real_rmdir(target, *args, **kwargs)
+
+        with mock.patch.object(storage.os, "rmdir", rmdir), self.assertRaises(storage.StorageError) as ctx:
+            box.destroy()
+        self.assertEqual(ctx.exception.code, "busy")
+        self.assertEqual(len(late), 1)
+        self.assertEqual(late[0].read_text(), MARKER)
+        self.assertIn(str((box.root / "extra").resolve()), storage.mounted_paths())
 
     def test_the_watcher_with_its_vault_folder_refused_unmounts_only_a_gocryptfs_volume_visible_at_its_folder(self):
         # #1129: `nulavio vault autolock` on a profile whose P.vault is refused went on past the refusal and unmounted
@@ -7059,6 +7112,78 @@ class InterruptedMigrationTest(StorageCase):
                 self.assertEqual(len(list(staging.iterdir())), 10)
                 self.assertEqual(storage.recover_interrupted(path), "undone")
 
+    def test_finishing_deletes_nothing_through_a_file_system_mounted_in_the_staged_folder_after_its_look(self):
+        # #991: the "finished" branch refuses a mount below the staged folder at its strict look (#1500), but one mounted
+        # there after it, before the deletion, was deleted through by shutil.rmtree. The staged folder is deleted through
+        # handles now, never on another mount: "storage-failed", the files on that mount kept, and once it is gone the
+        # next use finishes.
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        real_finish = storage._finish_migration
+        late: list = []
+
+        def finish(*args, **kwargs):
+            late.append(self.mount_other(staging / "sub"))
+            return real_finish(*args, **kwargs)
+
+        with mock.patch.object(storage, "_finish_migration", side_effect=finish), self.assertRaises(storage.StorageError) as ctx:
+            storage.recover_interrupted(path)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertEqual(late[0].read_text(), MARKER)
+        self.assertTrue((box.root / storage.MIGRATED).exists())
+        subprocess.run(["fusermount3", "-u", str(staging / "sub")], check=True, capture_output=True)
+        self.assertEqual(storage.recover_interrupted(path), "finished")
+        self.assertFalse(staging.exists())
+
+    def test_the_undo_deletes_nothing_through_a_file_system_mounted_in_the_vault_folder_after_its_look(self):
+        # #991: the undo's look at the mount table comes before it removes P and deletes what is in P.vault; a file
+        # system mounted at a folder inside P.vault after it was walked, made writable and deleted through. P.vault is
+        # emptied through handles now, never on another mount: "storage-failed", with the files on that mount and the
+        # staged files kept, and once it is gone the next use undoes the protection.
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-before-volume").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        real_remove = storage._remove_profile_folder
+        late: list = []
+
+        def remove_profile_folder(*args, **kwargs):
+            real_remove(*args, **kwargs)
+            late.append(self.mount_other(box.root / "extra"))
+
+        with (
+            mock.patch.object(storage, "_remove_profile_folder", side_effect=remove_profile_folder),
+            self.assertRaises(storage.StorageError) as ctx,
+        ):
+            storage.recover_interrupted(path)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertEqual(late[0].read_text(), MARKER)
+        self.assertEqual(len(list(staging.iterdir())), 10)
+        subprocess.run(["fusermount3", "-u", str(box.root / "extra")], check=True, capture_output=True)
+        self.assertEqual(storage.recover_interrupted(path), "undone")
+        self.assertEqual(len(list(path.iterdir())), 10)
+
+    def test_the_undo_refuses_a_file_system_mounted_in_the_vault_folder(self):
+        # #991: the undo did not look for a file system mounted inside P.vault before it unmounted the protection's
+        # volume, removed P and deleted what is in P.vault. A mount point at or below P.vault, read strictly from the
+        # mount table's mount point field, is refused now before anything is unmounted or removed: "storage-failed",
+        # with the volume, P.vault and the staged files kept.
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        self.assertTrue(box.gocryptfs_mounted())
+        for where in (box.root / "extra", box.root):
+            with self.subTest(where.name):
+                row = b"36 35 0:99 / " + mount_field(where) + b" rw,nosuid - fuse.sshfs host:/home rw"
+                with self._row_added(row), self.assertRaises(storage.StorageError) as ctx:
+                    storage.recover_interrupted(path)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn("vault folder", str(ctx.exception))
+                self.assertTrue(box.gocryptfs_mounted())
+                self.assertTrue(box.vault_path.exists())
+                self.assertEqual(len(list(staging.iterdir())), 10)
+        self.assertEqual(storage.recover_interrupted(path), "undone")
+
     @contextlib.contextmanager
     def _unreadable_from(self, unreadable: list, when: str):
         """The mount table unreadable (ENOMEM, read as paths.mountinfo_lines reads it) once the undo starts, or once its
@@ -7138,15 +7263,15 @@ class InterruptedMigrationTest(StorageCase):
         self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)
         box, staging = storage.Container(path), self.staging(path)
         order: list[str] = []
-        real_fsync_dir, real_rmtree, real_removexattr = storage._fsync_dir, shutil.rmtree, os.removexattr
+        real_fsync_dir, real_remove, real_removexattr = storage._fsync_dir, storage._remove_tree, os.removexattr
 
         def fsync_dir(target):
             order.append(f"fsync {Path(target).name}")
             return real_fsync_dir(target)
 
-        def rmtree(target, *args, **kwargs):
-            order.append(f"rmtree {Path(target).name}")
-            return real_rmtree(target, *args, **kwargs)
+        def remove_tree(target, *args, **kwargs):  # the staged folder's deletion, never through a mount (#991)
+            order.append(f"remove {Path(target).name}")
+            return real_remove(target, *args, **kwargs)
 
         def removexattr(target, *args, **kwargs):
             order.append(f"removexattr {Path(target).name}")
@@ -7154,7 +7279,7 @@ class InterruptedMigrationTest(StorageCase):
 
         with (
             mock.patch.object(storage, "_fsync_dir", fsync_dir),
-            mock.patch.object(storage.shutil, "rmtree", rmtree),
+            mock.patch.object(storage, "_remove_tree", remove_tree),
             mock.patch.object(storage.os, "removexattr", removexattr),
         ):
             self.assertEqual(storage.recover_interrupted(path), "finished")
@@ -7162,7 +7287,7 @@ class InterruptedMigrationTest(StorageCase):
             order,
             [
                 f"fsync {box.root.name}",  # the receipt, before anything it vouches for is deleted
-                f"rmtree {staging.name}",
+                f"remove {staging.name}",
                 f"fsync {path.parent.name}",  # the staged folder gone on disk before the receipt goes
                 f"removexattr {box.root.name}",
                 f"fsync {box.root.name}",
@@ -7238,11 +7363,11 @@ class InterruptedMigrationTest(StorageCase):
         self.assertEqual(len(list(path.iterdir())), 10)
         self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)
 
-        def stop_cleaning(folder):
+        def stop_cleaning(folder, **_kwargs):  # the staged folder's deletion (_remove_tree since #991)
             (folder / "file0.txt").unlink()
             raise InterruptedError
 
-        with mock.patch.object(storage.shutil, "rmtree", stop_cleaning), self.assertRaises(InterruptedError):
+        with mock.patch.object(storage, "_remove_tree", stop_cleaning), self.assertRaises(InterruptedError):
             storage.recover_interrupted(path)
         self.assertEqual(len(list(staging.iterdir())), 9)
         self.assertEqual(storage.recover_interrupted(path), "finished")
