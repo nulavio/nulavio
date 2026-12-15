@@ -792,9 +792,12 @@ class PolicyTest(Home):
         bridge.owner = {"t1": "Trabalho", "t2": ""}
         for tab in ("t1", "t2"):
             bridge.elements[tab] = {"e1": "shared-1"}
+        # The host is not looked up on this computer (#1518): one that failed or timed out counted as local, and
+        # local_resources, blocked for a Restricted agent, refused both clicks before anything was asked.
         with (
             mock.patch.object(tools.Bridge, "_url_of", return_value="https://example.org/"),
             mock.patch.object(tools.Bridge, "_call_fn", return_value={"connected": True}),  # the look before asking
+            mock.patch.object(tools.Bridge, "_lookup", return_value=False),
         ):
             self.assertTrue(bridge.call("click", {"tab": "t1", "element": "e1"})["isError"])
             self.assertTrue(bridge.call("click", {"tab": "t2", "element": "e1"})["isError"])
