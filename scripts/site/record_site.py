@@ -954,7 +954,8 @@ def torn_down(s) -> None:
 def after_an_error(step, what: str):
     """A teardown step for ExitStack.push that runs `step` and does not replace an error already raised: the clean-up's
     names what was left, the scene's what failed. Its own error is added to that one as a note (ExitStack would raise it
-    instead, the earlier one only as its context, #1540); with no error before it, it fails the scene."""
+    instead and, when the scene itself passed, drop the earlier one, #1540); with no error before it, it fails the
+    scene."""
 
     def exit_(_kind, error, _tb) -> bool:
         try:
