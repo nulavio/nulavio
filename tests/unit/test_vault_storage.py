@@ -250,6 +250,17 @@ class StorageCase(unittest.TestCase):
         box.init(vault)
         return box, vault
 
+    def mount_other(self, at: Path, name: str = "other", *, nonempty: bool = False) -> Path:
+        """A real file system mounted at the folder `at` (made if it is not there): another container's gocryptfs volume,
+        as a process of the user's could mount there (TB6), with a file of its own in it, whose path is returned (#991).
+        `nonempty`: over the files already in `at` (gocryptfs -nonempty), which the mount then hides."""
+        other, vault = self.new_container(name)
+        at.mkdir(exist_ok=True)
+        over = ["-nonempty"] if nonempty else []
+        other._gocryptfs(["-q", "-nosyslog", *over, str(other.cipher), str(at)], storage.storage_password(vault))
+        (at / "kept.txt").write_text(MARKER)
+        return at / "kept.txt"
+
     def encrypted_profile(self, name: str = "work", keyring: Keyring | None = None) -> tuple[profile.Profile, str]:
         return profiles.create(name, password=PASSWORD, keyring=keyring, kdf=FAST, recovery_kdf=FAST)
 
@@ -606,6 +617,66 @@ class ContainerTest(StorageCase):
         self.assertEqual((plain / "places.sqlite").read_text(), "data")
         self.assertFalse(box.root.exists())
         self.assertEqual(storage.mounted_paths() & {str(plain)}, set())
+
+    def test_a_profile_with_a_file_system_mounted_inside_it_is_not_protected(self):
+        # #991: encrypt_existing() refused a mount at P or P.vault itself, not one at a folder inside P. Its rename moved
+        # that mount along to P.plaintext-migrating, the copy read the mount's files into the volume, and the staged
+        # folder's deletion removed them through it, before it failed on the mount point. Refused now from the same
+        # strict read, before anything is made: P, its files and the mount's are as they were, nothing is staged and no
+        # record or key file is written.
+        plain = self.tmp / "mounted-inside"
+        plain.mkdir()
+        (plain / "places.sqlite").write_text(MARKER)
+        kept = self.mount_other(plain / "sub")
+        box = storage.Container(plain)
+        vault = Vault.create(box.vault_path)
+        vault.add_password(PASSWORD, FAST)
+        with self.assertRaises(storage.StorageError) as ctx:
+            storage.encrypt_existing(plain, vault)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIn("inside the profile's folder", str(ctx.exception))
+        self.assertEqual(kept.read_text(), MARKER)
+        self.assertEqual((plain / "places.sqlite").read_text(), MARKER)
+        self.assertFalse((self.tmp / "mounted-inside.plaintext-migrating").exists())
+        self.assertFalse(box.root.exists())
+        self.assertIsNone(storage._migration_id(plain))
+
+    def test_nulavio_vault_encrypt_names_the_file_system_mounted_inside_the_profile(self):
+        # #991 review: the refusal above reached `nulavio vault encrypt` as "storage-failed" alone, whose words ("the
+        # profile's encrypted storage could not be opened or checked") are about storage a plain profile does not have
+        # yet and named neither the mount nor its folder. They name the mount point now, in one line, with the step
+        # that is safe before anything is moved: unmount it, then try again. The code stays "storage-failed".
+        prof = profile.create("mounted-words")
+        (prof.path / "places.sqlite").write_text(MARKER)
+        kept = self.mount_other(prof.path / "sub")
+        mount = os.path.realpath(kept.parent)
+        real_code = Vault.add_recovery_code
+        stderr, stdout = io.StringIO(), io.StringIO()
+        args = argparse.Namespace(
+            vault_cmd="encrypt", name=prof.name, path=None, no_password=True, password_stdin=False, keyring=True
+        )
+        with (
+            mock.patch.object(vault_cli, "keyring", return_value=MemoryKeyring()),
+            mock.patch.object(Vault, "add_recovery_code", autospec=True, side_effect=lambda v, p=None: real_code(v, FAST)),
+            mock.patch.object(vault_cli, "no_core_dumps"),  # this test process, not a `nulavio vault` one
+            contextlib.redirect_stderr(stderr),
+            contextlib.redirect_stdout(stdout),
+        ):
+            code = vault_cli.cmd(args)
+        quoted = profile.shell_quoted(Path(mount))  # as bash reads it back, in one line (#1140)
+        said = vault_cli.MOUNTED_IN_PROFILE_WORDS.format(mount=quoted)
+        self.assertEqual((code, stdout.getvalue()), (1, ""))
+        self.assertEqual(stderr.getvalue(), f"nulavio: {said}\n")
+        self.assertIn(f"is mounted at {quoted}, a folder inside the profile's folder", said)
+        self.assertIn(f"unmount {quoted} first, then try again", said)
+        self.assertNotIn(vault_cli.MESSAGES["storage-failed"], stderr.getvalue())
+        self.assertEqual(kept.read_text(), MARKER)
+        self.assertEqual((prof.path / "places.sqlite").read_text(), MARKER)
+        self.assertFalse(prof.path.with_name(prof.path.name + ".plaintext-migrating").exists())
+        self.assertFalse(storage.Container(prof.path).vault_path.exists())
+        with self.assertRaises(storage.MountedInProfile) as ctx:
+            storage._start_migration(prof.path, storage.Container(prof.path).root)
+        self.assertEqual((ctx.exception.code, ctx.exception.mount), ("storage-failed", mount))
 
 
 def mode(path: Path) -> int:
@@ -2386,6 +2457,115 @@ class VaultFolderTest(StorageCase):
                 self.assertEqual((folder / "kept.txt").read_text(), MARKER)
                 self.assertTrue(box.mountpoint.is_dir())
                 self.assertTrue((box.cipher / "gocryptfs.conf").is_file())
+
+    def test_deleting_a_profile_deletes_nothing_through_a_file_system_mounted_in_its_vault_folder_after_its_look(self):
+        # #991: with nothing mounted in P.vault at destroy()'s strict look, a file system mounted at a folder inside it
+        # after that look (here as P is removed) was walked, made writable and deleted by path (shutil.rmtree), and only
+        # its mount point's removal failed (EBUSY). P.vault is deleted through handles now, each folder's on the mount
+        # P.vault's parent is on, by mount id alone (a Btrfs subvolume has a device of its own on the same mount): "busy",
+        # and the files on that mount are kept.
+        box, _vault = self.new_container("late-vault-mount")
+        late: list = []
+        real_rmdir = os.rmdir
+
+        def rmdir(target, *args, **kwargs):
+            if not late and Path(target) == box.mountpoint:
+                late.append(self.mount_other(box.root / "extra"))
+            return real_rmdir(target, *args, **kwargs)
+
+        with mock.patch.object(storage.os, "rmdir", rmdir), self.assertRaises(storage.StorageError) as ctx:
+            box.destroy()
+        self.assertEqual(ctx.exception.code, "busy")
+        self.assertEqual(len(late), 1)
+        self.assertEqual(late[0].read_text(), MARKER)
+        self.assertIn(str((box.root / "extra").resolve()), storage.mounted_paths())
+
+    def test_deleting_the_vault_folder_goes_by_the_mount_id_of_each_folder(self):
+        # #991: the deletion of P.vault goes through handles, and a folder in it is deleted only when its handle's mount id
+        # (/proc/self/fdinfo) is the one of the folder that holds P.vault: a bind mount from the same disk has the same
+        # device and another id, and an id that cannot be read is no proof of the same mount. Both are refused ("busy"
+        # for a failed creation), with the files in that folder kept. The other mount is faked by the fdinfo alone.
+        real_read, real_readlink = Path.read_bytes, os.readlink
+        for number, how in enumerate(("another mount", "unreadable")):
+            with self.subTest(how):
+                box, _vault = self.new_container(f"mount-id-{number}")
+                inside = box.root / "extra"
+                inside.mkdir()
+                (inside / "kept.txt").write_text(MARKER)
+                target = os.fsencode(str(inside.resolve()))
+
+                def read_bytes(path, _how=how, _target=target):
+                    text = real_read(path)
+                    handle = path.parent == Path("/proc/self/fdinfo") and real_readlink(f"/proc/self/fd/{path.name}")
+                    if handle and os.fsencode(handle) == _target:
+                        if _how == "unreadable":
+                            raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), str(path))
+                        text = re.sub(rb"(?m)^mnt_id:\s*\d+$", b"mnt_id:\t999999", text)
+                    return text
+
+                with (
+                    mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes),
+                    self.assertRaises(storage.StorageError) as ctx,
+                ):
+                    box.destroy()
+                self.assertEqual(ctx.exception.code, "busy")
+                self.assertEqual((inside / "kept.txt").read_text(), MARKER)
+                box.destroy()  # read as it is: the same mount, deleted
+                self.assertFalse(box.root.exists())
+
+    def test_deleting_the_vault_folder_keeps_a_file_system_mounted_there_after_the_folder_is_held(self):
+        # #991 review: a file system mounted at a folder after the deletion took its handle is not what the handle holds,
+        # so the mount id check passes; what is removed through that handle is the folder underneath, and the removal of
+        # its name then fails on the mount point (EBUSY). That must stop the deletion ("busy" for a failed creation),
+        # with the mount and its files kept. The other tests mount before the handle is taken, where the mount id alone
+        # decides. Here a real file system is mounted right after the handle is taken: at a folder inside P.vault, and
+        # at P.vault itself. The file in the folder underneath, taken through the handle, is gone once it is unmounted.
+        real_mount_id = storage._mount_id
+        for number, where in enumerate(("P.vault/extra", "P.vault")):
+            with self.subTest(where):
+                box, _vault = self.new_container(f"held-{number}")
+                folder = box.root / "extra" if "/" in where else box.root
+                folder.mkdir(exist_ok=True)
+                (folder / "under.txt").write_text(MARKER)
+                target = os.path.realpath(folder)
+                late: list = []
+
+                def mount_id(fd, _target=target, _late=late, _number=number, _folder=folder):
+                    if not _late and os.readlink(f"/proc/self/fd/{fd}") == _target:
+                        _late.append(None)  # once, set first: making the other file system may look again
+                        _late[0] = self.mount_other(_folder, f"held-other-{_number}", nonempty=True)
+                    return real_mount_id(fd)
+
+                with mock.patch.object(storage, "_mount_id", mount_id), self.assertRaises(storage.StorageError) as ctx:
+                    box.destroy()
+                self.assertEqual(ctx.exception.code, "busy", str(ctx.exception))
+                self.assertIn("it is kept", str(ctx.exception))
+                self.assertEqual(len(late), 1)
+                self.assertEqual(late[0].read_text(), MARKER)
+                self.assertIn(target, storage.mounted_paths())
+                unmount_under(Path(target), storage.mounted_paths())
+                self.assertTrue(folder.is_dir())
+                self.assertFalse((folder / "under.txt").exists())
+
+    def test_deleting_the_vault_folder_stops_on_a_file_with_a_file_system_mounted_over_it(self):
+        # #991 review: a file with a file system mounted over it (a bind mount over a file, which a unit test cannot make
+        # without root) fails to be unlinked with EBUSY. Faked here for one file: the deletion stops ("busy" for a
+        # failed creation) and keeps that file, as it keeps a folder with a mount on it.
+        box, _vault = self.new_container("held-file")
+        held = box.root / "held.txt"
+        held.write_text(MARKER)
+        real_unlink = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path == "held.txt":
+                raise OSError(errno.EBUSY, os.strerror(errno.EBUSY), path)
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(storage.os, "unlink", unlink), self.assertRaises(storage.StorageError) as ctx:
+            box.destroy()
+        self.assertEqual(ctx.exception.code, "busy")
+        self.assertIn("it is kept", str(ctx.exception))
+        self.assertEqual(held.read_text(), MARKER)
 
     def test_the_watcher_with_its_vault_folder_refused_unmounts_only_a_gocryptfs_volume_visible_at_its_folder(self):
         # #1129: `nulavio vault autolock` on a profile whose P.vault is refused went on past the refusal and unmounted
@@ -7142,6 +7322,78 @@ class InterruptedMigrationTest(StorageCase):
                 self.assertEqual(len(list(staging.iterdir())), 10)
                 self.assertEqual(storage.recover_interrupted(path), "undone")
 
+    def test_finishing_deletes_nothing_through_a_file_system_mounted_in_the_staged_folder_after_its_look(self):
+        # #991: the "finished" branch refuses a mount below the staged folder at its strict look (#1500), but one mounted
+        # there after it, before the deletion, was deleted through by shutil.rmtree. The staged folder is deleted through
+        # handles now, never on another mount: "storage-failed", the files on that mount kept, and once it is gone the
+        # next use finishes.
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        real_finish = storage._finish_migration
+        late: list = []
+
+        def finish(*args, **kwargs):
+            late.append(self.mount_other(staging / "sub"))
+            return real_finish(*args, **kwargs)
+
+        with mock.patch.object(storage, "_finish_migration", side_effect=finish), self.assertRaises(storage.StorageError) as ctx:
+            storage.recover_interrupted(path)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertEqual(late[0].read_text(), MARKER)
+        self.assertTrue((box.root / storage.MIGRATED).exists())
+        subprocess.run(["fusermount3", "-u", str(staging / "sub")], check=True, capture_output=True)
+        self.assertEqual(storage.recover_interrupted(path), "finished")
+        self.assertFalse(staging.exists())
+
+    def test_the_undo_deletes_nothing_through_a_file_system_mounted_in_the_vault_folder_after_its_look(self):
+        # #991: the undo's look at the mount table comes before it removes P and deletes what is in P.vault; a file
+        # system mounted at a folder inside P.vault after it was walked, made writable and deleted through. P.vault is
+        # emptied through handles now, never on another mount: "storage-failed", with the files on that mount and the
+        # staged files kept, and once it is gone the next use undoes the protection.
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-before-volume").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        real_remove = storage._remove_profile_folder
+        late: list = []
+
+        def remove_profile_folder(*args, **kwargs):
+            real_remove(*args, **kwargs)
+            late.append(self.mount_other(box.root / "extra"))
+
+        with (
+            mock.patch.object(storage, "_remove_profile_folder", side_effect=remove_profile_folder),
+            self.assertRaises(storage.StorageError) as ctx,
+        ):
+            storage.recover_interrupted(path)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertEqual(late[0].read_text(), MARKER)
+        self.assertEqual(len(list(staging.iterdir())), 10)
+        subprocess.run(["fusermount3", "-u", str(box.root / "extra")], check=True, capture_output=True)
+        self.assertEqual(storage.recover_interrupted(path), "undone")
+        self.assertEqual(len(list(path.iterdir())), 10)
+
+    def test_the_undo_refuses_a_file_system_mounted_in_the_vault_folder(self):
+        # #991: the undo did not look for a file system mounted inside P.vault before it unmounted the protection's
+        # volume, removed P and deleted what is in P.vault. A mount point at or below P.vault, read strictly from the
+        # mount table's mount point field, is refused now before anything is unmounted or removed: "storage-failed",
+        # with the volume, P.vault and the staged files kept.
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        self.assertTrue(box.gocryptfs_mounted())
+        for where in (box.root / "extra", box.root):
+            with self.subTest(where.name):
+                row = b"36 35 0:99 / " + mount_field(where) + b" rw,nosuid - fuse.sshfs host:/home rw"
+                with self._row_added(row), self.assertRaises(storage.StorageError) as ctx:
+                    storage.recover_interrupted(path)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn("vault folder", str(ctx.exception))
+                self.assertTrue(box.gocryptfs_mounted())
+                self.assertTrue(box.vault_path.exists())
+                self.assertEqual(len(list(staging.iterdir())), 10)
+        self.assertEqual(storage.recover_interrupted(path), "undone")
+
     @contextlib.contextmanager
     def _unreadable_from(self, unreadable: list, when: str):
         """The mount table unreadable (ENOMEM, read as paths.mountinfo_lines reads it) once the undo starts, or once its
@@ -7221,15 +7473,15 @@ class InterruptedMigrationTest(StorageCase):
         self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)
         box, staging = storage.Container(path), self.staging(path)
         order: list[str] = []
-        real_fsync_dir, real_rmtree, real_removexattr = storage._fsync_dir, shutil.rmtree, os.removexattr
+        real_fsync_dir, real_remove, real_removexattr = storage._fsync_dir, storage._remove_tree, os.removexattr
 
         def fsync_dir(target):
             order.append(f"fsync {Path(target).name}")
             return real_fsync_dir(target)
 
-        def rmtree(target, *args, **kwargs):
-            order.append(f"rmtree {Path(target).name}")
-            return real_rmtree(target, *args, **kwargs)
+        def remove_tree(target, *args, **kwargs):  # the staged folder's deletion, never through a mount (#991)
+            order.append(f"remove {Path(target).name}")
+            return real_remove(target, *args, **kwargs)
 
         def removexattr(target, *args, **kwargs):
             order.append(f"removexattr {Path(target).name}")
@@ -7237,7 +7489,7 @@ class InterruptedMigrationTest(StorageCase):
 
         with (
             mock.patch.object(storage, "_fsync_dir", fsync_dir),
-            mock.patch.object(storage.shutil, "rmtree", rmtree),
+            mock.patch.object(storage, "_remove_tree", remove_tree),
             mock.patch.object(storage.os, "removexattr", removexattr),
         ):
             self.assertEqual(storage.recover_interrupted(path), "finished")
@@ -7245,7 +7497,7 @@ class InterruptedMigrationTest(StorageCase):
             order,
             [
                 f"fsync {box.root.name}",  # the receipt, before anything it vouches for is deleted
-                f"rmtree {staging.name}",
+                f"remove {staging.name}",
                 f"fsync {path.parent.name}",  # the staged folder gone on disk before the receipt goes
                 f"removexattr {box.root.name}",
                 f"fsync {box.root.name}",
@@ -7321,11 +7573,11 @@ class InterruptedMigrationTest(StorageCase):
         self.assertEqual(len(list(path.iterdir())), 10)
         self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)
 
-        def stop_cleaning(folder):
+        def stop_cleaning(folder, **_kwargs):  # the staged folder's deletion (_remove_tree since #991)
             (folder / "file0.txt").unlink()
             raise InterruptedError
 
-        with mock.patch.object(storage.shutil, "rmtree", stop_cleaning), self.assertRaises(InterruptedError):
+        with mock.patch.object(storage, "_remove_tree", stop_cleaning), self.assertRaises(InterruptedError):
             storage.recover_interrupted(path)
         self.assertEqual(len(list(staging.iterdir())), 9)
         self.assertEqual(storage.recover_interrupted(path), "finished")
