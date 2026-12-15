@@ -137,6 +137,22 @@ class UnsafeStaging(StorageError):
         self.what = what
 
 
+class MountedInProfile(StorageError):
+    """A plain profile with a file system mounted at a folder inside it, refused by a protection before anything is
+    moved (#991, _start_migration): the rename moved that mount along, the copy read its files into the volume, and the
+    staged folder's deletion took them away through it. "storage-failed", as the helper's answer and the Shell know it
+    (their words are #1493's); `mount` is the first such mount point, which vault.cli's refusal() names: the code's own
+    words, about encrypted storage that a plain profile does not have yet, gave no way to find it (#991 review)."""
+
+    def __init__(self, mount: str):
+        super().__init__(
+            "storage-failed",
+            f"a file system is mounted at {printable(mount)}, a folder inside the profile's folder: it is not protected, "
+            "and nothing was changed",
+        )
+        self.mount = mount
+
+
 # What a folder at P.plaintext-migrating with a file system mounted at a folder inside it is said to be (#991):
 # "storage-failed", and vault.cli names the entry with words of their own, which say what to unmount.
 MOUNTED_INSIDE = "a folder with a file system mounted inside it"
@@ -1865,13 +1881,12 @@ def _start_migration(path: Path, root: Path) -> bytes:
     mounts = mounted_paths(strict=True)
     if str(folder) in mounts or str(root.resolve()) in mounts:
         raise StorageError("storage-failed", "a mounted directory cannot be used to stage a protection")
-    if any(_mounted_in(mount, folder) for mount in mounts):
+    inside = sorted(mount for mount in mounts if _mounted_in(mount, folder))
+    if inside:
         # The rename moves such a mount along, the copy reads its files into the volume, and the staged folder's
-        # deletion took them away through it (#991). Refused from the same read, before anything is made.
-        raise StorageError(
-            "storage-failed",
-            "a file system is mounted at a folder inside the profile's folder: it is not protected, and nothing was changed",
-        )
+        # deletion took them away through it (#991). Refused from the same read, before anything is made, with the
+        # first such mount point named (MountedInProfile).
+        raise MountedInProfile(inside[0])
     root.mkdir(mode=0o700, exist_ok=True)
     if any(root.iterdir()):
         raise StorageError("exists", printable(str(root)))

@@ -639,6 +639,43 @@ class ContainerTest(StorageCase):
         self.assertFalse(box.root.exists())
         self.assertIsNone(storage._migration_id(plain))
 
+    def test_nulavio_vault_encrypt_names_the_file_system_mounted_inside_the_profile(self):
+        # #991 review: the refusal above reached `nulavio vault encrypt` as "storage-failed" alone, whose words ("the
+        # profile's encrypted storage could not be opened or checked") are about storage a plain profile does not have
+        # yet and named neither the mount nor its folder. They name the mount point now, in one line, with the step
+        # that is safe before anything is moved: unmount it, then try again. The code stays "storage-failed".
+        prof = profile.create("mounted-words")
+        (prof.path / "places.sqlite").write_text(MARKER)
+        kept = self.mount_other(prof.path / "sub")
+        mount = os.path.realpath(kept.parent)
+        real_code = Vault.add_recovery_code
+        stderr, stdout = io.StringIO(), io.StringIO()
+        args = argparse.Namespace(
+            vault_cmd="encrypt", name=prof.name, path=None, no_password=True, password_stdin=False, keyring=True
+        )
+        with (
+            mock.patch.object(vault_cli, "keyring", return_value=MemoryKeyring()),
+            mock.patch.object(Vault, "add_recovery_code", autospec=True, side_effect=lambda v, p=None: real_code(v, FAST)),
+            mock.patch.object(vault_cli, "no_core_dumps"),  # this test process, not a `nulavio vault` one
+            contextlib.redirect_stderr(stderr),
+            contextlib.redirect_stdout(stdout),
+        ):
+            code = vault_cli.cmd(args)
+        quoted = profile.shell_quoted(Path(mount))  # as bash reads it back, in one line (#1140)
+        said = vault_cli.MOUNTED_IN_PROFILE_WORDS.format(mount=quoted)
+        self.assertEqual((code, stdout.getvalue()), (1, ""))
+        self.assertEqual(stderr.getvalue(), f"nulavio: {said}\n")
+        self.assertIn(f"is mounted at {quoted}, a folder inside the profile's folder", said)
+        self.assertIn(f"unmount {quoted} first, then try again", said)
+        self.assertNotIn(vault_cli.MESSAGES["storage-failed"], stderr.getvalue())
+        self.assertEqual(kept.read_text(), MARKER)
+        self.assertEqual((prof.path / "places.sqlite").read_text(), MARKER)
+        self.assertFalse(prof.path.with_name(prof.path.name + ".plaintext-migrating").exists())
+        self.assertFalse(storage.Container(prof.path).vault_path.exists())
+        with self.assertRaises(storage.MountedInProfile) as ctx:
+            storage._start_migration(prof.path, storage.Container(prof.path).root)
+        self.assertEqual((ctx.exception.code, ctx.exception.mount), ("storage-failed", mount))
+
 
 def mode(path: Path) -> int:
     return os.stat(path).st_mode & 0o777
