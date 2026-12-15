@@ -1026,7 +1026,7 @@ class ProfileChooserTest(unittest.TestCase):
             self.assertTrue(harness.wait_until(lambda: self.dialog() is None, timeout=5))
             # The launch is over: a launch that went on starts the engine (synchronously) and then closes the chooser.
             ended = (
-                "const w = W(); if (!w.nulavioLaunch) return 'not asked';"
+                "const w = W(); if (!w) return 'closed'; if (!w.nulavioLaunch) return 'not asked';"
                 "await w.nulavioLaunch; return w.closed ? 'closed' : 'kept';"
             )
             self.assertEqual(self.call(ended), "kept", "the launch went on")
