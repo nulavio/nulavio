@@ -305,9 +305,12 @@ class AddressTest(unittest.TestCase):
 
     def test_the_shells_own_pages_are_internal_pages(self):
         # Audit A2: Settings, Vault and profile pages were reachable with local_resources alone.
-        for url in ("moz-extension://0e3a/settings/settings.html#profiles", "moz-extension://0e3a/vault/unlock.html",
-                    "view-source:https://example.org/"):  # fmt: skip
-            self.assertEqual(policy.classify_url(url).needs, ("local_resources", "debugging"), url)
+        # The wrapped host is public and not looked up on this computer (#1523): the source viewer needs the same
+        # either way, and the test no longer waits on this computer's resolver.
+        with mock.patch.object(policy, "_resolves_locally", return_value=False):
+            for url in ("moz-extension://0e3a/settings/settings.html#profiles", "moz-extension://0e3a/vault/unlock.html",
+                        "view-source:https://example.org/"):  # fmt: skip
+                self.assertEqual(policy.classify_url(url).needs, ("local_resources", "debugging"), url)
 
     def test_an_address_wrapped_by_an_internal_page_goes_by_what_it_shows(self):
         # LESIS afa509d1: view-source:https://… has no host of its own, so the site list let it through.
@@ -4548,6 +4551,9 @@ class PageResultsTest(Home):
         stack.enter_context(mock.patch.object(tools.Bridge, "_url_of", return_value="https://example.org/"))
         stack.enter_context(mock.patch.object(tools.Bridge, "_open_dialog", return_value=None))
         stack.enter_context(mock.patch.object(tools.Bridge, "_title", return_value="t"))
+        # The tab's host is not looked up on this computer (#1523): each call made a real lookup of example.org, which
+        # a slow resolver could hold for up to LOCAL_LOOKUP_TIMEOUT. It is public here, as it would be on the web.
+        stack.enter_context(mock.patch.object(tools.Bridge, "_lookup", return_value=False))
         return bridge
 
     def assert_tool_error(self, result: dict) -> None:
