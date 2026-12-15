@@ -6,9 +6,12 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import hashlib
+import http.server
 import io
 import json
 import os
+import signal
 import socket
 import struct
 import subprocess
@@ -25,6 +28,7 @@ sys.path[:0] = [str(ROOT / "scripts" / "site"), str(ROOT / "tests" / "lib"), str
 
 import capture_site  # noqa: E402  (puts scripts/build on the path)
 import dev_sync  # noqa: E402
+import publish_set  # noqa: E402
 import shell_provenance  # noqa: E402
 from pillow_tool import KNOB, requires_pillow  # noqa: E402
 
@@ -67,9 +71,10 @@ class ComposeTest(unittest.TestCase):
     def setUp(self):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
-        self.tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        # Under a folder named `raw`, as with TMPDIR=/var/tmp/raw: tree() must still see the set (#908).
+        self.tmp = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "raw"
         self.shots, self.masters, self.raw = self.tmp / "shots", self.tmp / "masters", self.tmp / "raw"
-        for path in (self.shots, self.masters, self.raw):
+        for path in (self.tmp, self.shots, self.masters, self.raw):
             path.mkdir()
         (self.raw / ("0" * 20 + ".png")).write_bytes(png(400, 60))
         stack.enter_context(unittest.mock.patch.object(capture_site, "SHOTS", self.shots))
@@ -110,11 +115,20 @@ class ComposeTest(unittest.TestCase):
         return json.loads((self.shots / "manifest.json").read_text(encoding="utf-8"))
 
     def tree(self) -> dict[str, bytes]:
+        """Every file of the set, staged and backup files included; not the capture's own folder."""
         return {
             str(p.relative_to(self.tmp)): p.read_bytes()
             for p in sorted(self.tmp.rglob("*"))
-            if p.is_file() and "raw" not in p.parts
+            if p.is_file() and not p.is_relative_to(self.raw)
         }
+
+    def test_the_tree_is_seen_under_a_temporary_folder_named_raw(self):
+        self.record([shot("window-en-US-light")])
+        self.assertEqual(capture_site.compose(self.raw), 0)
+        self.assertEqual(
+            sorted(self.tree()),
+            ["masters/window-en-US-light.png", "shots/manifest.json", "shots/window-en-US-light.webp"],
+        )
 
     def test_a_run_of_one_language_keeps_the_others_words(self):
         self.record([shot("window-en-US-light"), shot("window-pt-BR-light")],
@@ -196,7 +210,8 @@ class ComposeTest(unittest.TestCase):
         self.record([shot("window-en-US-light")])
         raw = self.raw / "captures.json"
         record = json.loads(raw.read_text(encoding="utf-8"))
-        record["left_out"] = [capture_site.left_out_reason("fig-1 en-US", RuntimeError("unexpected tab: nv-test-user-q7"))]
+        # A record from before #908, whose reason held the error's message: compose still reads its words.
+        record["left_out"] = ["fig-1 en-US: RuntimeError: unexpected tab: nv-test-user-q7"]
         raw.write_text(json.dumps(record), encoding="utf-8")
         with self.assertRaisesRegex(SystemExit, "personal value"):
             capture_site.compose(self.raw)
@@ -246,6 +261,50 @@ class ComposeTest(unittest.TestCase):
             capture_site.compose(self.raw)
         self.assertEqual(len(calls), 3)
         self.assertEqual(self.tree(), before, "no picture replaced, no manifest written, nothing staged left")
+
+    def test_an_interrupted_publish_puts_the_set_back(self):
+        """#908: a rename that fails or is interrupted (Ctrl-C) after the first one left new pictures under the old
+        manifest, and the staged files beside them. Now the files already replaced are put back, and a picture new to
+        the set goes again."""
+        self.record([shot("window-en-US-light")])
+        self.assertEqual(capture_site.compose(self.raw), 0)
+        before = self.tree()
+        self.assertTrue(before)
+        (self.raw / ("1" * 20 + ".png")).write_bytes(png(400, 60, shade=0x20))
+        # The new picture's master is renamed first, then the next rename is interrupted.
+        self.record([shot("window-pt-BR-light", "1" * 20 + ".png"), shot("window-en-US-light", "1" * 20 + ".png")])
+        for stop in (KeyboardInterrupt(), OSError(18, "Invalid cross-device link")):
+            for at in (2, 4):  # after the new picture's master; after a picture that replaced one
+                with self.subTest(stop=type(stop).__name__, at=at):
+                    real, calls = os.replace, []
+
+                    def replace(src, dst, at=at, stop=stop, real=real, calls=calls):
+                        calls.append(src)
+                        if len(calls) == at:
+                            raise stop
+                        return real(src, dst)
+
+                    with unittest.mock.patch.object(publish_set.os, "replace", replace), self.assertRaises(type(stop)):
+                        capture_site.compose(self.raw)
+                    self.assertEqual(self.tree(), before, "the set as it was: no new picture, no staged or backup file")
+        self.assertEqual(capture_site.compose(self.raw), 0)  # and the same run, not interrupted, goes through
+        self.assertEqual(len(self.manifest()["files"]), 2)
+
+    def test_a_second_run_at_the_same_time_stops_before_it_reads_the_manifest(self):
+        """#908: two runs in one checkout staged the same names and merged against the same manifest."""
+        self.record([shot("window-en-US-light")])
+        self.assertEqual(capture_site.compose(self.raw), 0)
+        before = self.tree()
+        self.record([shot("window-pt-BR-light")])
+        with publish_set.exclusive(self.shots):  # the other run
+            with unittest.mock.patch.object(capture_site.json, "loads", side_effect=AssertionError("read")) as loads:
+                with self.assertRaisesRegex(SystemExit, "another run"):
+                    capture_site.compose(self.raw)
+                with self.assertRaisesRegex(SystemExit, "another run"):
+                    capture_site.cut()
+            loads.assert_not_called()
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(capture_site.compose(self.raw), 0)  # once it has finished
 
     def test_compose_stamps_the_commit_the_packages_shell_was_synced_from(self):
         # #895: the stamp was this checkout's HEAD (abc1234, clean), whatever Shell the package carried.
@@ -339,10 +398,15 @@ class ComposeTest(unittest.TestCase):
 
         cuts = {"top-{locale}-{theme}": ("whole-{locale}-{theme}", {"en-US": {"x": 0, "y": 5, "w": 30, "h": 10.5}})}
         with unittest.mock.patch.object(capture_site, "CUTS", cuts):
-            self.record([shot("whole-en-US-light")])
+            whole = shot("whole-en-US-light")
+            whole["meta"]["transcript"] = "On screen: what the whole picture shows"
+            self.record([whole])
             self.assertEqual(capture_site.compose(self.raw), 0)
             by_name = {f["file"]: f for f in self.manifest()["files"]}
             whole, top = by_name["whole-en-US-light.webp"], by_name["top-en-US-light.webp"]
+            # Its transcript is the whole picture's, and the entry says so (#908).
+            self.assertEqual((top["transcript"], top["transcript_of"]), (whole["transcript"], "whole-en-US-light.webp"))
+            self.assertNotIn("transcript_of", whole)
             # What the picture's entry says, and which picture it is a rectangle of; the rectangle is in the
             # screenshot's own CSS px, the size rounded once.
             self.assertEqual(top["cut_of"], "whole-en-US-light.webp")
@@ -392,6 +456,25 @@ class ComposeTest(unittest.TestCase):
         top = {f["file"]: f for f in self.manifest()["files"]}["guard-top-narrow-en-US-light.webp"]
         self.assertEqual((top["width"], top["crop_css"]["w"]), (780, 390))
 
+    def test_a_cut_to_the_right_edge_takes_each_pictures_own_width(self):
+        """#908: the width "to the right edge" was worked out once per language, from the light picture, and the
+        dark one was cut at it: a wider dark review lost its right edge, a narrower one stopped compose."""
+        (self.raw / ("1" * 20 + ".png")).write_bytes(png(780, 600))
+        (self.raw / ("2" * 20 + ".png")).write_bytes(png(800, 600))
+        for light, dark in (("1", "2"), ("2", "1")):
+            with self.subTest(light=light, dark=dark):
+                reviews = []
+                for theme, raw in (("light", light), ("dark", dark)):
+                    review = {**shot(f"guard-review-en-US-narrow-{theme}", raw=raw * 20 + ".png"), "crop_css": None}
+                    review["meta"] = {"figure": "fig-5"}
+                    reviews.append(review)
+                self.record(reviews)
+                self.assertEqual(capture_site.compose(self.raw), 0)
+                files = {f["file"]: f for f in self.manifest()["files"]}
+                for theme in ("light", "dark"):
+                    whole, top = files[f"guard-review-en-US-narrow-{theme}.webp"], files[f"guard-top-narrow-en-US-{theme}.webp"]
+                    self.assertEqual((top["width"], top["crop_css"]["w"]), (whole["width"], whole["width"] / 2))
+
 
 # An earlier set: a picture, the landing's cut of it, and another picture.
 EARLIER = (
@@ -432,6 +515,8 @@ class CaptureCommandTest(unittest.TestCase):
 class CaptureRunTest(unittest.TestCase):
     """The capture step on a fake install synced by dev_sync.py, the scenes left out: which Shell the record
     names, and which directory each run writes to (#895)."""
+
+    FIXTURES = capture_site.Fixtures  # the real page server, before setUp stands one in
 
     def setUp(self):
         self.STAMPED = {"commit": "c" * 40, "worktree_clean": True}
@@ -508,6 +593,24 @@ class CaptureRunTest(unittest.TestCase):
                     capture_site.capture(raw, ["en-US"], {"bands"})
                 self.assertFalse(raw.exists(), "no directory made for a run that cannot start")
 
+    def test_without_openssl_only_the_window_is_left_out(self):
+        """#908: the test CA was made for the window before any scene ran, so a machine without openssl captured
+        nothing, not the bands nor the Guard review. Now the window's scene makes it, and fails alone."""
+        no_openssl = FileNotFoundError(2, "No such file or directory", "openssl")
+        capture_site.scene_protected.side_effect = lambda out, locale, fixtures, meta: fixtures.secure()
+        with (
+            unittest.mock.patch.object(capture_site, "Fixtures", self.FIXTURES),
+            unittest.mock.patch.object(capture_site.subprocess, "run", side_effect=no_openssl),
+        ):
+            raw = capture_site.run_dir(self.tmp / "artifacts")
+            self.assertEqual(capture_site.capture(raw, ["en-US"], {"window", "bands", "guard"}), 1)
+        record = json.loads((raw / "captures.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["left_out"], ["fig-1 en-US: FileNotFoundError: failed; the message is in the capture's log"])
+        self.assertIs(record["complete"], True)
+        capture_site.scene_first_profile.assert_called_once()
+        capture_site.scene_temporary.assert_called_once()
+        self.assertEqual(capture_site.scene_guard.call_count, len(capture_site.THEMES))
+
 
 class ShellSourceTest(unittest.TestCase):
     """What dev_sync.py stamps: the commit of the checkout and whether its tree had changes, or nothing."""
@@ -536,8 +639,8 @@ class ShellSourceTest(unittest.TestCase):
 
 
 class FixturesTest(unittest.TestCase):
-    """The capture's page server, which needs no build. Only the hero window loads https://<host>/: a run of the
-    bands or the Guard review alone makes no test CA and needs no openssl, and a start that fails keeps nothing."""
+    """The capture's page server, which needs no build. Only the hero window loads https://<host>/, and its scene
+    makes the test CA (`secure`): until then no openssl runs, and a start that fails keeps nothing."""
 
     def folder(self) -> Path:
         stack = contextlib.ExitStack()
@@ -547,10 +650,10 @@ class FixturesTest(unittest.TestCase):
         (parent / "tls").mkdir()
         return parent / "tls"
 
-    def test_without_the_window_no_openssl_runs_and_no_tunnel_is_opened(self):
+    def test_until_the_window_asks_no_openssl_runs_and_no_tunnel_is_opened(self):
         folder = self.folder()
         with unittest.mock.patch.object(capture_site.subprocess, "run", side_effect=FileNotFoundError("openssl")) as run:
-            fixtures = capture_site.Fixtures("en-US", tls=False)
+            fixtures = capture_site.Fixtures("en-US")
         try:
             run.assert_not_called()
             self.assertIsNone(fixtures.ca_b64)
@@ -574,10 +677,17 @@ class FixturesTest(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 0)
             raise subprocess.CalledProcessError(1, args)
 
-        with unittest.mock.patch.object(capture_site.subprocess, "run", run), self.assertRaises(subprocess.CalledProcessError):
-            capture_site.Fixtures("en-US")
-        self.assertEqual(len(calls), 2)
-        self.assertFalse(folder.exists(), "the test CA's key stayed on disk")
+        fixtures = capture_site.Fixtures("en-US")
+        try:
+            with (
+                unittest.mock.patch.object(capture_site.subprocess, "run", run),
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                fixtures.secure()
+            self.assertEqual(len(calls), 2)
+            self.assertFalse(folder.exists(), "the test CA's key stayed on disk")
+        finally:
+            fixtures.close()
 
     def test_a_page_server_that_does_not_start_leaves_no_folder_behind(self):
         # The second way a start fails, after the folder (and, with the window, the test CA) is made: the page
@@ -588,20 +698,43 @@ class FixturesTest(unittest.TestCase):
             unittest.mock.patch.object(capture_site.http.server, "ThreadingHTTPServer", side_effect=refused) as server,
             self.assertRaises(OSError) as raised,
         ):
-            capture_site.Fixtures("en-US", tls=False)
+            capture_site.Fixtures("en-US")
         server.assert_called_once()
         self.assertIs(raised.exception, refused)
         self.assertFalse(folder.exists(), "the capture's folder stayed on disk")
 
+    def test_a_page_server_whose_thread_does_not_start_leaves_no_socket_or_folder(self):
+        """#908: the third way, after the bind: no thread for the server (a process at its limit of threads)."""
+        folder, made = self.folder(), []
+        real = http.server.ThreadingHTTPServer
+
+        def server(*args, **kwargs):
+            made.append(real(*args, **kwargs))
+            return made[-1]
+
+        refused = RuntimeError("can't start new thread")
+        with (
+            unittest.mock.patch.object(capture_site.http.server, "ThreadingHTTPServer", server),
+            unittest.mock.patch.object(capture_site.threading.Thread, "start", side_effect=refused),
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            capture_site.Fixtures("en-US")
+        self.assertIs(raised.exception, refused)
+        self.assertEqual(made[0].socket.fileno(), -1, "the bound socket stayed open")
+        self.assertFalse(folder.exists(), "the capture's folder stayed on disk")
+
 
 class LeftOutReasonTest(unittest.TestCase):
-    def test_a_path_in_the_error_is_not_written_into_the_record(self):
-        error = FileNotFoundError(2, "No such file or directory", "/home/someone/nulavio/bin/vault-helper")
-        said = capture_site.left_out_reason("fig-1 en-US", error)
-        self.assertNotIn("/home", said)
-        self.assertNotIn("someone", said)
-        self.assertEqual(said, "fig-1 en-US: FileNotFoundError: [Errno 2] No such file or directory: '<path>'")
-        self.assertEqual(capture_site.left_out_reason("x", RuntimeError("no Guard bar")), "x: RuntimeError: no Guard bar")
+    def test_the_record_keeps_the_scene_and_the_errors_type_not_its_message(self):
+        """#908: a pattern took a path out of the message up to its first space, and the rest of a path with a space
+        went into the record. The record says which scene and which kind of error; the message is in the log."""
+        for error in (
+            FileNotFoundError(2, "No such file or directory", "/home/some one/nulavio/bin/vault-helper"),
+            RuntimeError("unexpected tab: ~/My Documents/statement.html"),
+        ):
+            with self.subTest(error=error):
+                said = capture_site.left_out_reason("fig-1 en-US", error)
+                self.assertEqual(said, f"fig-1 en-US: {type(error).__name__}: failed; the message is in the capture's log")
 
 
 @requires_pillow
@@ -620,13 +753,15 @@ class SceneStillsTest(unittest.TestCase):
             root = Path(temp)
             frames = root / "frames" / key
             frames.mkdir(parents=True)
+            frame = png(*clip["captured_px"])
             timeline = {
                 "schema": 1, "scene": clip["scene"], "locale": clip["locale"], "captured": clip["capture"]["utc"],
                 "script_blob": clip["capture"]["script_blob"], "buildid": clip["capture"]["buildid"],
-                "scale": clip["scale"], "frames": [{"t": 0, "file": "0000.png"}], "poster": "0000.png", "cursor": [],
+                "scale": clip["scale"], "frames": [{"t": 0, "file": "0000.png", "sha256": hashlib.sha256(frame).hexdigest()}],
+                "poster": "0000.png", "cursor": [],
             }  # fmt: skip
             (frames / "timeline.json").write_text(json.dumps(timeline), encoding="utf-8")
-            (frames / "0000.png").write_bytes(png(*clip["captured_px"]))
+            (frames / "0000.png").write_bytes(frame)
             (root / "manifest.json").write_text(json.dumps(record), encoding="utf-8")
             (root / webm).write_bytes((clips / webm).read_bytes())
             with unittest.mock.patch.object(scene_stills, "CLIPS", root):
@@ -636,6 +771,28 @@ class SceneStillsTest(unittest.TestCase):
                 self.assertEqual(set(stills), {f"{key}-{suffix}.webp" for suffix in ("still", "still-narrow", "detail")})
                 for entry in stills.values():
                     self.assertEqual(entry.get("source_webm_sha256"), digest)
+                written = {p.name: p.read_bytes() for p in root.iterdir() if p.is_file()}
+                # A still exactly at the budget is not published: the site's test requires each one under it (#908).
+                largest = max(entry["bytes"] for entry in stills.values())
+                with (
+                    unittest.mock.patch.object(scene_stills, "BUDGET", largest),
+                    self.assertRaisesRegex(SystemExit, f"{largest} bytes, not under the budget of {largest}"),
+                ):
+                    scene_stills.main([str(frames.parent)])
+                # A frame of the same name and size that is not the one the timeline recorded: another run's (#908).
+                (frames / "0000.png").write_bytes(png(*clip["captured_px"], shade=0x81))
+                with self.assertRaisesRegex(SystemExit, "0000.png: SHA-256 .* is not the one the timeline recorded"):
+                    scene_stills.main([str(frames.parent)])
+                (frames / "0000.png").write_bytes(frame)
+                # A timeline from before the recorder wrote each frame's hash is not cut either.
+                del timeline["frames"][0]["sha256"]
+                (frames / "timeline.json").write_text(json.dumps(timeline), encoding="utf-8")
+                with self.assertRaisesRegex(SystemExit, "0000.png: the timeline records no SHA-256 for it"):
+                    scene_stills.main([str(frames.parent)])
+                # Another run writing the stills at the same time: this one stops before it cuts anything.
+                with publish_set.exclusive(root), self.assertRaisesRegex(SystemExit, "another run"):
+                    scene_stills.main([str(frames.parent)])
+                self.assertEqual({p.name: p.read_bytes() for p in root.iterdir() if p.is_file()}, written)
                 (root / webm).write_bytes((clips / "profile-opens-en-US.webm").read_bytes())
                 with self.assertRaisesRegex(SystemExit, key):
                     scene_stills.main([str(frames.parent)])
@@ -649,6 +806,10 @@ class SceneStillsTest(unittest.TestCase):
             frame.write_bytes(png(1920, 1200))
             _, size = scene_stills.cut(frame, (0, 0, 800, 500), 1.5, False, [1920, 1200])
             self.assertEqual(size, (1200, 750))
+            # #908: at a fractional scale the size is rounded once, as stills.json's `px` is checked against it:
+            # rounding each edge made 43 px of x=1, w=29 at 1.5x, where round(29 * 1.5) is 44.
+            _, size = scene_stills.cut(frame, (1, 1, 29, 9), 1.5, False, [1920, 1200])
+            self.assertEqual(size, (round(29 * 1.5), round(9 * 1.5)))
             with self.assertRaises(SystemExit):  # Pillow would pad the rest of the rectangle
                 scene_stills.cut(frame, (0, 0, 800, 500), 1.5, False, [2560, 1600])
             with self.assertRaises(SystemExit):
@@ -696,6 +857,73 @@ class SceneStillsTest(unittest.TestCase):
                     with unittest.mock.patch.object(scene_stills, "publish") as publish, self.assertRaises(SystemExit):
                         scene_stills.main([str(root)])
                     publish.assert_not_called()
+
+
+class PublishSetTest(unittest.TestCase):
+    """scripts/site/publish_set.py, which both capture tools write through (#908)."""
+
+    def folder(self) -> Path:
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        folder = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        (folder / "a.webp").write_bytes(b"old a")
+        (folder / "manifest.json").write_bytes(b"old manifest")
+        return folder
+
+    @staticmethod
+    def files(folder: Path) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in sorted(folder.iterdir())}
+
+    def test_a_signal_during_the_renames_arrives_once_the_set_is_in_place(self):
+        folder = self.folder()
+        new = {folder / "a.webp": b"new a", folder / "b.webp": b"new b", folder / "manifest.json": b"new manifest"}
+        seen, real = [], os.replace
+
+        def replace(src, dst):
+            if not seen:
+                os.kill(os.getpid(), signal.SIGTERM)  # as `kill` from another shell, after the first rename began
+            seen.append(dst)
+            return real(src, dst)
+
+        arrived = []
+        previous = signal.signal(signal.SIGTERM, lambda *_: arrived.append(self.files(folder)))
+        try:
+            with unittest.mock.patch.object(publish_set.os, "replace", replace):
+                publish_set.publish(new)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        self.assertEqual(len(seen), 3)
+        expected = {"a.webp": b"new a", "b.webp": b"new b", "manifest.json": b"new manifest"}
+        self.assertEqual(arrived, [expected], "the signal came once, with the whole set in place and nothing staged")
+        self.assertEqual(self.files(folder), expected)
+
+    def test_a_failed_rename_puts_back_what_was_replaced_and_removes_what_was_new(self):
+        folder = self.folder()
+        before = self.files(folder)
+        new = {folder / "b.webp": b"new b", folder / "a.webp": b"new a", folder / "manifest.json": b"new manifest"}
+        real, calls = os.replace, []
+
+        def replace(src, dst):
+            calls.append(dst)
+            if len(calls) == 3:  # the manifest's rename, after a new picture and a replaced one
+                raise OSError(28, "No space left on device")
+            return real(src, dst)
+
+        with unittest.mock.patch.object(publish_set.os, "replace", replace), self.assertRaises(OSError):
+            publish_set.publish(new)
+        self.assertEqual(self.files(folder), before)
+
+    def test_one_run_at_a_time_per_folder(self):
+        folder = self.folder()
+        with (
+            publish_set.exclusive(folder),
+            self.assertRaisesRegex(SystemExit, "another run is writing here"),
+            publish_set.exclusive(folder),
+        ):
+            pass
+        with publish_set.exclusive(folder):  # free again once the first has finished
+            publish_set.publish({folder / "manifest.json": b"new manifest"})
+        self.assertEqual(self.files(folder), {"a.webp": b"old a", "manifest.json": b"new manifest"})
 
 
 def pillow_classes(source: str) -> dict[str, bool]:

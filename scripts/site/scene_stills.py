@@ -19,7 +19,9 @@ afterwards. The frames are not in the repository, so ``stills.json`` names the W
 each still is, from which time of the encoded video it is on screen (``shown_s``: the first and the end of the
 frames that show it, at the video's frame rate), and its rectangle; the script refuses frames whose timeline is
 not the capture the manifest describes (its time and the recording script's blob), frame files that are not the
-recorder's own (``NNNN.png``, a regular file in the scene's directory), and a still the video never shows.
+recorder's own (``NNNN.png``, a regular file in the scene's directory, with the SHA-256 the timeline recorded for
+it), and a still the video never shows. It writes the stills and ``stills.json`` as one set
+(scripts/site/publish_set.py), one run at a time.
 """
 
 from __future__ import annotations
@@ -27,7 +29,6 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -36,6 +37,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import record_site  # the recorder's own checks of what a capture holds, and its frame rate
 from clip_identity import webm_sha256
+from publish_set import exclusive, publish
 
 ROOT = Path(__file__).resolve().parents[2]
 CLIPS = ROOT / "site" / "assets" / "clips"
@@ -68,29 +70,14 @@ def shown_s(timeline: dict, file: str) -> list[float]:
     return [round(frames[0] / fps, 3), round((frames[-1] + 1) / fps, 3)]
 
 
-def publish(files: dict[Path, bytes]) -> None:
-    """Write every file beside its place first, then rename each into place, stills.json last. A write that fails
-    (a full disk) removes what it staged and leaves the stills as they were; the renames need no space."""
-    staged: list[tuple[Path, Path]] = []
-    try:
-        for path, data in files.items():
-            part = path.with_name(f".{path.name}.part")
-            staged.append((part, path))
-            part.write_bytes(data)
-    except BaseException:
-        for part, _ in staged:
-            part.unlink(missing_ok=True)
-        raise
-    for part, path in staged:
-        os.replace(part, path)
-
-
 def cut(frame: Path, box: tuple, scale: float, lossless: bool, captured_px: list[int]) -> tuple[bytes, tuple[int, int]]:
     x, y, w, h = box
     image = Image.open(frame).convert("RGB")
     if list(image.size) != list(captured_px):  # Pillow would pad a rectangle that leaves a smaller frame
         raise SystemExit(f"{frame.name}: {image.width}x{image.height} px, not the capture's {captured_px[0]}x{captured_px[1]}")
-    left, top, right, bottom = (round(v * scale) for v in (x, y, x + w, y + h))
+    # The size is rounded once, not each edge, as capture_site.py does and as stills.json's `px` is checked.
+    left, top = round(x * scale), round(y * scale)
+    right, bottom = left + round(w * scale), top + round(h * scale)
     if left < 0 or top < 0 or right > image.width or bottom > image.height:
         raise SystemExit(f"{frame.name}: the rectangle {box} leaves the frame")
     image = image.crop((left, top, right, bottom))
@@ -107,7 +94,23 @@ def main(argv: list[str] | None = None) -> int:
     if len(argv) != 1:
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 2
-    frames_root = Path(argv[0])
+    with exclusive(CLIPS):  # one run at a time: two would stage the same names
+        return make(Path(argv[0]))
+
+
+def frame_png(src: Path, frame: dict) -> Path:
+    """The frame's file, as the recorder wrote it: its own name, a regular file in the scene's directory, and the
+    bytes whose SHA-256 the timeline recorded (a frame of the same name and size from another run is not it)."""
+    path = record_site.captured(src / frame["file"])
+    if "sha256" not in frame:
+        raise ValueError(f"{frame['file']}: the timeline records no SHA-256 for it (a capture from before #908): record again")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if digest != frame.get("sha256"):
+        raise ValueError(f"{frame['file']}: SHA-256 {digest} is not the one the timeline recorded ({frame['sha256']})")
+    return path
+
+
+def make(frames_root: Path) -> int:
     manifest = json.loads((CLIPS / "manifest.json").read_text(encoding="utf-8"))
     stills: dict[str, dict] = {}
     written: dict[str, bytes] = {}
@@ -132,12 +135,12 @@ def main(argv: list[str] | None = None) -> int:
         ):
             name = f"{key}-{suffix}.webp"
             try:
-                path = record_site.captured(src / frame["file"])
+                path = frame_png(src, frame)
             except ValueError as e:
                 raise SystemExit(f"{key}: {e}") from None
             data, size = cut(path, box, timeline["scale"], lossless, clip["captured_px"])
-            if len(data) > BUDGET:
-                raise SystemExit(f"{name}: {len(data)} bytes, over the budget of {BUDGET}")
+            if len(data) >= BUDGET:  # under it, as the site's test requires of a served still
+                raise SystemExit(f"{name}: {len(data)} bytes, not under the budget of {BUDGET}")
             written[name] = data
             stills[name] = {
                 "recording": key,

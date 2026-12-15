@@ -9,7 +9,7 @@ a development package of this tree):
 1. **capture** (needs the build; runs where the integration tests run). Each scene drives a throwaway
    profile of tests/lib/harness.GeckoProfileSession through Marionette, as the integration tests do,
    and writes the window's own pixels (WebDriver:TakeScreenshot of the browser window) as PNG frames,
-   plus ``timeline.json``: when each frame is shown, where the scripted cursor is, the clicks, the
+   plus ``timeline.json``: when each frame is shown (and its SHA-256), where the scripted cursor is, the clicks, the
    captions and a transcript read from the DOM. Standard library only. It is started by name through
    the integration runner, which runs it in the release test container (FUSE for the Vault):
 
@@ -306,7 +306,8 @@ class Recorder:
         self.scale = size[0] / inner
         name = f"{len(self.frames):04d}.png"
         (self.dir / name).write_bytes(data)
-        self.frames.append({"t": round(self.t, 3), "file": name})
+        # Its hash too: scene_stills.py cuts this frame only, not one of the same name and size another run left (#908).
+        self.frames.append({"t": round(self.t, 3), "file": name, "sha256": hashlib.sha256(data).hexdigest()})
         if poster:
             self.poster = name
         return name
