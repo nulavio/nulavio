@@ -7284,7 +7284,9 @@ class InterruptedMigrationTest(StorageCase):
                                 storage.recover_interrupted(path)
                             self.assertEqual(ctx.exception.code, "storage-failed")
                         else:
-                            self.assertEqual(json.loads(self.helper_status(path)), {"error": "storage-failed"})
+                            # With the entry and what it is beside the code since #1493, for the Shell's words.
+                            answer = {"error": "storage-failed", "entry": str(staging), "what": storage.MOUNTED_INSIDE}
+                            self.assertEqual(json.loads(self.helper_status(path)), answer)
                     self.assertEqual((staging / "sub" / "kept.txt").read_text(), MARKER)
                     self.assertEqual(len(list(staging.iterdir())), 11)
                     self.assertTrue(box.vault_path.exists())
@@ -7342,6 +7344,33 @@ class InterruptedMigrationTest(StorageCase):
         self.assertEqual(ctx.exception.code, "storage-failed")
         self.assertEqual(late[0].read_text(), MARKER)
         self.assertTrue((box.root / storage.MIGRATED).exists())
+        subprocess.run(["fusermount3", "-u", str(staging / "sub")], check=True, capture_output=True)
+        self.assertEqual(storage.recover_interrupted(path), "finished")
+        self.assertFalse(staging.exists())
+
+    def test_the_helper_answers_the_code_alone_for_a_file_system_mounted_in_the_staged_folder_after_its_look(self):
+        # #1493 review: the helper names the staged folder (`entry`, `what`) for a mount below it that its strict look
+        # finds. One mounted there after that look stops the deletion with a plain StorageError (#991), which the helper
+        # answers with the code alone, so the Shell says what it says for any "storage-failed", as the docs say. The next
+        # use, with that mount still there, finds it at its look and names the folder.
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        real_finish = storage._finish_migration
+        late: list = []
+
+        def finish(*args, **kwargs):
+            late.append(self.mount_other(staging / "sub"))
+            return real_finish(*args, **kwargs)
+
+        with mock.patch.object(storage, "_finish_migration", side_effect=finish):
+            self.assertEqual(json.loads(self.helper_status(path)), {"error": "storage-failed"})
+        self.assertEqual(len(late), 1)
+        self.assertEqual(late[0].read_text(), MARKER)
+        self.assertTrue((box.root / storage.MIGRATED).exists())
+        named = {"error": "storage-failed", "entry": str(staging), "what": storage.MOUNTED_INSIDE}
+        self.assertEqual(json.loads(self.helper_status(path)), named)
+        self.assertEqual(late[0].read_text(), MARKER)
         subprocess.run(["fusermount3", "-u", str(staging / "sub")], check=True, capture_output=True)
         self.assertEqual(storage.recover_interrupted(path), "finished")
         self.assertFalse(staging.exists())
@@ -8353,8 +8382,9 @@ class InterruptedMigrationTest(StorageCase):
         # the profile stayed refused at every use. They name the entry now, in one line, and give no step but to move
         # nothing, the mount included, and see the docs (round 2: "unmount it and try again" would let the "finished"
         # branch delete files the mount had hidden, the recipe the #1131 policy forbids). The code stays "storage-failed", in
-        # the helper's answer too; the listing's JSON names the entry beside it. A folder whose mounts cannot be checked
-        # keeps the code's own words.
+        # the helper's answer too; the listing's JSON names the entry beside it, and so does the helper's answer since
+        # #1493, so that the Shell can say it in words of its own. A folder whose mounts cannot be checked keeps the
+        # code's own words, and the helper answers the code alone for it.
         from nulavio_launcher import cli as launcher_cli
 
         prof = profile.create("below")
@@ -8407,13 +8437,26 @@ class InterruptedMigrationTest(StorageCase):
             request = io.StringIO(json.dumps({"op": "status", "path": str(prof.path)}))
             with mock.patch.object(sys, "stdin", request), contextlib.redirect_stdout(out):
                 vault_cli._api(argparse.Namespace())
-            self.assertEqual(json.loads(out.getvalue()), {"error": "storage-failed"})
+            self.assertEqual(
+                json.loads(out.getvalue()), {"error": "storage-failed", "entry": str(staging), "what": storage.MOUNTED_INSIDE}
+            )
         self.assertEqual((staging / "sub" / "kept.txt").read_text(), MARKER)
         self.assertEqual(sorted(os.listdir(staging)), ["sub"])
 
         unchecked = storage.UnsafeStaging("a folder whose mounts cannot be checked (OSError)", staging, known=False)
         self.assertFalse(vault_cli.names_entry(unchecked))
         self.assertEqual(vault_cli.refusal(unchecked, "fallback"), vault_cli.MESSAGES["storage-failed"])
+        for refused in (unchecked, storage.StorageError("storage-failed", "the profile's folder could not be checked")):
+            with self.subTest(refused=str(refused)):
+                out = io.StringIO()
+                request = io.StringIO(json.dumps({"op": "status", "path": str(prof.path)}))
+                with (
+                    mock.patch.object(vault_cli, "api_request", side_effect=refused),
+                    mock.patch.object(sys, "stdin", request),
+                    contextlib.redirect_stdout(out),
+                ):
+                    vault_cli._api(argparse.Namespace())
+                self.assertEqual(json.loads(out.getvalue()), {"error": "storage-failed"})
 
     @unittest.skipUnless(sys.getfilesystemencoding() == "utf-8", "only a UTF-8 file system encoding gives a lone surrogate")
     def test_the_listings_json_names_an_entry_under_a_path_that_is_not_utf8_as_text(self):

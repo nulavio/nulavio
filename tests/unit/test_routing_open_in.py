@@ -357,6 +357,7 @@ class OpenInInterruptedProtectionTest(unittest.TestCase):
             "staged_folder_refused": "staging-refused",
             "staged_folder_unproven": "staging-unproven",
             "staged_profile_folder_refused": "profile-folder-refused",
+            "staged_mounted_inside": "staging-mounted-inside",  # a mount inside the staged folder (#1493)
             "staged_folder_refused_locked": "staging-refused",
             "staged_folder_refused_deleted": "invalid-profile",
         }
@@ -509,6 +510,7 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
             ("staged_folder_refused_locked", "staging-refused"),
             ("staged_folder_unproven", "staging-unproven"),
             ("staged_profile_folder_refused", "profile-folder-refused"),
+            ("staged_mounted_inside", "staging-mounted-inside"),  # #1493
         ):
             with self.subTest(name):
                 case = self.cases[name]
@@ -715,7 +717,7 @@ class RefusedAfterUnlockTest(unittest.TestCase):
     window failed the call as a failed unlock does, so the unlock page could not say the profile was unlocked. The
     window's refusal is answered now (`refused`, with no `opened`), and the helper's own refusal fails as before."""
 
-    STAGING = ("staging-refused", "staging-unproven", "profile-folder-refused")
+    STAGING = ("staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside")
 
     @classmethod
     def setUpClass(cls):
@@ -773,7 +775,7 @@ class HeldRefusalCodeTest(unittest.TestCase):
 
     def test_only_a_refusal_at_the_staging_path_is_kept(self):
         codes = drive()["held_codes"]
-        kept = ("staging-refused", "staging-unproven", "profile-folder-refused")
+        kept = ("staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside")
         self.assertEqual({code: codes[code] for code in kept}, {code: code for code in kept})
         for code in ("migrating", "locked", "launch-failed", "<b>", "7", "null"):
             with self.subTest(code):

@@ -48,6 +48,11 @@ from nulavio_launcher.ai.websocket import GUID, WebSocket, WebSocketError
 from nulavio_launcher.engine import EngineError
 from nulavio_launcher.ai.workspace import GUARD_READY, OLD_RAW_MARKER, TEMPORARY, WORKSPACE_PREFS, ProfileTarget, Workspace
 
+import lookup_guard
+
+# A test that looks a name up on this computer without pinning the lookup fails, naming the test and the name (#1530).
+load_tests = lookup_guard.load_tests
+
 
 def wait_for(predicate, timeout: float = 5.0) -> bool:
     """True once `predicate` is (work on another thread), False after `timeout` seconds."""
@@ -387,6 +392,59 @@ class AddressTest(unittest.TestCase):
         self.assertEqual(policy.origin("http://example.org:80/"), "http://example.org")
         self.assertEqual(policy.origin("http://example.org:443/"), "http://example.org:443")
         self.assertEqual(policy.origin("http://example.org:0/"), "http://example.org:0")  # not a default port
+
+
+class LookupGuardTest(Home):
+    """#1530: a test of this module that looks a name up on this computer without pinning the lookup fails, naming
+    itself and the name (lookup_guard, set as this module's load_tests). One that sets its lookup up runs as before."""
+
+    def run_guarded(self, case: type[unittest.TestCase]) -> tuple[unittest.TestResult, list[str]]:
+        """Runs `case`'s tests as this module's own are run, each into the same result; its result and their ids."""
+        loader = unittest.TestLoader()
+        tests = list(load_tests(loader, loader.loadTestsFromTestCase(case), None))
+        result = unittest.TestResult()
+        for test in tests:
+            test(result)
+        return result, [test.id() for test in tests]
+
+    def test_an_unpinned_lookup_of_example_org_fails_the_test_that_made_it(self):
+        # The guard answers in place of this computer's resolver: had it let the name through, this test's own guard
+        # would have seen it, and this test would fail.
+        class Unpinned(Home):
+            def test_classify_url(self):
+                # The name the guard does not look up counts as local, as one that does not resolve (fail closed).
+                self.assertIn("local_resources", policy.classify_url("https://example.org/").needs)
+
+            def test_bridge_lookup(self):
+                agent, _ = registry.add("unpinned", "other", "full_control", accept_full_control=True)
+                bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+                self.assertTrue(bridge._lookup("example.org"))  # looked up in the Bridge's own thread (#761)
+
+        result, ids = self.run_guarded(Unpinned)
+        self.assertEqual((result.testsRun, result.errors, result.skipped), (2, [], []))
+        failures = {test.id(): text for test, text in result.failures}
+        self.assertEqual(sorted(failures), sorted(ids))
+        for test_id, text in failures.items():
+            self.assertIn(f"{test_id} looked up 'example.org' on this computer", text)
+
+    def test_a_lookup_set_up_on_purpose_or_of_loopback_runs_as_before(self):
+        class OnPurpose(unittest.TestCase):
+            def test_pinned(self):
+                with mock.patch.object(policy.socket, "getaddrinfo", side_effect=OSError("no answer")):
+                    self.assertIn("local_resources", policy.classify_url("https://nas.example/").needs)
+                with mock.patch.object(policy, "_resolves_locally", return_value=False):
+                    self.assertEqual(policy.classify_url("https://example.org/").needs, ())
+
+            def test_loopback(self):
+                for host in (None, "127.0.0.1", "::1"):
+                    self.assertTrue(socket.getaddrinfo(host, 80, proto=socket.IPPROTO_TCP))
+
+        result, _ = self.run_guarded(OnPurpose)
+        self.assertEqual((result.testsRun, result.failures, result.errors, result.skipped), (2, [], [], []))
+        for host in (None, "", "localhost", "LOCALHOST.", "a.localhost", b"localhost", "127.0.0.1", "::1", "[::1]"):
+            self.assertTrue(lookup_guard.stays_here(host), host)
+        for host in ("example.org", b"example.org", "nas.example", "localhost.example", "127.0.0.1.example"):
+            self.assertFalse(lookup_guard.stays_here(host), host)
 
 
 class Approve(registry.Approver):

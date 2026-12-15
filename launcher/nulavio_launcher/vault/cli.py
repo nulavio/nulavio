@@ -1011,6 +1011,11 @@ def _api(args) -> int:
         result = api_request(request)
     except (VaultError, StorageError) as exc:
         result = {"error": exc.code}
+        if isinstance(exc, UnsafeStaging) and exc.what == MOUNTED_INSIDE:
+            # A file system mounted inside the staged folder (#991) is "storage-failed" with the entry and what it is
+            # beside it, as the listing's JSON says it, so that the Shell can say it in words of its own (#1493). Any
+            # other "storage-failed" stays the code alone.
+            result.update(entry=_as_text(str(exc.entry)), what=exc.what)
     except profile.ProfileInUse:
         result = {"error": "in-use"}
     except (profile.ProfileError, ValueError, OSError) as exc:

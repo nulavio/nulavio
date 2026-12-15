@@ -307,6 +307,10 @@ class PrivilegedApiTest(unittest.TestCase):
             "name-taken",
             "no-window",
             "not-found",
+            # A folder at P.plaintext-migrating with a file system mounted inside it (#1493): the Vault's helper() says
+            # the helper's "storage-failed" for it so, and the profile panel's switchTo() refuses the same profile with
+            # it; its words name that folder and say to move nothing, which reads right for both.
+            "staging-mounted-inside",
             "unknown-provider",
         }
     )
@@ -639,6 +643,93 @@ class VaultKeyringLeftTest(unittest.TestCase):
         self.assertIn("chaveiro do sistema", locale("pt_BR")["methodsKeyringLeft"]["message"])
 
 
+@requires_node
+class VaultMountedInsideStagingTest(unittest.TestCase):
+    """#1493: the helper refuses a folder at P.plaintext-migrating with a file system mounted at a folder inside it as
+    "storage-failed" (#991), and the chooser and the Shell's pages said what they say for any "storage-failed", which
+    names neither that folder nor what to do. The helper now says the entry and what it is beside the code, as the
+    listing's JSON does, and the Shell's way to it (NulavioVault's helper, through the real NulavioTools callTool:
+    tests/lib/vault_helper_refusal_driver.mjs) says it as "staging-mounted-inside", which the chooser, the profile
+    panel, Settings, routing and the Vault's pages treat as the other refusals at the staging path. Any other
+    "storage-failed" stays as it is."""
+
+    @classmethod
+    def setUpClass(cls):
+        from nulavio_launcher.vault import storage
+
+        done = subprocess.run(
+            [
+                "node",
+                str(ROOT / "tests" / "lib" / "vault_helper_refusal_driver.mjs"),
+                str(SHELL / "modules" / "NulavioTools.sys.mjs"),
+                str(SHELL / "modules" / "NulavioVault.sys.mjs"),
+                storage.MOUNTED_INSIDE,  # as the helper writes it, so that the Shell's copy cannot drift from it
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        cls.cases = json.loads(done.stdout)
+
+    def test_the_helpers_storage_failed_for_a_mount_inside_the_staged_folder_has_a_code_of_its_own(self):
+        for name, op in (
+            ("mounted_inside", "status"),
+            ("mounted_inside_unlock", "unlock"),
+            ("mounted_inside_no_entry", "status"),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.cases[name], {"error": "staging-mounted-inside", "name": "VaultError", "asked": [op]})
+
+    def test_any_other_answer_stays_as_it_is(self):
+        for name, code in (
+            ("storage_failed", "storage-failed"),
+            ("other_what", "storage-failed"),
+            ("what_not_text", "storage-failed"),
+            ("what_of_another_code", "staging-refused"),
+            ("staging_refused", "staging-refused"),
+            ("hold_storage_failed", "storage-failed"),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.cases[name]["error"], code, self.cases[name])
+        self.assertEqual(self.cases["answered"]["answer"], {"encrypted": True, "locked": True, "methods": []})
+
+    def test_its_words_name_the_staged_folder_and_say_to_move_nothing_in_both_languages(self):
+        """The words follow `nulavio run`'s (vault.cli MOUNTED_INSIDE_WORDS) and the policy for an interrupted
+        protection (docs/architecture/vault-and-unlock.md, "What needs help"): nothing was deleted, the folder named,
+        move nothing, the mount included, and the docs; never a step to unmount it, move it away or try again, which
+        would let the "finished" branch delete files the mount had hidden (#991 second check, F1), nor "nothing was
+        changed" (the P.vault check may have made it 0700)."""
+        guide = "https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection"
+        pages = {name: locale(name)["err_staging_mounted_inside"]["message"] for name in ("en", "pt_BR")}
+        chooser = {}
+        for name in ("en-US", "pt-BR"):
+            lines = (SHELL / "l10n" / name / "nulavio" / "chooser.ftl").read_text(encoding="utf-8").splitlines()
+            chooser[name] = next(line for line in lines if line.startswith("nulavio-chooser-staging-mounted-inside ="))
+            self.assertTrue(any(line.startswith("nulavio-chooser-staging-mounted-inside-headline =") for line in lines))
+        english = (pages["en"], chooser["en-US"])
+        portuguese = (pages["pt_BR"], chooser["pt-BR"])
+        for text in english:
+            self.assertIn("Nothing was deleted.", text)
+            self.assertIn("a file system mounted at a folder inside it", text)
+            self.assertIn("Move nothing, the mount included, and see “An interrupted protection”", text)
+            for step in ("unmount", "try again", "move it away", "If no protection", "Nothing was changed"):
+                self.assertNotIn(step, text)
+        for text in portuguese:
+            self.assertIn("Nada foi apagado.", text)
+            self.assertIn("um sistema de arquivos montado em uma pasta dentro", text)
+            self.assertIn("Não mova nada, nem mesmo o sistema de arquivos montado, e veja “An interrupted protection”", text)
+            for step in ("desmonte", "tente de novo", "mova-o", "Se nenhuma proteção", "Nada foi alterado"):
+                self.assertNotIn(step, text)
+        for text in (*english, *portuguese):
+            self.assertIn(f"({guide})", text)
+        # The pages get the code alone: they name the folder by its name; the chooser names it as it is.
+        self.assertIn(".plaintext-migrating", pages["en"])
+        self.assertIn(".plaintext-migrating", pages["pt_BR"])
+        for name in ("en-US", "pt-BR"):
+            self.assertIn("{ $entry }", chooser[name])
+
+
 class AssistantForgetKeyringWordsTest(unittest.TestCase):
     """#1375: removing the assistant in Settings stops when the system keyring cannot confirm its key is gone (#1324,
     a refusal kept on purpose). The pane used to say only "Something went wrong. Nothing was changed.": the removal's
@@ -884,14 +975,17 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         # #1192: and a third, a folder there beside a profile folder that is a file, a link or another user's
         # ("profile-folder-refused"), whose words name that folder: its own words, the guide, and a new key refused
         # with it is refused before anything was made, as for the other two.
-        codes = ("staging-refused", "staging-unproven", "profile-folder-refused")
+        # #1493: and a fourth, a folder there with a file system mounted inside it ("staging-mounted-inside", the
+        # helper's "storage-failed" told apart by what it says beside it), whose words say to move nothing, the mount
+        # included: its own words, the guide, and a new key refused with it is refused before anything was made.
+        codes = ("staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside")
         for name in ("en", "pt_BR"):
             with self.subTest(locale=name):
                 messages = locale(name)
                 for code in codes:
                     self.assertIn(f"err_{code.replace('-', '_')}", messages)
         unlock = (SHELL / "vault" / "unlock.js").read_text(encoding="utf-8")
-        guided = '["staging-refused", "staging-unproven", "profile-folder-refused"]'
+        guided = '["staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside"]'
         self.assertIn(f"guide.hidden = !{guided}.includes(error?.message ?? error);", unlock)
         methods = (SHELL / "vault" / "methods.js").read_text(encoding="utf-8")
         start = methods.index("const REFUSED_BEFORE")
@@ -902,7 +996,8 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         chooser = (SHELL / "chooser" / "chooser.mjs").read_text(encoding="utf-8")
         ids = chooser[chooser.index("const IDS = [") :]
         self.assertIn('"profile-folder-refused-headline"', ids[: ids.index("];")])
-        # #1132: one set of the three, which each of the chooser's helper handlers shows the notice for
+        self.assertIn('"staging-mounted-inside-headline"', ids[: ids.index("];")])
+        # #1132: one set of the four (three before #1493), which each of the chooser's helper handlers shows the notice for
         # (tests/unit/test_profiles_launch.py runs them).
         self.assertIn(f"const STAGING = new Set({guided});", chooser)
         self.assertIn("STAGING.has(e?.code)", chooser)
@@ -2480,7 +2575,7 @@ class VaultUnlockRefusedAfterUnlockTest(unittest.TestCase):
     again, so the fields go, its Open button is there, and the recovery guide is offered for the staging path's codes.
     Run under Node on a stand-in document (tests/lib/vault_unlock_page_driver.mjs)."""
 
-    GUIDED = ("staging_refused", "staging_unproven", "profile_folder_refused", "phone_staging_unproven")
+    GUIDED = ("staging_refused", "staging_unproven", "profile_folder_refused", "staging_mounted_inside", "phone_staging_unproven")
 
     @classmethod
     def setUpClass(cls):
@@ -2491,6 +2586,7 @@ class VaultUnlockRefusedAfterUnlockTest(unittest.TestCase):
             ("staging_refused", "staging_refused"),
             ("staging_unproven", "staging_unproven"),
             ("profile_folder_refused", "profile_folder_refused"),
+            ("staging_mounted_inside", "staging_mounted_inside"),  # #1493: the guide offered for it too
             ("migrating", "migrating"),
             ("agent_window", "agent_window"),
             ("phone_staging_unproven", "staging_unproven"),
