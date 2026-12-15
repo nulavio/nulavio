@@ -4622,6 +4622,89 @@ class VaultFolderTest(StorageCase):
                         self.assertTrue(os.path.lexists(staging))
                         self.assertTrue(storage.Container(prof.path).vault_path.exists())
 
+    def test_a_refusal_at_p_keeps_its_own_words_beside_an_unsafe_staging_entry_or_a_finished_copy(self):
+        # #1517: _check_staging_mount(), which _staged() asks beside anything but a folder at P.plaintext-migrating and
+        # the settling asks beside a finished copy's marker, wrapped _protection_volume()'s refusal of what is at P as a
+        # failed look: "could not check whether profile 'x' is mounted (another file system ...)", a MountCheckFailed.
+        # The look did not fail: it read P and refused what it found. It keeps its own words and its type now, as the
+        # undo's own look does (#1003), and the settling, a lock request and the watcher still stop at it.
+        calls = {
+            "the settling itself": lambda prof: storage.recover_interrupted(prof.path),
+            "nulavio run, the chooser": lambda prof: profiles.is_encrypted(prof),
+            "a lock request": lambda prof: profiles.lock(prof),
+            "the watcher": lambda prof: profiles.autolock(prof, grace=0, poll=0.01),
+        }
+        twice = "the profile's volume is mounted at its folder more than once"
+        number = 0
+        for beside in ("a file at the staging path", "a finished copy's marker"):
+            for call_name, call in calls.items():
+                for mounts in ("alone", "a second volume over the volume"):
+                    number += 1
+                    prof, staging = self._interrupted_protection(f"words-{number}", key_file=True)
+                    root = storage.Container(prof.path).root
+                    if beside == "a file at the staging path":
+                        shutil.rmtree(staging)
+                        staging.write_text("a file a sync tool left")
+                    else:
+                        (root / storage.MIGRATED).write_text("")
+                    second = self._gocryptfs_row(prof, mount_id=b"41", parent=b"40")
+                    rows = {
+                        "alone": [self._sshfs_row(prof)],
+                        "a second volume over the volume": [self._gocryptfs_row(prof), second],
+                    }[mounts]
+                    with (
+                        self.subTest(call_name, beside=beside, mounts=mounts),
+                        self._mount_table(*rows) as fusermount,
+                    ):
+                        with self.assertRaises(storage.StorageError) as ctx:
+                            call(prof)
+                        self.assertEqual(ctx.exception.code, "storage-failed")
+                        self.assertNotIsInstance(ctx.exception, (storage.MountCheckFailed, storage.UnsafeStaging))
+                        words = twice if mounts == "a second volume over the volume" else "another file system"
+                        self.assertIn(words, str(ctx.exception))
+                        self.assertIn("the interrupted protection is not undone", str(ctx.exception))
+                        self.assertNotIn("could not check", str(ctx.exception))  # its own words, not a failed look
+                        self.assertEqual(fusermount, [])
+                        self.assertEqual(storage.mountinfo_lines(), rows)
+                        self.assertTrue(os.path.lexists(staging))
+                        self.assertTrue(storage.Container(prof.path).vault_path.exists())
+                        self.assertEqual((root / storage.MIGRATED).exists(), beside == "a finished copy's marker")
+
+    def test_a_failed_look_at_p_beside_a_finished_copy_is_still_a_failed_mount_check(self):
+        # #1517: what the finished copy's marker path wraps is still wrapped (mount_check_failed): a mount table that
+        # cannot be read at P (an OSError, which the watcher looks at again) and a link loop at P (UnresolvedFolder,
+        # which it stops at). Neither is taken for nothing at P: the marker and the staged copy stay as they are.
+        real_resolve = Path.resolve
+        for number, failure in enumerate(("an unreadable table", "a link loop at P")):
+            prof, staging = self._interrupted_protection(f"failed-look-{number}", key_file=True)
+            root = storage.Container(prof.path).root
+            (root / storage.MIGRATED).write_text("")
+
+            def unreadable(*, strict=False):
+                if strict:
+                    raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+                return []
+
+            def resolve(path, *args, _prof=prof, **kwargs):
+                if path == _prof.path:
+                    raise RuntimeError(f"Symlink loop from {str(path)!r}")
+                return real_resolve(path, *args, **kwargs)
+
+            with self.subTest(failure), self._mount_table() as fusermount, contextlib.ExitStack() as context:
+                if failure == "an unreadable table":  # the staging path's own look reads no mount there, P's fails
+                    context.enter_context(mock.patch.object(storage, "mounted_paths", return_value=set()))
+                    context.enter_context(mock.patch.object(storage, "mountinfo_lines", side_effect=unreadable))
+                else:
+                    context.enter_context(mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve))
+                with self.assertRaises(storage.MountCheckFailed) as ctx:
+                    storage.recover_interrupted(prof.path)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+                self.assertEqual(ctx.exception.os_error, failure == "an unreadable table")
+                self.assertEqual(fusermount, [])
+                self.assertEqual((staging / "bookmarks.txt").read_text(), MARKER)
+                self.assertTrue((root / storage.MIGRATED).exists())
+
     def test_a_mount_table_that_cannot_be_read_beside_anything_but_a_folder_at_the_staging_path_stops_a_lock(self):
         # #1068 review, round 2: the refusal of what is at P.plaintext-migrating read the mount table leniently, so a
         # read that failed once (ENOMEM) was taken for nothing at P, and the refusal stayed UnsafeStaging, which a lock

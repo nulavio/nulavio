@@ -231,8 +231,15 @@ def _staged(path: Path, staging: Path) -> bool:
 
 
 def _check_staging_mount(path: Path) -> None:
+    """_protection_volume()'s strict look at P, for _staged() and a finished copy's marker: a look that failed (a mount
+    table that cannot be read, a link loop at P) is mount_check_failed(); a refusal of what is at P keeps its own
+    words and its type (StorageError), as in _undo(): the look read P and refused what it found (#1517)."""
     try:
         _protection_volume(Container(path), strict=True)
+    except UnresolvedFolder as exc:  # P a link loop (#1109): a failed look
+        raise mount_check_failed(path.name, exc) from None
+    except StorageError:  # what is at P, refused: its own words (a StorageError is a RuntimeError)
+        raise
     except (OSError, RuntimeError) as exc:
         raise mount_check_failed(path.name, exc) from None
 
