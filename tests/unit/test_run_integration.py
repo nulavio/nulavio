@@ -60,7 +60,7 @@ class ContainerMountTest(unittest.TestCase):
 
     def test_clean_paths_are_mounted_as_before(self):
         with tempfile.TemporaryDirectory() as directory:
-            tmp = Path(directory)
+            tmp = Path(directory).resolve()  # the runner mounts resolved paths: a TMPDIR behind a link is fine
             script, install, log, env = self.scaffold(tmp)
             artifacts, asan = tmp / "artifacts", tmp / "asan"
             env |= {"NULAVIO_TEST_ARTIFACTS": str(artifacts), "NULAVIO_ASAN_LOG_DIR": str(asan)}

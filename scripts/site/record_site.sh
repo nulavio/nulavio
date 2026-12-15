@@ -9,7 +9,7 @@
 # 1. capture: tests/integration/record_site_scenes.py in the release test container
 #    (ci/containers/fedora-release-itest.Containerfile, through scripts/release/run_integration.sh),
 #    frames and timelines into <work>/recordings/;
-# 2. compose: scripts/site/record_site.py compose on this host (Pillow and ffmpeg; no engine), which
+# 2. compose: scripts/site/record_site.py compose on this host (Pillow, ffmpeg and ffprobe; no engine), which
 #    replaces the output directory with the whole set, or leaves it as it was.
 # The capture runs the engine: on a machine whose test slot is shared, queue it as an integration module
 # instead, and run step 2 by hand on the artifacts directory.
