@@ -26,6 +26,7 @@ from .storage import (
     MOUNTED_INSIDE,
     REKEY,
     Container,
+    MountedInProfile,
     StorageError,
     UnsafeStaging,
     encrypt_existing,
@@ -201,6 +202,19 @@ MOUNTED_INSIDE_WORDS = (
 )
 
 
+# A plain profile not protected because a file system is mounted at a folder inside it (storage.MountedInProfile, #991):
+# "storage-failed", whose own words ("encrypted storage could not be opened or checked") are about storage a plain profile
+# does not have yet and named neither the cause nor the folder (#991 review). These name the mount point. The step is
+# safe here, unlike for a staged folder (MOUNTED_INSIDE_WORDS): the refusal comes before anything is moved, so the
+# profile is plain and in place, and once that file system is unmounted a protection copies only the profile's own
+# files. "Nothing in it was moved or deleted", never "nothing was changed": check_root() may have made a P.vault 0700.
+MOUNTED_IN_PROFILE_WORDS = (
+    "the profile was not protected: a file system is mounted at {mount}, a folder inside the profile's folder, and a "
+    "protection neither copies that file system's files nor deletes them through it. Nothing in the profile's folder "
+    "was moved or deleted. To protect it, unmount {mount} first, then try again"
+)
+
+
 def names_entry(exc: Exception) -> bool:
     """Whether a refusal is said with the entry at P.plaintext-migrating (staging_refused()): the staging codes, and a
     file system mounted inside that folder (storage-failed, #991)."""
@@ -228,9 +242,12 @@ def _as_text(path: str) -> str:
 
 def refusal(exc: VaultError | StorageError, fallback: str) -> str:
     """The words for a refused command: its MESSAGES entry, or `fallback` for a code with none; an entry refused at
-    P.plaintext-migrating names that entry and what it is, so that the person knows what to move away (#1069)."""
+    P.plaintext-migrating names that entry and what it is, so that the person knows what to move away (#1069), and a
+    protection refused for a file system mounted inside the profile names that mount point (#991 review)."""
     if names_entry(exc):
         return staging_refused(exc.entry, exc.what, exc.code)
+    if isinstance(exc, MountedInProfile):  # names the mount point (#991 review)
+        return MOUNTED_IN_PROFILE_WORDS.format(mount=_pasted(exc.mount))
     return MESSAGES.get(exc.code, fallback)
 
 
