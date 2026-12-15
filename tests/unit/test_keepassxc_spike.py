@@ -39,12 +39,25 @@ def instant_wait(predicate, timeout=0.0, interval=0.0):
 @contextlib.contextmanager
 def on_a_clock(clock=None):
     """The waits on a clock that only their pauses move: confirm() waits on its own clock since round 1 of #1044, so
-    without it a dialog that does not close takes `CONFIRM_WAIT` of real time."""
+    without it a dialog that does not close takes `CONFIRM_WAIT` of real time.
+
+    The clock is the calling thread's only (#1524): `spike.time` is the process's `time` module, and any other thread
+    that pauses or reads the time meanwhile (one left running by an earlier test, on a loaded machine) gets the real
+    functions. Shared, such a pause moved this clock, and a wait that had not reached its last second was over: a
+    dialog that closes in that second was "outcome unknown"."""
     clock = clock if clock is not None else [0.0]
-    with (
-        mock.patch.object(spike.time, "monotonic", lambda: clock[0]),
-        mock.patch.object(spike.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)),
-    ):
+    owner, monotonic, sleep = threading.get_ident(), time.monotonic, time.sleep
+
+    def fake_monotonic():
+        return clock[0] if threading.get_ident() == owner else monotonic()
+
+    def fake_sleep(seconds):
+        if threading.get_ident() != owner:
+            return sleep(seconds)
+        clock[0] += seconds
+        return None
+
+    with mock.patch.object(spike.time, "monotonic", fake_monotonic), mock.patch.object(spike.time, "sleep", fake_sleep):
         yield clock
 
 
@@ -1784,6 +1797,21 @@ class Pr1044RoundOneTest(unittest.TestCase):
         for key in ("keepassxc_windows_seen", "dialog_actions", "watcher_running_at_teardown"):
             self.assertIn(key, report)
         self.assertEqual(FakeProcess.stopped, ["keepassxc", "Xvfb"])
+
+
+class Issue1524Test(unittest.TestCase):
+    """A one-off "outcome unknown" in a loaded full unit run: another thread's pause moved the test's fake clock."""
+
+    def test_another_thread_neither_moves_nor_reads_the_fake_clock(self):
+        read, before = [], time.monotonic()
+        with on_a_clock() as clock:
+            other = threading.Thread(target=lambda: (spike.time.sleep(0.01), read.append(spike.time.monotonic())))
+            other.start()
+            other.join(5)
+            self.assertEqual(clock[0], 0.0)  # on 0ff5692a the other thread's pause moved it to 0.01
+            self.assertGreaterEqual(read[0], before + 0.01)  # the real clock, after a real pause
+            spike.time.sleep(0.5)
+            self.assertEqual((clock[0], spike.time.monotonic()), (0.5, 0.5))  # the test's own thread moves and reads it
 
 
 class Pr1044RoundTwoTest(unittest.TestCase):
