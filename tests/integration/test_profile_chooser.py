@@ -952,18 +952,25 @@ class ProfileChooserTest(unittest.TestCase):
         sub = staging / "sub"
         marker = "the mount's own file"
 
+        def stop() -> None:
+            # A failure below must not leave an engine on P: asked to stop, then killed if it did not, as test_02f does.
+            for sig, wait in ((signal.SIGTERM, 30), (signal.SIGKILL, 10)):
+                self.signal_instances(path, sig)
+                if harness.wait_until(lambda: not self.instances(path), timeout=wait):
+                    return
+
         def unmount() -> None:
             # Nothing stays mounted, whatever failed: the folder inside the staged one, or inside P had it been moved
-            # back there with the mount (an undo that went past it). Detached lazily, as the unit tests' clean-up does.
+            # back there with the mount (an undo that went past it). Detached lazily, as the unit tests' clean-up does,
+            # and never under an engine still on P: one that outlived the kill leaves the mounts to the session's
+            # clean-up, which stops its processes before it unmounts (#1038).
             for root in (staging, path):
+                if self.instances(path):
+                    return
                 unmount_under(Path(os.path.realpath(root)), storage.mounted_paths())
 
-        def stop() -> None:
-            if self.instances(path):
-                self.stop_instance(path)
-
         self.addCleanup(unmount)
-        self.addCleanup(stop)  # run first (last in, first out): never unmounted under an engine
+        self.addCleanup(stop)  # run first (last in, first out); an error in it does not skip the unmount
 
         for name in files:
             (path / name).write_text(f"kept {name}")
@@ -992,7 +999,14 @@ class ProfileChooserTest(unittest.TestCase):
 
         self.open_chooser()
         try:
-            self.call("card(args[0]).click(); return true;", profile_id)
+            # The card's click goes to the chooser's launchProfile (its LaunchProfile event), which does not hand back
+            # what it decided: the launch it starts is kept on the window, to be awaited once the notice is closed.
+            self.call(
+                "const s = S(); const launch = s.launchProfile;"
+                "s.launchProfile = (...a) => (W().nulavioLaunch = launch.apply(s, a));"
+                "card(args[0]).click(); return true;",
+                profile_id,
+            )
             self.assertTrue(harness.wait_until(lambda: (self.dialog() or {}).get("open"), timeout=30), "nothing was said")
             notice = self.dialog()
             said = self.call(
@@ -1010,7 +1024,12 @@ class ProfileChooserTest(unittest.TestCase):
             self.shoot("10-staging-mounted-inside")
             self.call("D().getElementById('nulavio-unlock-cancel').click(); return true;")
             self.assertTrue(harness.wait_until(lambda: self.dialog() is None, timeout=5))
-            time.sleep(2)
+            # The launch is over: a launch that went on starts the engine (synchronously) and then closes the chooser.
+            ended = (
+                "const w = W(); if (!w.nulavioLaunch) return 'not asked';"
+                "await w.nulavioLaunch; return w.closed ? 'closed' : 'kept';"
+            )
+            self.assertEqual(self.call(ended), "kept", "the launch went on")
             self.assertEqual(self.instances(path), [], "started beside the staged folder")
             # Kept as it was: the staged files, the mount and its file; no P and no key file made.
             self.assertTrue(staging.is_dir())
