@@ -12,8 +12,8 @@ symlink in a hidden folder, which also keeps the desktop's settings (#722).
 The profile chooser's check of a protected profile's folder (#1495: a handle on it through js-ctypes, its mount read
 from /proc/self/fdinfo) cannot run here as test_profile_chooser.py runs it (#1514): `nulavio run --confined` starts a
 launcher profile with `--profile`, which is not in the engine's profile group, so the Shell does not open the chooser
-there (NulavioProfiles.availability: "unregistered", err_unregistered says profiles are not available in a window started
-with --profile); the group's profiles are started by the engine, never confined
+there (NulavioProfiles.availability: "unregistered", whose words, err_unregistered, are "Switching profiles is not
+available in a window started with --profile."); the group's profiles are started by the engine, never confined
 (docs/security/phase5-spikes.md); and inside, only the profile and Downloads are put back (confine.wrap), so `P.vault`,
 the other profiles' folders and the Vault's helper are not there, and the chooser would read any folder it could see
 as a plain profile, before it takes a handle. What test_05 checks instead is the part confinement could change: the

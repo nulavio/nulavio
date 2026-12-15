@@ -291,6 +291,14 @@ class ProfileChooserTest(unittest.TestCase):
         }
         # Its card has no lock, and chosen it starts as it is: no unlock step, no notice. A profile whose folder could
         # not be checked has no lock on its card either (lockStates), but choosing it shows a notice and starts nothing.
+        # Reading a mismatch (#1514 review): "lock", "described as locked" or "dialog" off is the chooser's own check
+        # (chooser.mjs, lockState and mounted). A lock on its card: no row of the mount table matched the folder's path,
+        # so it read as locked; the dialog is then the "unread" notice when the Vault's tools see it unlocked, the unlock
+        # step when they do not either. No lock and the "unread" headline: the check threw (the handle, its mount in
+        # /proc/self/fdinfo or the mount table). Those three as expected and only "started" false: the chooser handed the
+        # launch over (its own hold is skipped outside the start-up chooser), so the Shell's launch check, its hold
+        # before the start (NulavioProfiles' #launchChecked, holdForStart, sendOrStart) or the engine's start refused or
+        # failed; the Shell says why in a bar of a browser window, not in the chooser's dialog.
         self.assertEqual(seen, {"lock": None, "described as locked": False, "dialog": None, "started": True})
         self.assertTrue(harness.wait_until(lambda: self.call("return !W();"), timeout=10), "the chooser stayed open")
         self.assertTrue(
