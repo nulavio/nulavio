@@ -9,7 +9,7 @@
 # 1. capture: tests/integration/record_site_scenes.py in the release test container
 #    (ci/containers/fedora-release-itest.Containerfile, through scripts/release/run_integration.sh),
 #    frames and timelines into <work>/recordings/;
-# 2. compose: scripts/site/record_site.py compose on this host (Pillow and ffmpeg; no engine), which
+# 2. compose: scripts/site/record_site.py compose on this host (Pillow, ffmpeg and ffprobe; no engine), which
 #    replaces the output directory with the whole set, or leaves it as it was.
 # The capture runs the engine: on a machine whose test slot is shared, queue it as an integration module
 # instead, and run step 2 by hand on the artifacts directory.
@@ -23,6 +23,15 @@ unset CDPATH
 install=$(realpath -- "$1")
 repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 cache=${XDG_CACHE_HOME:-$HOME/.cache}
+# The integration runner mounts the checkout, the install directory and the work directory (made in the cache
+# directory, mounted by its resolved path) with `podman run -v src:dst`, which splits at ':'. A path with one would be
+# refused by podman or read as another field: refused here, before anything is made.
+for path in "$repo" "$install" "$(realpath -m -- "$cache")"; do
+    if [[ $path == *:* ]]; then
+        printf "record_site: %q has a ':', which podman's -v cannot mount; use a path without one\n" "$path" >&2
+        exit 2
+    fi
+done
 mkdir -p -- "$cache"
 work=$(mktemp -d -- "$cache/nulavio-record.XXXXXX")
 step=capture

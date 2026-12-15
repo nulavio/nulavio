@@ -37,7 +37,7 @@ def instant_wait(predicate, timeout=0.0, interval=0.0):
 
 
 @contextlib.contextmanager
-def on_a_clock(clock=None, monotonic=None, sleep=None):
+def on_a_clock(clock=None, monotonic=None, sleep=None, run=None):
     """The waits on a clock that only their pauses move: confirm() waits on its own clock since round 1 of #1044, so
     without it a dialog that does not close takes `CONFIRM_WAIT` of real time.
 
@@ -47,7 +47,11 @@ def on_a_clock(clock=None, monotonic=None, sleep=None):
     dialog that closes in that second was "outcome unknown".
 
     `monotonic` and `sleep`, when given, stand for reading `clock` and for moving it by the pause, for a test whose
-    reads move its clock or whose pauses oversleep; they are the calling thread's only as well."""
+    reads move its clock or whose pauses oversleep; they are the calling thread's only as well.
+
+    `run`, when given, stands for `spike.run` in the calling thread only (#1536): another thread's command (a watcher
+    left running by an earlier test) runs nothing and fails as an xdotool that cannot start, an OSError, which query()
+    and confirm() take as such. It neither moves this test's clock nor counts as one of its looks."""
     clock = clock if clock is not None else [0.0]
     own_monotonic = monotonic or (lambda: clock[0])
     own_sleep = sleep or (lambda seconds: clock.__setitem__(0, clock[0] + seconds))
@@ -62,7 +66,16 @@ def on_a_clock(clock=None, monotonic=None, sleep=None):
         own_sleep(seconds)
         return None
 
-    with mock.patch.object(spike.time, "monotonic", fake_monotonic), mock.patch.object(spike.time, "sleep", fake_sleep):
+    def own_run(cmd, *args, **kwargs):
+        if threading.get_ident() != owner:
+            raise OSError(f"{' '.join(cmd[:2])}: not the thread of the test this fake is for")
+        return run(cmd, *args, **kwargs)
+
+    with (
+        mock.patch.object(spike.time, "monotonic", fake_monotonic),
+        mock.patch.object(spike.time, "sleep", fake_sleep),
+        mock.patch.object(spike, "run", own_run) if run is not None else contextlib.nullcontext(),
+    ):
         yield clock
 
 
@@ -80,7 +93,31 @@ def polling_wait(predicate, timeout=0.0, interval=0.0):
     return predicate()
 
 
-class ConnectUntilDialogTest(unittest.TestCase):
+class ThreadCheckedTest(unittest.TestCase):
+    """A test of this module that fails when a thread it started still runs at its end (#1536).
+
+    Its fakes of `spike.run` and of `spike.time` are the process's: a `DialogWatcher` left running after a bounded wait
+    ran out (a loaded machine) would be answered by a later test's fakes, unseen. The test that started it fails
+    instead, after its own cleanups, and a leftover watcher is told to stop. The threads are read from
+    `threading.enumerate()`, not `is_alive()`, which some tests replace."""
+
+    def setUp(self):
+        super().setUp()
+        before = set(threading.enumerate())
+        self.addCleanup(self.assert_no_thread_left, before)
+
+    def assert_no_thread_left(self, before):
+        left = [thread for thread in threading.enumerate() if thread not in before]
+        for thread in left:
+            if isinstance(thread, REAL_WATCHER):
+                thread.stop.set()
+        self.assertEqual(left, [], "threads this test started still run at its end")
+
+
+REAL_WATCHER = spike.DialogWatcher  # some tests patch spike.DialogWatcher
+
+
+class ConnectUntilDialogTest(ThreadCheckedTest):
     def run_flow(self, dialog_after_press: int | None, popups=None, attempts: int = 4, answered_before: int = 0):
         """Dialog opens on the Nth press of Connect (None: never); `answered_before` dialogs were answered earlier."""
         presses = []
@@ -126,7 +163,7 @@ class ConnectUntilDialogTest(unittest.TestCase):
         self.assertEqual((result["answered"], result["attempts"], presses), (False, 3, 3))
 
 
-class SettlePopupTest(unittest.TestCase):
+class SettlePopupTest(ThreadCheckedTest):
     def settle(self, states, max_reloads=4):
         states = list(states)
         log = []
@@ -153,7 +190,7 @@ class SettlePopupTest(unittest.TestCase):
         self.assertEqual((result["reloads"], log), (0, []))
 
 
-class WatcherTest(unittest.TestCase):
+class WatcherTest(ThreadCheckedTest):
     def test_dialog_renamed_after_opening_is_still_answered(self):
         watcher = spike.DialogWatcher({})
         calls = []
@@ -205,10 +242,7 @@ class WatcherTest(unittest.TestCase):
             return {"7": "KeePassXC - Association"}
 
         watcher.query = windows
-        with (
-            mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)),
-            on_a_clock(),
-        ):
+        with on_a_clock(run=lambda cmd, **kw: xdotool_done(cmd)):
             watcher.run()
         self.assertEqual(watcher.actions, ["association dialog 'KeePassXC - Association': named key and confirmed, stayed open"])
         self.assertTrue(any("still open" in line for line in watcher.timeline), watcher.timeline)
@@ -241,7 +275,7 @@ class WatcherTest(unittest.TestCase):
         )
 
 
-class WaitUntilStoredTest(unittest.TestCase):
+class WaitUntilStoredTest(ThreadCheckedTest):
     def wait(self, reads):
         reads = list(reads)
 
@@ -264,12 +298,12 @@ class WaitUntilStoredTest(unittest.TestCase):
         self.assertEqual(result, {"stored": False, "keys": ["laptop"]})
 
 
-class ScreenshotTest(unittest.TestCase):
+class ScreenshotTest(ThreadCheckedTest):
     def test_no_display_gives_no_picture(self):
         self.assertIsNone(spike.x_screenshot(":815-no-such-display"))
 
 
-class RoundOneReviewTest(unittest.TestCase):
+class RoundOneReviewTest(ThreadCheckedTest):
     """The findings of the first review of #1012: each test fails on its head d54a0508."""
 
     def test_a_dialog_counts_as_taken_while_it_is_being_confirmed(self):
@@ -415,8 +449,10 @@ class RoundOneReviewTest(unittest.TestCase):
         watcher.confirm = confirm
         watcher.start()
         self.assertTrue(spike.harness.wait_until(lambda: watcher.dialogs_taken() == 1, timeout=5, interval=0.05))
-        threading.Timer(0.3, release.set).start()
+        timer = threading.Timer(0.3, release.set)
+        timer.start()
         report = spike.stop_watcher(watcher)
+        timer.join(5)  # it ends once it has released the dialog
         self.assertFalse(watcher.is_alive())
         self.assertEqual(len(report["dialog_actions"]), 1)
 
@@ -430,10 +466,7 @@ class RoundOneReviewTest(unittest.TestCase):
         with mock.patch.object(spike, "run", xdotool("")):
             self.assertEqual(watcher.query(), {})  # a search that finds nothing
         watcher.query = lambda timeout=60, titles=True: None
-        with (
-            mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)),
-            on_a_clock(),
-        ):
+        with on_a_clock(run=lambda cmd, **kw: xdotool_done(cmd)):
             self.assertEqual(watcher.confirm("7", ["Return"]), "outcome unknown")
         self.assertIn("could not be asked", watcher.timeline[-1])
 
@@ -548,7 +581,7 @@ def started_then_failing(cleanup=None):
     ]
 
 
-class RoundTwoReviewTest(unittest.TestCase):
+class RoundTwoReviewTest(ThreadCheckedTest):
     """The findings of the second review of #1012: each test fails on its head a8fa9d23."""
 
     run_main = RoundOneReviewTest.run_main
@@ -699,11 +732,11 @@ class RoundTwoReviewTest(unittest.TestCase):
         watcher = spike.DialogWatcher({})
         looks = iter([{"7": "KeePassXC - Association"}, {}])  # the wait's last poll, then the look after it
         watcher.query = lambda timeout=60, titles=True: next(looks)
-        with mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)), on_a_clock():
+        with on_a_clock(run=lambda cmd, **kw: xdotool_done(cmd)):
             self.assertEqual(watcher.confirm("7", ["Return"]), "closed")
 
 
-class RoundFourTest(unittest.TestCase):
+class RoundFourTest(ThreadCheckedTest):
     """CI run 46302163779: "not configured" after the key was stored. The report says which part of the extension's
     own status test failed (#815)."""
 
@@ -816,7 +849,7 @@ class RoundFourTest(unittest.TestCase):
                 self.assertEqual(spike.diagnostics(work, work)["saved_browser_keys"], said)
 
 
-class ReconnectLoopTest(unittest.TestCase):
+class ReconnectLoopTest(ThreadCheckedTest):
     """main()'s loop after the association sends the Reload button's reconnect in the lost-port state only, at most 4
     times and none after the 60 s deadline (#815). The whole step runs with fakes; it stops at the login page."""
 
@@ -991,7 +1024,7 @@ class ReconnectLoopTest(unittest.TestCase):
                 self.assertEqual(report["steps"]["reconnects_after_association"], 0)
 
 
-class ConnectLoopClaimsTest(unittest.TestCase):
+class ConnectLoopClaimsTest(ThreadCheckedTest):
     """#1015, points 1 and 2: once the watcher has taken a dialog, the Connect loop presses neither Connect nor Reload
     and opens no popup again. The watcher takes a dialog under the lock the loop holds while it looks at the count and
     acts, so a dialog is taken either before a look (which then sees it) or after the action, never in between."""
@@ -1145,7 +1178,7 @@ class ConnectLoopClaimsTest(unittest.TestCase):
         self.assertEqual((state["text"], state["buttons"]), ("", []))
 
 
-class ReportRobustnessTest(unittest.TestCase):
+class ReportRobustnessTest(ThreadCheckedTest):
     """#1015, points 3 to 5: each of these ways out leaves a report with the reason."""
 
     run_main = RoundOneReviewTest.run_main
@@ -1209,7 +1242,7 @@ class ReportRobustnessTest(unittest.TestCase):
         self.assertEqual(report["steps"]["popup_reloads"], 0)
 
 
-class WatcherRobustnessTest(unittest.TestCase):
+class WatcherRobustnessTest(ThreadCheckedTest):
     """#1015, points 6 and 7: a watcher told to stop takes no dialog more, and an xdotool command that times out does
     not end it unnoted."""
 
@@ -1283,7 +1316,7 @@ class WatcherRobustnessTest(unittest.TestCase):
         self.assertIn("watcher ended: TimeoutExpired", watcher.timeline[-1])
 
 
-class AfterAssociationTest(unittest.TestCase):
+class AfterAssociationTest(ThreadCheckedTest):
     """#1015, points 10 to 13: the loop after the association."""
 
     run_main = RoundOneReviewTest.run_main
@@ -1330,7 +1363,7 @@ class AfterAssociationTest(unittest.TestCase):
         self.assertIn("diagnostics_at_failure", report)
 
 
-class Pr1030RoundOneTest(unittest.TestCase):
+class Pr1030RoundOneTest(ThreadCheckedTest):
     """OpenCodeReview's round 1 on #1030: each test fails on its head 6635bc24."""
 
     run_main = RoundOneReviewTest.run_main
@@ -1368,7 +1401,7 @@ class Pr1030RoundOneTest(unittest.TestCase):
         self.assertEqual(report["steps"]["reconnects_after_association"], 1)
 
 
-class Pr1030RoundTwoTest(unittest.TestCase):
+class Pr1030RoundTwoTest(ThreadCheckedTest):
     """OpenCodeReview's round 2 on #1030 (and CodeRabbit's open threads): each test fails on its head a701358c."""
 
     run_main = RoundOneReviewTest.run_main
@@ -1507,7 +1540,7 @@ class Pr1030RoundTwoTest(unittest.TestCase):
         self.assertEqual(report["steps"]["popup_reloads_after_association"], 1)
 
 
-class Pr1030RoundThreeTest(unittest.TestCase):
+class Pr1030RoundThreeTest(ThreadCheckedTest):
     """OpenCodeReview's round 3 on #1030: fails on its head ad429c41."""
 
     run_main = RoundOneReviewTest.run_main
@@ -1535,7 +1568,7 @@ class Pr1030RoundThreeTest(unittest.TestCase):
         self.assertIn("boom", json.loads(self.printed.getvalue())["error"])
 
 
-class Issue1034Test(unittest.TestCase):
+class Issue1034Test(ThreadCheckedTest):
     """The robustness points of #1034 (left by round 1 to 3 of #1030): each test fails on main (361a2d5a)."""
 
     run_main = RoundOneReviewTest.run_main
@@ -1578,7 +1611,7 @@ class Issue1034Test(unittest.TestCase):
             raise subprocess.TimeoutExpired(cmd, timeout)
 
         # confirm() waits on its own clock since round 1 of #1044, and its pauses move this one.
-        with mock.patch.object(spike, "run", run), on_a_clock(clock):
+        with on_a_clock(clock, run=run):
             self.assertEqual(watcher.confirm("7", [spike.KEY_NAME, "Return"]), "outcome unknown")
         self.assertLessEqual(clock[0], spike.CONFIRM_WAIT)
         # The first look ends when the last part of the wait starts, and a look in that part has what is left after
@@ -1721,7 +1754,7 @@ class Issue1034Test(unittest.TestCase):
             self.assertEqual([path for path in made if Path(path).exists()], [])
 
 
-class Pr1044RoundOneTest(unittest.TestCase):
+class Pr1044RoundOneTest(ThreadCheckedTest):
     """OpenCodeReview's round 1 on #1044: each test fails on its head 4ab17cbe."""
 
     run_main = RoundOneReviewTest.run_main
@@ -1740,7 +1773,7 @@ class Pr1044RoundOneTest(unittest.TestCase):
             shown = cmd[1] != "search" or closes_at is None or clock[0] < closes_at
             return subprocess.CompletedProcess(cmd, 0, stdout="7" if shown else "", stderr="")
 
-        with mock.patch.object(spike, "run", run), on_a_clock(clock):
+        with on_a_clock(clock, run=run):
             outcome = watcher.confirm("7", ["Return"])  # two commands of `step` before the keys are done
         return outcome, looks, clock[0] - 2 * step, watcher
 
@@ -1767,7 +1800,7 @@ class Pr1044RoundOneTest(unittest.TestCase):
         watcher = spike.DialogWatcher({})
         clock, answers = [0.0], iter([{"7": "KeePassXC - Association"}])
         watcher.query = lambda timeout=60, titles=True: next(answers, None)
-        with mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)), on_a_clock(clock):
+        with on_a_clock(clock, run=lambda cmd, **kw: xdotool_done(cmd)):
             self.assertEqual(watcher.confirm("7", ["Return"]), "outcome unknown")
         self.assertLessEqual(clock[0], spike.CONFIRM_WAIT)
 
@@ -1804,7 +1837,7 @@ class Pr1044RoundOneTest(unittest.TestCase):
         self.assertEqual(FakeProcess.stopped, ["keepassxc", "Xvfb"])
 
 
-class Issue1524Test(unittest.TestCase):
+class Issue1524Test(ThreadCheckedTest):
     """A one-off "outcome unknown" in a loaded full unit run: another thread's pause moved the test's fake clock."""
 
     def test_another_thread_neither_moves_nor_reads_the_fake_clock(self):
@@ -1833,7 +1866,64 @@ class Issue1524Test(unittest.TestCase):
             self.assertEqual((spike.time.monotonic(), own, clock[0]), (7.0, [0.5, "read"], 0.0))
 
 
-class Pr1044RoundTwoTest(unittest.TestCase):
+class Issue1536Test(ThreadCheckedTest):
+    """A watcher a test starts could outlive it unseen and be answered by a later test's fake `run` (#1536)."""
+
+    def watcher_test(self, ends):
+        """Runs a test that starts a watcher, which takes a dialog and confirms it until `release` is set; with `ends`
+        the test stops it before it ends. Returns the test's result and the watcher, released and joined here."""
+        watcher, release = spike.DialogWatcher({}), threading.Event()
+        rounds = iter([{"7": "KeePassXC - New key association request"}])
+        watcher.query = lambda timeout=60, titles=True: next(rounds, {})
+        watcher.confirm = lambda wid, keys: "closed" if release.wait(5) else "stayed open"
+
+        class Inner(ThreadCheckedTest):
+            def test_a_watcher(inner):
+                watcher.start()
+                inner.assertTrue(spike.harness.wait_until(lambda: watcher.dialogs_taken() == 1, timeout=5, interval=0.05))
+                if ends:
+                    release.set()
+                    spike.stop_watcher(watcher)
+
+        result = unittest.TestResult()
+        try:
+            Inner("test_a_watcher").run(result)
+        finally:
+            release.set()
+            watcher.join(5)  # this test is checked too
+        return result, watcher
+
+    def test_a_watcher_that_outlives_its_test_fails_that_test(self):
+        result, watcher = self.watcher_test(ends=False)
+        self.assertEqual((result.testsRun, result.errors, len(result.failures)), (1, [], 1))
+        self.assertIn("threads this test started still run at its end", result.failures[0][1])
+        self.assertIn("DialogWatcher", result.failures[0][1])
+        self.assertTrue(watcher.stop.is_set())  # told to stop by the check: it takes no dialog more
+        # A watcher stopped before its test ends passes.
+        result, _ = self.watcher_test(ends=True)
+        self.assertEqual((result.testsRun, result.errors, result.failures), (1, [], []))
+
+    def test_the_fake_run_answers_the_test_own_thread_only(self):
+        # On 51ecf20e on_a_clock() had no `run`: the tests patched spike.run for every thread, and a watcher left by an
+        # earlier test had its search answered by the fake, which counted it as one of the test's looks.
+        searches, answers = [], []
+
+        def run(cmd, **kw):
+            searches.append(cmd[1])
+            return subprocess.CompletedProcess(cmd, 0, stdout="7", stderr="")
+
+        leftover = spike.DialogWatcher({})
+        with on_a_clock(run=run) as clock:
+            other = threading.Thread(target=lambda: answers.append(leftover.query(timeout=1)))
+            other.start()
+            other.join(5)
+            self.assertEqual((searches, answers, clock[0]), ([], [None], 0.0))  # nothing ran, a display not asked
+            self.assertIn("could not be asked: xdotool search: OSError", leftover.timeline[-1])
+            self.assertEqual(spike.DialogWatcher({}).query(timeout=1, titles=False), {"7": ""})  # the test's own thread
+        self.assertEqual(searches, ["search"])
+
+
+class Pr1044RoundTwoTest(ThreadCheckedTest):
     """The independent check of round 1 on #1044: a pause that sleeps longer than it asked."""
 
     def test_a_pause_that_oversleeps_starts_no_look_with_less_than_the_shortest_time(self):
@@ -1851,7 +1941,7 @@ class Pr1044RoundTwoTest(unittest.TestCase):
             clock[0] += 0.02
             return subprocess.CompletedProcess(cmd, 0, stdout="7", stderr="")
 
-        with mock.patch.object(spike, "run", run), on_a_clock(clock, sleep=lambda s: clock.__setitem__(0, clock[0] + s + 0.2)):
+        with on_a_clock(clock, sleep=lambda s: clock.__setitem__(0, clock[0] + s + 0.2), run=run):
             outcome = watcher.confirm("7", ["Return"])
         self.assertEqual(outcome, "stayed open")
         self.assertGreaterEqual(min(looks), spike.SHORTEST_LOOK)
@@ -1859,7 +1949,7 @@ class Pr1044RoundTwoTest(unittest.TestCase):
         self.assertLessEqual(clock[0] - 0.04, spike.CONFIRM_WAIT + 0.2)  # only the last pause's oversleep is past it
 
 
-class Pr1044RoundThreeTest(unittest.TestCase):
+class Pr1044RoundThreeTest(ThreadCheckedTest):
     """OpenCodeReview's second review on #1044 (round 3 here): each test fails on its head 46ab155f."""
 
     run_main = RoundOneReviewTest.run_main
@@ -1899,7 +1989,7 @@ class Pr1044RoundThreeTest(unittest.TestCase):
             return {"7": "KeePassXC - Association"}
 
         watcher.query = query
-        with mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)), on_a_clock(clock):
+        with on_a_clock(clock, run=lambda cmd, **kw: xdotool_done(cmd)):
             self.assertEqual(watcher.confirm("7", ["Return"]), "stayed open")
         self.assertLessEqual(clock[0], spike.CONFIRM_WAIT)
         self.assertLess(len(looks), 60)
@@ -1926,7 +2016,7 @@ class Pr1044RoundThreeTest(unittest.TestCase):
                 keys.append(clock[0])
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-        with mock.patch.object(spike, "run", run), on_a_clock(clock):
+        with on_a_clock(clock, run=run):
             self.assertEqual(watcher.confirm("7", ["Return"]), "closed")
         self.assertAlmostEqual(starts[1], spike.CONFIRM_WAIT - spike.LAST_LOOK)
         self.assertLessEqual(clock[0] - keys[0], spike.CONFIRM_WAIT)
@@ -2001,7 +2091,7 @@ class Pr1044RoundThreeTest(unittest.TestCase):
         self.assertIn("boom", printed["error"])
 
 
-class Pr1044RoundFourTest(unittest.TestCase):
+class Pr1044RoundFourTest(ThreadCheckedTest):
     """OpenCodeReview's third review on #1044 (round 4 here): each test fails on its head b2509601."""
 
     def test_a_search_that_saw_the_dialog_gone_is_not_lost_to_a_slow_title_lookup(self):
@@ -2027,11 +2117,11 @@ class Pr1044RoundFourTest(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, stdout="KeePassXC", stderr="")
             return xdotool_done(cmd)
 
-        with mock.patch.object(spike, "run", run), on_a_clock(clock):
+        with on_a_clock(clock, run=run):
             self.assertEqual(watcher.confirm("7", ["Return"]), "closed")
         self.assertLessEqual(clock[0], spike.CONFIRM_WAIT)
         # The watcher's own looks still read the titles.
-        with mock.patch.object(spike, "run", run), on_a_clock(clock):
+        with on_a_clock(clock, run=run):
             self.assertEqual(watcher.query(), {"9": "KeePassXC"})
 
     def test_a_look_started_before_the_last_second_does_not_say_stayed_open(self):
@@ -2055,13 +2145,13 @@ class Pr1044RoundFourTest(unittest.TestCase):
             return None
 
         watcher.query = query
-        with mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)), on_a_clock(clock, monotonic=monotonic):
+        with on_a_clock(clock, monotonic=monotonic, run=lambda cmd, **kw: xdotool_done(cmd)):
             self.assertEqual(watcher.confirm("7", ["Return"]), "outcome unknown")
         self.assertGreater(len(looks), 1)
         self.assertLessEqual(clock[0], spike.CONFIRM_WAIT)
 
 
-class Issue1065Test(unittest.TestCase):
+class Issue1065Test(ThreadCheckedTest):
     """#1065: an interrupted write of report.json never leaves one that does not parse. The interruption tests fail on
     main 055cfd4f, where report.json was written in place with Path.write_text; the last two guard what that write
     already did (the file's mode, a report path that is a folder). The files are read when main() prints the report:
@@ -2242,7 +2332,7 @@ class Issue1065Test(unittest.TestCase):
         self.assertEqual(seen["left"], [])
 
 
-class Pr1118RoundOneTest(unittest.TestCase):
+class Pr1118RoundOneTest(ThreadCheckedTest):
     """Round 1 of #1118 (OpenCodeReview on 49a87553): the atomic write of report.json keeps what the in-place write did
     and opens no entry that is already there. Each test fails on 49a87553."""
 
@@ -2355,7 +2445,7 @@ NAMED_USER_ACL = acl_blob((0x01, 6, NO_ID), (0x02, 4, os.geteuid()), (0x04, 4, N
 SECONDARY_GROUPS = [g for g in os.getgroups() if g != os.getegid()]
 
 
-class Pr1118RoundTwoTest(unittest.TestCase):
+class Pr1118RoundTwoTest(ThreadCheckedTest):
     """Round 2 of #1118 (OpenCodeReview on d86f2ed8): what a replaced report keeps, the entries that are not replaced,
     the interruption that comes as the rename returns and the descriptor of a write that fails. Each test fails on
     d86f2ed8 but the two that guard a mode already kept there (a wider earlier mode, a new report's umask); the ACL and
@@ -2572,7 +2662,7 @@ class Pr1118RoundTwoTest(unittest.TestCase):
         self.assertEqual((inode, left), (seen["inode"], []))  # in place
 
 
-class Pr1118RoundThreeTest(unittest.TestCase):
+class Pr1118RoundThreeTest(ThreadCheckedTest):
     """Round 3 of #1118 (OpenCodeReview and CodeRabbit on 942ba2f3): what changes while the new report is written. Main
     wrote report.json in place, so it followed such a change; each of these tests fails on 942ba2f3, which published its
     report over it, mixed two states or stranded its temporary file. The last test pins a setgid bit the kernel clears
@@ -2697,7 +2787,7 @@ class Pr1118RoundThreeTest(unittest.TestCase):
         self.assertEqual((status, left), ((seen["inode"], 0o2640), []))  # the step's own group: kept, as on main
 
 
-class Pr1118RoundFiveTest(unittest.TestCase):
+class Pr1118RoundFiveTest(ThreadCheckedTest):
     """Round 5 of #1118 (the coordinator's decision, open to the maintainer's veto): the atomic publish only for a new
     report or the writer's own plain file; any other existing report is written in place, exactly as main did. Each
     test fails on 734726f2, which published a new file over the report or left it with report_write_error. Since round 6
@@ -2799,7 +2889,7 @@ class Pr1118RoundFiveTest(unittest.TestCase):
         self.assertNotIn("report_write_error", self.written_in_place(self.earlier_report(0o640)))
 
 
-class Pr1118RoundSixTest(unittest.TestCase):
+class Pr1118RoundSixTest(ThreadCheckedTest):
     """Round 6 of #1118 (the coordinator's decision, open to the maintainer's veto): the atomic publish only for a new
     report, through os.link, which never replaces an entry; a report already there is written in place, as main. The
     first four tests fail on 7240c95c, which replaced the writer's own report with a new inode or refused; the last
@@ -2924,7 +3014,7 @@ sys.exit(1)
 """
 
 
-class Pr1118RoundSevenTest(unittest.TestCase):
+class Pr1118RoundSevenTest(ThreadCheckedTest):
     """Round 7 of #1118 (independent check of f6cfad0b). Both tests fail on f6cfad0b."""
 
     run_main = RoundOneReviewTest.run_main
@@ -3107,7 +3197,7 @@ def no_temporary_file(path, *args, **kwargs):
         raise OSError(errno.EACCES, "Permission denied")  # a folder that cannot take the temporary file
 
 
-class Issue1065EveryStepTest(unittest.TestCase):
+class Issue1065EveryStepTest(ThreadCheckedTest):
     """#1065: a Ctrl-C at any one step of the write of report.json leaves no report.json that does not parse, also when
     the report is written in place (a report already there, or a new one where the temporary file cannot be made or
     linked). Each step is interrupted in turn: before it, as it returns, and a write halfway. The interruption is never
@@ -3233,7 +3323,7 @@ def no_hard_links(*args, **kwargs):
     raise OSError(errno.EPERM, "Operation not permitted")  # as on a file system without hard links
 
 
-class Issue1161Test(unittest.TestCase):
+class Issue1161Test(ThreadCheckedTest):
     """#1161: the folder is synced also when an interruption comes as the report is published (point 1), and where
     os.link fails with anything but EEXIST the report is written in place, as main, rather than renamed over an entry
     that appeared just before (point 2). Point 3, an interruption of the in-place write, is #1065's fix
@@ -3331,7 +3421,7 @@ class Issue1161Test(unittest.TestCase):
                     self.assertEqual(planted.read_text(), '{"planted": true}')
 
 
-class InterruptionThenErrorTest(unittest.TestCase):
+class InterruptionThenErrorTest(ThreadCheckedTest):
     """#1065: a Ctrl-C that ends one write, followed by an OSError in the write made after it, raises the Ctrl-C with
     that error as its cause, so main() still raises it after printing the report. Without that, the OSError took its
     place: main() said the write failed (report_write_error) and the Ctrl-C was lost. Two places do it: write_existing,
