@@ -822,8 +822,7 @@ ROUTED_SELECT = (
     "const t = gBrowser.tabs.find(t => t.linkedBrowser.currentURI.spec.endsWith('/intranet')); gBrowser.selectedTab = t;"
 )
 ROUTED_NOTICE = (
-    "const n = document.querySelector('#nulavio-band-widget .nv-band-route');"
-    "return n && !n.hidden ? n.textContent.trim() : null;"
+    "const n = document.querySelector('#nulavio-band-widget .nv-band-route');return n && !n.hidden ? n.textContent.trim() : null;"
 )
 ROUTED_BUSY = "return gBrowser.selectedTab.hasAttribute('busy');"
 
