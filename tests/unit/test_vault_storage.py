@@ -1106,6 +1106,9 @@ class VaultFolderTest(StorageCase):
         self.assertEqual(ctx.exception.code, "busy", str(ctx.exception))
         self.assertIn("it is kept", str(ctx.exception))
         self._still_mounted(box.root / "extra", *late[0])
+        unmount_under(box.root / "extra", storage.mounted_paths())  # once it is gone, forget is asked again and done
+        self.assertEqual(vault_cli.api_request({"op": "forget", "path": str(prof.path)}), {"forgotten": True})
+        self.assertFalse(box.root.exists())
 
     def test_an_open_profile_with_a_protection_left_is_still_locked_when_its_vault_folder_is_refused(self):
         # A protection stopped after its volume was mounted for the copy, and P.vault refused (put back 0755 on a
