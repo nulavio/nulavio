@@ -1064,7 +1064,7 @@ class VaultUiTest(unittest.TestCase):
         """#1493: a folder at `P.plaintext-migrating` with a file system mounted at a folder inside it is refused by the
         helper as "storage-failed", with the entry and what it is beside the code (#991), which the Shell says as
         "staging-mounted-inside" (#1531). test_profile_chooser's test_02j shows the chooser's words for it on a build;
-        this shows the Shell's pages': the unlock page says err_staging_mounted_inside, which names the staged folder,
+        this shows the unlock page's: it says err_staging_mounted_inside, which names the staged folder,
         with the recovery guide and no field to type a secret into, never the words for any "storage-failed"; and the
         profile panel's and Settings' switchTo() fail with the same code. Nothing starts, and the staged files, the
         mount and its file are kept. Set up as in test_02j: a protection of a plain profile stopped after its rename
