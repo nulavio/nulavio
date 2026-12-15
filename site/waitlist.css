@@ -173,8 +173,11 @@ select.field { padding-right: var(--nv-space-7); }
   background: var(--nv-color-bg-canvas);
   border-bottom: var(--hairline);
 }
+/* The header wraps whenever its items do not fit, and so does its button's label: a minimum font size grows the
+   text but not the rem of the breakpoint below, which then never applies (issue 902). */
 .top-inner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--nv-space-5);
   min-height: 4rem;
@@ -193,7 +196,8 @@ select.field { padding-right: var(--nv-space-7); }
   text-decoration: none;
 }
 .lang:hover { color: var(--nv-color-text-primary); background: color-mix(in oklab, var(--nv-color-text-primary) 8%, transparent); }
-.top-actions { display: flex; align-items: center; gap: var(--nv-space-3); }
+.top-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--nv-space-3); }
+.top .btn { white-space: normal; text-align: center; }
 .lang-short { display: none; }
 @media (max-width: 26rem) {
   .top-inner { gap: var(--nv-space-2); }

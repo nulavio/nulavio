@@ -1,6 +1,6 @@
 /* nulavio.net landing: the "Adiante" direction (a night current and one lit window), chosen by the maintainer on
    2026-11-28 and settled on 2026-11-30. Colours come only from tokens.css (semantic names); the dark stages are
-   scoped with data-theme="dark". No colour literals in this file. */
+   scoped with data-theme="dark". No colour literals in this file; forced colours use system colours only. */
 
 *,
 *::before,
@@ -95,13 +95,15 @@ a { color: inherit; }
 /* ---------- the stage: header and hero, always dark ---------- */
 
 .top { background: var(--nv-color-ambience-from); color: var(--nv-color-text-primary); }
+/* The header wraps whenever its items do not fit, whatever makes them wide: a breakpoint in em misses a minimum
+   font size (Firefox's grows the text, not the em of a media query), so nothing here waits for one (issue 902). */
 .top-inner {
-  display: flex; align-items: center; justify-content: space-between; gap: var(--nv-space-5);
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--nv-space-5);
   min-height: 80px;
 }
 .brand { display: inline-block; padding: 6px 0; }
 .brand img { width: 105px; height: 27px; }
-.top-nav ul { display: flex; gap: clamp(16px, 3vw, 32px); list-style: none; margin: 0; padding: 0; }
+.top-nav ul { display: flex; flex-wrap: wrap; gap: var(--nv-space-2) clamp(16px, 3vw, 32px); list-style: none; margin: 0; padding: 0; }
 .top-nav a { display: inline-block; padding-block: 10px; color: var(--nv-color-text-secondary); text-decoration: none; font-size: var(--nv-type-label-size); font-weight: var(--nv-font-weight-medium); }
 .top-nav a:hover { color: var(--nv-color-text-primary); }
 
@@ -642,6 +644,20 @@ select.field { appearance: auto; }
 @media (width < 12em) {
   .lanes .own { grid-template-columns: minmax(0, 1fr); }
   .lanes .own span:nth-child(2) { border-top: 1px solid var(--nv-color-border-subtle); }
+}
+
+/* ---------- forced colours: the route keeps its line ---------- */
+
+/* Forced colours paint every background as Canvas and drop gradients, so a mark drawn only with a background is
+   lost (issue 902): the route tick, the open question's tick, the waterlines, the reach chart and the stop square.
+   Each is drawn here with a system colour, and the forward wake's dots (its currentColor) with them, from the hero
+   to the waitlist and the footer. */
+@media (forced-colors: active) {
+  .tick::before, .faq-list details[open] > summary::before, .hero-water::before, .harbour::before, .stop::before {
+    forced-color-adjust: none; background: CanvasText;
+  }
+  .levels li::after { forced-color-adjust: none; color: CanvasText; --nv-color-border-control: GrayText; }
+  .wake { forced-color-adjust: none; color: CanvasText; }
 }
 
 /* ---------- motion: one entrance, only for people who did not ask for less ---------- */
