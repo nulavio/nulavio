@@ -7468,6 +7468,98 @@ class InterruptedMigrationTest(StorageCase):
                 self.assertFalse(box.root.exists())
                 self.assertIsNone(storage._migration_id(path))
 
+    def test_nulavio_vault_encrypt_names_a_file_system_mounted_at_the_profile_or_its_vault_folder(self):
+        # #1526: the refusal above reached `nulavio vault encrypt` as "storage-failed" alone, whose words ("the
+        # profile's encrypted storage could not be opened or checked") are about storage a plain profile does not have
+        # yet and named neither the mount nor its folder. They name the mount point now, in one line, and say that
+        # nothing was moved or deleted. At P.vault they give the step: unmount it first, then try again. At P they give
+        # none, P named first when both are mounts: what is mounted there may be the only copy that opens of its files,
+        # the profile's own volume still open after its key file was lost, say (P.vault/cipher there and no
+        # vault.json), whose unmount the old words asked for and whose retry was then refused as "exists" (#1526
+        # review). The code and the detail stay as they were. The mount table is faked, as in the test above: the unit
+        # suite has no real mount at P to make.
+        prof = profile.create("mounted-at")
+        (prof.path / "places.sqlite").write_text(MARKER)
+        before = sorted(p.name for p in prof.path.iterdir())
+        box = storage.Container(prof.path)
+        real_code = Vault.add_recovery_code
+        at_p = (
+            "the profile was not protected: a file system is mounted at {mount}, the profile's folder itself, and a "
+            "protection neither copies nor protects the files on it. Nothing was moved or deleted. Unmount nothing "
+            "until you know what that file system is: unmounting it may close the only copy that opens of the files "
+            "it shows"
+        )
+        at_vault = (
+            "the profile was not protected: a file system is mounted at {mount}, the folder its encrypted files would "
+            "be kept in. Nothing was moved or deleted. To protect it, unmount {mount} first, then try again"
+        )
+        p_real, vault_real = os.path.realpath(prof.path), os.path.realpath(box.root)
+
+        def own_volume():  # what is left of the profile's own volume beside it once its key file is gone
+            (box.cipher).mkdir(mode=0o700)
+            (box.cipher / "gocryptfs.conf").write_text("{}")
+
+        # (case, what is made first, the mount table, the mount point named, at_vault, the words)
+        cases = (
+            ("P", None, {p_real}, p_real, False, at_p),
+            ("P.vault", lambda: box.root.mkdir(mode=0o700), {vault_real}, vault_real, True, at_vault),
+            ("both", None, {p_real, vault_real}, p_real, False, at_p),
+            ("own volume at P", own_volume, {p_real}, p_real, False, at_p),
+        )
+        for case, make, mounts, mount, vault_side, words in cases:
+            with self.subTest(case=case):
+                if make:
+                    make()
+                vault_before = sorted(str(p.relative_to(box.root)) for p in box.root.rglob("*")) if box.root.exists() else None
+                stderr, stdout = io.StringIO(), io.StringIO()
+                args = argparse.Namespace(
+                    vault_cmd="encrypt", name=prof.name, path=None, no_password=True, password_stdin=False, keyring=True
+                )
+                with (
+                    mock.patch.object(storage, "mounted_paths", return_value=set(mounts)),
+                    mock.patch.object(vault_cli, "keyring", return_value=MemoryKeyring()),
+                    mock.patch.object(
+                        Vault, "add_recovery_code", autospec=True, side_effect=lambda v, p=None: real_code(v, FAST)
+                    ),
+                    mock.patch.object(vault_cli, "no_core_dumps"),  # this test process, not a `nulavio vault` one
+                    mock.patch.object(storage, "MountedAtProfile", wraps=storage.MountedAtProfile) as raised,
+                    contextlib.redirect_stderr(stderr),
+                    contextlib.redirect_stdout(stdout),
+                ):
+                    code = vault_cli.cmd(args)
+                quoted = profile.shell_quoted(Path(mount))  # as bash reads it back, in one line (#1140)
+                said = words.format(mount=quoted)
+                self.assertEqual((code, stdout.getvalue()), (1, ""))
+                self.assertEqual(stderr.getvalue(), f"nulavio: {said}\n")
+                self.assertEqual(said, vault_cli.MOUNTED_AT_PROFILE_WORDS[vault_side].format(mount=quoted))
+                self.assertNotIn(vault_cli.MESSAGES["storage-failed"], stderr.getvalue())
+                if not vault_side:  # no step at P: neither unmount it nor try again
+                    self.assertNotIn(f"unmount {quoted}", said)
+                    self.assertNotIn("try again", said)
+                raised.assert_called_once_with(mount, at_vault=vault_side)
+                # Nothing was moved or deleted: the files at P, no staged folder, no key file, no record, P.vault as it
+                # was (one that was not there is not made).
+                self.assertEqual((prof.path / "places.sqlite").read_text(), MARKER)
+                self.assertEqual(sorted(p.name for p in prof.path.iterdir()), before)
+                self.assertFalse(self.staging(prof.path).exists())
+                self.assertFalse(box.vault_path.exists())
+                self.assertIsNone(storage._migration_id(prof.path))
+                self.assertEqual(
+                    sorted(str(p.relative_to(box.root)) for p in box.root.rglob("*")) if box.root.exists() else None,
+                    vault_before,
+                )
+                if box.cipher.exists():
+                    self.assertEqual((box.cipher / "gocryptfs.conf").read_text(), "{}")
+                with (
+                    mock.patch.object(storage, "mounted_paths", return_value=set(mounts)),
+                    self.assertRaises(storage.MountedAtProfile) as ctx,
+                ):
+                    storage._start_migration(prof.path, box.root)
+                self.assertEqual(
+                    (ctx.exception.code, str(ctx.exception), ctx.exception.mount, ctx.exception.at_vault),
+                    ("storage-failed", "a mounted directory cannot be used to stage a protection", mount, vault_side),
+                )
+
     def test_finishing_keeps_the_receipt_until_the_staged_folder_is_gone_on_disk(self):
         path = self.plain_profile()
         self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)

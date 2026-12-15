@@ -137,6 +137,19 @@ class UnsafeStaging(StorageError):
         self.what = what
 
 
+class MountedAtProfile(StorageError):
+    """A plain profile not protected because a file system is mounted at its folder P or at P.vault itself, refused
+    by a protection before anything is made or moved (_start_migration). "storage-failed", as before, with the same
+    detail, so the helper's answer and the Shell are as they were; `mount` is the folder the mount table names (P or
+    P.vault as resolved) and `at_vault` which of the two it is, which vault.cli's refusal() names (#1526): the code's
+    own words, about encrypted storage a plain profile does not have yet, named neither the mount nor its folder."""
+
+    def __init__(self, mount: str, *, at_vault: bool):
+        super().__init__("storage-failed", "a mounted directory cannot be used to stage a protection")
+        self.mount = mount
+        self.at_vault = at_vault
+
+
 class MountedInProfile(StorageError):
     """A plain profile with a file system mounted at a folder inside it, refused by a protection before anything is
     moved (#991, _start_migration): the rename moved that mount along, the copy read its files into the volume, and the
@@ -1886,8 +1899,11 @@ def _start_migration(path: Path, root: Path) -> bytes:
     there."""
     folder = resolved_folder(path)
     mounts = mounted_paths(strict=True)
-    if str(folder) in mounts or str(root.resolve()) in mounts:
-        raise StorageError("storage-failed", "a mounted directory cannot be used to stage a protection")
+    vault_folder = str(root.resolve())
+    if str(folder) in mounts or vault_folder in mounts:
+        # The mount point named, P first when both are mounts (#1526).
+        at_vault = str(folder) not in mounts
+        raise MountedAtProfile(vault_folder if at_vault else str(folder), at_vault=at_vault)
     inside = sorted(mount for mount in mounts if _mounted_in(mount, folder))
     if inside:
         # The rename moves such a mount along, the copy reads its files into the volume, and the staged folder's
