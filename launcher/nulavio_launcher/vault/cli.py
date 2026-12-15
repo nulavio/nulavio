@@ -956,7 +956,8 @@ def api_request(request: dict) -> dict:
         # ("vault-folder-mounted"), whose words say to unmount it and delete the profile again; "busy" would be said as
         # "try again in a moment", which no wait fixes. One mounted there after this look is refused by the deletion
         # itself, which goes through handles and stops at a mount point, with it and what is left kept: "busy", as for
-        # the other clean-ups, and the next try meets it at this look and names it.
+        # the other clean-ups, and the next forget meets it at this look and names it (Settings asks forget only while
+        # vault.json is there, which that first try may have deleted).
         try:
             vault_folder = box.root.parent.resolve() / box.root.name
             inside = any(Path(mount).is_relative_to(vault_folder) for mount in mounted_paths(strict=True))

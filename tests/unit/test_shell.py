@@ -756,7 +756,8 @@ class VaultFolderMountedForgetTest(unittest.TestCase):
     step. It has a code of its own now, "vault-folder-mounted", which the Shell's way to the helper passes on as it is
     (the real helper() and callTool, tests/lib/vault_helper_refusal_driver.mjs), with words in both languages that say
     nothing was deleted, name the .vault folder and say to unmount it and delete the profile again. One mounted after
-    forget's look is still "busy" (what is left kept), and the next try meets it at the look and names it."""
+    forget's look is still "busy" (what is left kept), and the helper's next `forget` meets it at the look and names
+    it; Settings asks `forget` only while P.vault/vault.json is there, which that first try may have deleted."""
 
     @classmethod
     def setUpClass(cls):
