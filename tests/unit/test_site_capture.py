@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import unittest.mock
 import zipfile
@@ -887,14 +888,50 @@ class PublishSetTest(unittest.TestCase):
 
         arrived = []
         previous = signal.signal(signal.SIGTERM, lambda *_: arrived.append(self.files(folder)))
+        # Another thread that does not mask the signal: the kernel gives it the signal and Python runs the handler on
+        # the main thread at once, so the mask on the publishing thread alone is not enough (#908).
+        idle = threading.Event()
+        other = threading.Thread(target=idle.wait)
+        other.start()
         try:
             with unittest.mock.patch.object(publish_set.os, "replace", replace):
                 publish_set.publish(new)
         finally:
+            idle.set()
+            other.join(5)
             signal.signal(signal.SIGTERM, previous)
         self.assertEqual(len(seen), 3)
         expected = {"a.webp": b"new a", "b.webp": b"new b", "manifest.json": b"new manifest"}
         self.assertEqual(arrived, [expected], "the signal came once, with the whole set in place and nothing staged")
+        self.assertEqual(self.files(folder), expected)
+
+    def test_ctrl_c_held_with_another_signal_is_delivered_last(self):
+        folder = self.folder()
+        new = {folder / "a.webp": b"new a", folder / "manifest.json": b"new manifest"}
+        real = os.replace
+        sent = []
+
+        def replace(src, dst):
+            if not sent:  # Ctrl-C, then a kill, both during the renames
+                sent.append(True)
+                os.kill(os.getpid(), signal.SIGINT)
+                os.kill(os.getpid(), signal.SIGTERM)
+            return real(src, dst)
+
+        arrived = []
+        previous = signal.signal(signal.SIGTERM, lambda *_: arrived.append(self.files(folder)))
+        previous_int = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            with (
+                unittest.mock.patch.object(publish_set.os, "replace", replace),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                publish_set.publish(new)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+            signal.signal(signal.SIGINT, previous_int)
+        expected = {"a.webp": b"new a", "manifest.json": b"new manifest"}
+        self.assertEqual(arrived, [expected], "the kill reached its handler before Ctrl-C stopped the run")
         self.assertEqual(self.files(folder), expected)
 
     def test_a_failed_rename_puts_back_what_was_replaced_and_removes_what_was_new(self):

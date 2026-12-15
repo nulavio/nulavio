@@ -60,8 +60,9 @@ def held_signals() -> Iterator[None]:
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)  # one pending for this thread reaches the stand-in now
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-        for sig in dict.fromkeys(came):
-            signal.raise_signal(sig)  # to the handler it was meant for: Ctrl-C raises KeyboardInterrupt here
+        # In the order they came, Ctrl-C last: its KeyboardInterrupt would stop any raised after it.
+        for sig in sorted(dict.fromkeys(came), key=lambda sig: sig == signal.SIGINT):
+            signal.raise_signal(sig)  # to the handler it was meant for
 
 
 def publish(files: dict[Path, bytes]) -> None:
