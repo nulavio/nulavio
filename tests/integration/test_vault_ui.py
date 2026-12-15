@@ -12,6 +12,7 @@ from __future__ import annotations
 import configparser
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -22,10 +23,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
 import settings_page
 from fake_avahi import FAKE_BUSCTL
+from fuse_cleanup import unmount_under
 from phone_link_ref import LinkedPhone
 from phone_reference import ReferencePhone
+from vault_interrupt import INTERRUPTED_MIGRATION
 
 from nulavio_launcher.vault import sodium, storage
+from nulavio_launcher.vault.core import Vault
 
 PASSWORD = "artificial pass 11"
 READY = sodium.available() and storage.tools_available()
@@ -1054,6 +1058,125 @@ class VaultUiTest(unittest.TestCase):
         # Moved away, the profile is read as it is again: protected and locked.
         self.open_page(f"vault/unlock.html?p={profile_id}")
         self.wait_state("idle")
+        self.call("await P.remove(args[0]);", profile_id)
+
+    def test_16e_a_staged_folder_with_a_file_system_mounted_inside_it_is_named_and_kept(self):
+        """#1493: a folder at `P.plaintext-migrating` with a file system mounted at a folder inside it is refused by the
+        helper as "storage-failed", with the entry and what it is beside the code (#991), which the Shell says as
+        "staging-mounted-inside" (#1531). test_profile_chooser's test_02j shows the chooser's words for it on a build;
+        this shows the Shell's pages': the unlock page says err_staging_mounted_inside, which names the staged folder,
+        with the recovery guide and no field to type a secret into, never the words for any "storage-failed"; and the
+        profile panel's and Settings' switchTo() fail with the same code. Nothing starts, and the staged files, the
+        mount and its file are kept. Set up as in test_02j: a protection of a plain profile stopped after its rename
+        (no key file yet), then another container's gocryptfs volume mounted by this user at a folder inside the
+        staged one (TB6). The mount alone was refused: once it is gone, the page's next read settles the protection
+        (undone), and the profile is plain again."""
+        msg = lambda key: self.m.execute("return browser.i18n.getMessage(arguments[0]);", [key])  # noqa: E731
+        profile_id = self.call("return P.create({name: 'Montado'});")
+        path = self.profile_path(profile_id)
+        staging = path.with_name(path.name + ".plaintext-migrating")
+        box = storage.Container(path)
+        script = self.session.tmp / "vault-interrupt-16e.py"
+        script.write_text(INTERRUPTED_MIGRATION)
+        files = [f"file{i}.txt" for i in range(10)]
+        launcher = Path(storage.__file__).resolve().parents[2]
+        sub = staging / "sub"
+        marker = "the mount's own file"
+
+        def engines() -> list[int]:
+            # instances(), listed again when one exited between its listing and the read of its command line.
+            while True:
+                try:
+                    return self.instances(path)
+                except OSError:
+                    continue
+
+        def stop() -> None:
+            # A failure below must not leave an engine on P: asked to stop, then killed if it did not, as test_02j does,
+            # each through a handle checked to be that engine (harness.signal_checked).
+            for sig, wait in ((signal.SIGTERM, 30), (signal.SIGKILL, 10)):
+                harness.signal_checked(engines(), sig, lambda pid: pid in engines())
+                if harness.wait_until(lambda: not engines(), timeout=wait):
+                    return
+
+        def unmount() -> None:
+            # Nothing stays mounted, whatever failed: the folder inside the staged one, or inside P had it been moved
+            # back there with the mount. Detached lazily, as test_02j does, and never under an engine still on P: one
+            # that outlived the kill leaves the mounts to the session's clean-up, which stops its processes first (#1038).
+            for root in (staging, path):
+                if engines():
+                    return
+                unmount_under(Path(os.path.realpath(root)), storage.mounted_paths())
+
+        self.addCleanup(unmount)
+        self.addCleanup(stop)  # run first (last in, first out); an error in it does not skip the unmount
+
+        for name in files:
+            (path / name).write_text(f"kept {name}")
+        done = subprocess.run(  # nosemgrep: nulavio-py-secret-in-argv -- artificial password of a throwaway test vault
+            [sys.executable, "-I", str(script), str(launcher), str(path), "kill-after-rename", PASSWORD],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        self.assertTrue(staging.is_dir())
+        self.assertFalse(path.exists())
+        self.assertFalse(box.vault_path.exists())
+
+        # Another container's volume, mounted at a folder inside the staged one, with a file of its own in it.
+        other = storage.Container(self.session.tmp / "montado-16e-other")
+        other.root.mkdir(mode=0o700)
+        vault = Vault.create(other.vault_path)
+        vault.add_password(PASSWORD, {"ops": 1, "mem": 8 * 1024 * 1024})
+        vault.save()
+        other.init(vault)
+        sub.mkdir()
+        other._gocryptfs(["-q", "-nosyslog", str(other.cipher), str(sub)], storage.storage_password(vault))
+        self.assertTrue(os.path.ismount(sub))
+        (sub / "kept.txt").write_text(marker)
+
+        # The unlock page, as the profile panel, Settings and a new profile open it: its first read is refused.
+        self.open_page(f"vault/unlock.html?p={profile_id}")
+        self.wait_state("error")
+        said = msg("err_staging_mounted_inside")  # the page's own words, in the engine's language
+        self.assertIn(".plaintext-migrating", said)
+        self.assertNotEqual(said, msg("err_storage_failed"))
+        page = self.m.execute(
+            "const seen = s => [...document.querySelectorAll(s)].filter(e => e.checkVisibility());"
+            "return {fields: seen('input').map(e => e.id), headline: document.getElementById('headline').textContent,"
+            " status: document.getElementById('status').textContent, level: document.getElementById('status').dataset.level,"
+            " guide: document.getElementById('recovery-guide').checkVisibility()};"
+        )
+        self.assertEqual(
+            (page["status"], page["level"], page["headline"], page["fields"], page["guide"]),
+            (said, "error", msg("vaultUnreadHeadline"), [], True),
+            page,
+        )
+        self.shoot("16e-staging-mounted-inside")
+        # The profile panel's and Settings' way to it: refused with the same code, so in the same words.
+        with self.assertRaises(AssertionError) as refused:
+            self.call("return P.switchTo(args[0]);", profile_id)
+        self.assertEqual(str(refused.exception), "staging-mounted-inside")
+        self.assertEqual(engines(), [], "started beside the staged folder")
+        # Kept as it was: the staged files, the mount and its file; no P and no key file made.
+        self.assertTrue(staging.is_dir())
+        self.assertTrue(set(files) <= {p.name for p in staging.iterdir()}, sorted(p.name for p in staging.iterdir()))
+        self.assertTrue(os.path.ismount(sub))
+        self.assertEqual((sub / "kept.txt").read_text(), marker)
+        self.assertFalse(path.exists())
+        self.assertFalse(box.vault_path.exists())
+
+        # The mount alone was refused: once it is gone, the page's read settles the protection (undone) and shows the
+        # profile as not protected; it is plain again, and removed for the tests after this one.
+        subprocess.run(["fusermount3", "-u", str(sub)], check=True, capture_output=True)
+        self.open_page(f"vault/unlock.html?p={profile_id}")
+        self.wait_state("not-locked")
+        self.assertFalse(staging.exists())
+        self.assertEqual(box.mount_kinds(), (False, False))
+        self.assertFalse(box.root.exists())
+        self.assertTrue(set(files) <= {p.name for p in path.iterdir()}, sorted(p.name for p in path.iterdir()))
+        self.assertEqual(engines(), [])
         self.call("await P.remove(args[0]);", profile_id)
 
     def test_17_an_unfinished_recovery_code_replacement_is_undone_and_the_unlock_page_says_so(self):
