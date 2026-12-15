@@ -213,6 +213,24 @@ class CaptionsTest(unittest.TestCase):
         self.assertEqual(record_site.shown_captions(cues), [{"t": 0.0, "text": "Um"}, {"t": 6.467, "text": "Dois"}])
         self.assertEqual(cues[1]["t"], 6.451)  # the timeline keeps its capture times
 
+    def test_the_capture_checks_its_captions_at_the_times_the_video_shows_them(self):
+        """A cue readable at its capture times but not once compose starts it at the next video frame is refused by the
+        capture, not later by compose, which would lose the whole set (#891)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = record_site.Recorder(Path(tmp), "link-routed", "en-US")
+            rec.caption("x" * 40)  # 40 characters in exactly 2 s: the limit
+            rec.hold(2.0)
+            rec.caption("y")  # 2.0 s is a video frame; the first cue keeps its 2 s
+            rec.hold(10.0)
+            rec.size, rec.scale = (2, 2), 1.0
+            rec.frames.append({"t": 0.0, "file": "0000.png"})
+            rec.save("", {})
+            # 41 characters in 2.066 s by the capture's times, in 2.033 s on video: it starts at 0.067 s, the next at 2.1 s.
+            rec.captions = [{"t": 0.034, "text": "x" * 41}, {"t": 2.1, "text": "y"}]
+            self.assertEqual(record_site.fast_cues(rec.captions, 12.6), [])  # readable by its capture times
+            with self.assertRaisesRegex(RuntimeError, "too briefly"):
+                rec.save("", {})
+
     def test_every_scene_has_captions_in_both_languages_with_the_same_count(self):
         for scene in record_site.SCENES:
             counts = {locale: len(record_site.TEXT[locale]["cap"][scene]) for locale in record_site.LOCALES}

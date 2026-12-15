@@ -360,7 +360,7 @@ class Recorder:
         self.cuts.append({"t": round(self.t, 3), "to": to, "real_seconds_cut": round(waited, 1)})
 
     def save(self, transcript: str, meta: dict) -> None:
-        fast = fast_cues(self.captions, self.t + TAIL)
+        fast = fast_cues(shown_captions(self.captions), self.t + TAIL)  # as compose will check them
         if fast:
             raise RuntimeError(f"{self.scene}: captions shown too briefly to read ({CAPTION_CPS} characters a second): {fast}")
         timeline = {
