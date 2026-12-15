@@ -2440,6 +2440,39 @@ class VaultFolderTest(StorageCase):
         self.assertEqual(late[0].read_text(), MARKER)
         self.assertIn(str((box.root / "extra").resolve()), storage.mounted_paths())
 
+    def test_deleting_the_vault_folder_goes_by_the_mount_id_of_each_folder(self):
+        # #991: the deletion of P.vault goes through handles, and a folder in it is deleted only when its handle's mount id
+        # (/proc/self/fdinfo) is the one of the folder that holds P.vault: a bind mount from the same disk has the same
+        # device and another id, and an id that cannot be read is no proof of the same mount. Both are refused ("busy"
+        # for a failed creation), with the files in that folder kept. The other mount is faked by the fdinfo alone.
+        real_read, real_readlink = Path.read_bytes, os.readlink
+        for number, how in enumerate(("another mount", "unreadable")):
+            with self.subTest(how):
+                box, _vault = self.new_container(f"mount-id-{number}")
+                inside = box.root / "extra"
+                inside.mkdir()
+                (inside / "kept.txt").write_text(MARKER)
+                target = os.fsencode(str(inside.resolve()))
+
+                def read_bytes(path, _how=how, _target=target):
+                    text = real_read(path)
+                    handle = path.parent == Path("/proc/self/fdinfo") and real_readlink(f"/proc/self/fd/{path.name}")
+                    if handle and os.fsencode(handle) == _target:
+                        if _how == "unreadable":
+                            raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), str(path))
+                        text = re.sub(rb"(?m)^mnt_id:\s*\d+$", b"mnt_id:\t999999", text)
+                    return text
+
+                with (
+                    mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes),
+                    self.assertRaises(storage.StorageError) as ctx,
+                ):
+                    box.destroy()
+                self.assertEqual(ctx.exception.code, "busy")
+                self.assertEqual((inside / "kept.txt").read_text(), MARKER)
+                box.destroy()  # read as it is: the same mount, deleted
+                self.assertFalse(box.root.exists())
+
     def test_the_watcher_with_its_vault_folder_refused_unmounts_only_a_gocryptfs_volume_visible_at_its_folder(self):
         # #1129: `nulavio vault autolock` on a profile whose P.vault is refused went on past the refusal and unmounted
         # the top mount at P once its grace ended, the user's SSHFS too (started by hand there: the helper starts it

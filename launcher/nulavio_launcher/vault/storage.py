@@ -260,20 +260,22 @@ def _remove_tree(top: Path, *, keep_top: bool = False, code: str = "storage-fail
     A look at the mount table first is not enough: a file system mounted in the folder after it (an automounter, a
     process of the user's) was walked, made writable and deleted through by shutil.rmtree, which goes by path. This
     walks through handles instead (O_NOFOLLOW: never a link), and every folder's handle must be on the mount `top`'s
-    parent is on, by device and by mount id (_mount_id, /proc/self/fdinfo), before anything in it is listed, made
-    writable or removed; a folder whose mount id cannot be read is refused too. So a file system mounted at `top` or at
-    a folder in it before its handle is taken is refused, and one mounted there after it is not what the handle
-    holds: what is removed through it is the folder underneath, and the removal of that folder's name, or of a file
-    with a file system mounted over it, fails on the mount point (EBUSY). Either way StorageError(`code`), with what
-    is left kept as it is, the mount included. A folder that is not owner-writable and listable is made so (0700),
-    through its handle, before it is emptied, as the walk by path did."""
+    parent is on, by mount id (_mount_id, /proc/self/fdinfo), before anything in it is listed, made writable or
+    removed; a folder whose mount id cannot be read is refused too. By the mount id alone, not the device: a Btrfs
+    subvolume in the folder has a device of its own on the same mount, and is deleted as shutil.rmtree deleted it.
+    So a file system mounted at `top` or at a folder in it before its handle is taken is refused, and one mounted
+    there after it is not what the handle holds: what is removed through it is the folder underneath, and the
+    removal of that folder's name, or of a file with a file system mounted over it, fails on the mount point (EBUSY).
+    Either way StorageError(`code`), with what is left kept as it is, the mount included. A folder that is not
+    owner-writable and listable is made so (0700), through its handle, before it is emptied, as the walk by path
+    did."""
     try:
         parent = os.open(top.parent, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
     except FileNotFoundError:
         return
     try:
-        home = (os.fstat(parent).st_dev, _mount_id(parent))
-        if home[1] is None:
+        home = _mount_id(parent)
+        if home is None:
             raise StorageError(code, f"the mount of {printable(top.parent.name)} cannot be read: {printable(top.name)} is kept")
         try:
             _remove_folder(parent, top.name, home, top, keep=keep_top, code=code)
@@ -283,11 +285,11 @@ def _remove_tree(top: Path, *, keep_top: bool = False, code: str = "storage-fail
         os.close(parent)
 
 
-def _remove_folder(parent: int, name: str, home: tuple[int, bytes | None], top: Path, *, keep: bool, code: str) -> None:
+def _remove_folder(parent: int, name: str, home: bytes, top: Path, *, keep: bool, code: str) -> None:
     """_remove_tree()'s walk of the folder `name` in the folder whose handle is `parent`."""
     held = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
     try:
-        if (os.fstat(held).st_dev, _mount_id(held)) != home:
+        if _mount_id(held) != home:
             raise StorageError(code, f"a file system is mounted in {printable(top.name)}, or its mount is unknown: it is kept")
         mode = stat.S_IMODE(os.fstat(held).st_mode)
         if mode & 0o700 != 0o700:
