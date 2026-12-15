@@ -703,6 +703,12 @@ class TeardownTest(unittest.TestCase):
             self.assertEqual(done, ["session", "fixtures"])
             self.assertEqual(files, ["timeline.json.part"])  # compose reads timeline.json only
 
+    def test_a_clean_up_that_fails_is_what_the_scene_raises(self):
+        """#891: the clean-up's error names what was left; the folder it kept on purpose does not replace it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            error, _done, _files = self.record(tmp, cleanup_fails=True)
+            self.assertEqual(str(error), "the session could not be cleaned up")
+
     def test_a_session_folder_left_after_the_clean_up_fails_the_scene(self):
         """#891: the clean-up removes the folder ignoring errors; a folder still there is checked."""
         with tempfile.TemporaryDirectory() as tmp:

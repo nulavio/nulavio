@@ -918,14 +918,18 @@ def quit_all(clients: list) -> None:
             client.quit()
 
 
-def torn_down(tmp: Path) -> None:
-    """The session's folder is gone after its clean-up. The clean-up (tests/lib/harness.GeckoProfileSession, #1046,
-    #1289) stops the session's processes, unmounts the Vault volumes under the folder, reads the mount table again and
-    raises while one is still mounted; then it removes the folder, ignoring errors. A folder still there means something
-    of the session was left, so the scene fails. Nothing here unmounts first: a lazy detach before the processes stop
-    would take a volume out of the mount table that the clean-up checks while it was still in use."""
-    if os.path.lexists(tmp):
-        raise RuntimeError(f"the session's folder {tmp} is still there after its clean-up")
+def torn_down(s) -> None:
+    """Clean the session up, then check that its folder is gone. The clean-up (tests/lib/harness.GeckoProfileSession,
+    #1046, #1289) stops the session's processes, unmounts the Vault volumes under the folder, reads the mount table again
+    and raises while one is still mounted, naming what was left and keeping the folder; then it removes the folder,
+    ignoring errors. That error is the one the scene raises: the folder is checked only once the clean-up returned, since
+    an error raised by a later teardown step would replace it (ExitStack chains nothing when the scene itself passed). A
+    folder still there after a clean-up that returned means something of the session was left, so the scene fails.
+    Nothing here unmounts first: a lazy detach before the processes stop would take a volume out of the mount table
+    that the clean-up checks while it was still in use."""
+    s.cleanup()
+    if os.path.lexists(s.tmp):
+        raise RuntimeError(f"the session's folder {s.tmp} is still there after its clean-up")
 
 
 # -- capture: scenes -----------------------------------------------------------------------------
@@ -1032,8 +1036,7 @@ class Scenes:
             fixtures = Fixtures(locale)
             teardown.callback(fixtures.close)
             s = self.session(locale)
-            teardown.callback(torn_down, s.tmp)  # runs after the clean-up below
-            teardown.callback(s.cleanup)
+            teardown.callback(torn_down, s)
             teardown.callback(quit_all, others)
             transcript = getattr(self, scene.replace("-", "_"))(rec, s, fixtures, locale, others)
             rec.notes.append(FIXTURE_NOTE)
