@@ -38,6 +38,58 @@ PRELUDE = (
     'const SPS = ChromeUtils.importESModule("resource:///modules/profiles/SelectableProfileService.sys.mjs")'
     ".SelectableProfileService;"
 )
+# A pause for test_16k and test_16l (#1544), and nothing else: an own property of the NulavioProfiles singleton over one
+# of its methods, which calls the method itself with what it was given and answers what it answers. It waits once, at
+# one point, until the test lets it go on (GATE_GO); GATE_OFF takes it away (an instance property, as test_11's P.list),
+# and a pause still waiting then fails, so that nothing goes on after the test.
+# GATE_HOLD: the check NulavioProfiles.sendOrStart runs just before it starts an engine on the profile at args[0]
+# (`beforeStart`: the hold for an unlocked profile, holdForStart, from #launchChecked and from routing's #launchRouted)
+# waits before it runs, once nothing answered and an engine would be started.
+GATE_HOLD = (
+    "const proto = Object.getPrototypeOf(P);"
+    "const gate = {path: args[0], armed: false, reached: false, released: false, id: null};"
+    "P.__gate = gate;"
+    "P.sendOrStart = function (path, sent, start, beforeStart) {"
+    " if (path === gate.path && beforeStart && !gate.armed) {"
+    "  gate.armed = true;"
+    "  const check = beforeStart;"
+    "  beforeStart = async () => {"
+    "   await new Promise((resolve, reject) => Object.assign(gate, {go: resolve, stop: reject, reached: true}));"
+    "   return check();"
+    "  };"
+    " }"
+    " return proto.sendOrStart.call(this, path, sent, start, beforeStart);"
+    "};"
+    "return true;"
+)
+# GATE_CREATE: NulavioProfiles.create (which the Vault's createProtected calls first) waits once it made the profile,
+# before it answers; the profile's id and folder are in P.__gate then.
+GATE_CREATE = (
+    "const proto = Object.getPrototypeOf(P);"
+    "const gate = {reached: false, released: false, id: null, path: null};"
+    "P.__gate = gate;"
+    "P.create = async function (...given) {"
+    " const id = await proto.create.apply(this, given);"
+    " if (gate.id === null) {"
+    "  gate.id = id;"
+    "  gate.path = (await SPS.getProfile(id)).path;"
+    "  await new Promise((resolve, reject) => Object.assign(gate, {go: resolve, stop: reject, reached: true}));"
+    " }"
+    " return id;"
+    "};"
+    "return true;"
+)
+GATE_REACHED = "return P.__gate?.reached ? {id: P.__gate.id, path: P.__gate.path ?? null} : null;"
+GATE_GO = "P.__gate.released = true; P.__gate.go(); return true;"
+GATE_OFF = (
+    "const gate = P.__gate;"
+    "delete P.sendOrStart; delete P.create; delete P.__gate;"
+    "if (gate && !gate.released) {"
+    " gate.stop?.(Object.assign(new Error('the test ended'), {code: 'test-ended'}));"
+    " if (gate.id !== null) { await P.remove(gate.id, {lastUnprotected: true}).catch(() => null); }"
+    "}"
+    "return true;"
+)
 FAKE_SECRET_TOOL = """#!/usr/bin/python3 -I
 import json, os, sys
 store = os.environ["NV_FAKE_KEYRING"]
@@ -1265,6 +1317,303 @@ class VaultUiTest(unittest.TestCase):
         self.assertEqual((status["encrypted"], status["locked"]), (True, True), status)
         self.assertEqual(box.vault_path.read_bytes(), key_file)
         self.call("await P.remove(args[0]);", profile_id)
+
+    @staticmethod
+    def tidy_staging(staging: Path) -> None:
+        """The folders a test made at `P.plaintext-migrating` (an empty one, and `sub` in it for the mount), once nothing
+        is mounted there: before the profile is read again, which would settle the folder otherwise."""
+        for folder in (staging / "sub", staging):
+            if folder.is_dir() and not os.path.ismount(folder):
+                folder.rmdir()
+
+    def test_16i_the_methods_and_phone_pages_first_read_names_a_staged_folder_with_a_file_system_mounted_inside_it(self):
+        """#1544: the methods page and the phone page of a profile with a file system mounted inside its staged folder.
+        Their first read (the Vault's status, refused with "staging-mounted-inside" as in test_16e) says the Shell's
+        err_staging_mounted_inside, which names the staged folder, as an error, never the words for any
+        "storage-failed": the methods page with vaultUnreadHeadline and nothing to change (no method, no action, no
+        field for a secret), the phone page with nothing to start. Nothing starts, and the staged files, the mount and
+        its file are kept. Set up as in test_16e (tests/lib/staged_mount.py)."""
+        msg = lambda key: self.m.execute("return browser.i18n.getMessage(arguments[0]);", [key])  # noqa: E731
+        profile_id = self.call("return P.create({name: 'Leitura'});")
+        path = self.profile_path(profile_id)
+        staged = self.staged_mount(path, "16i")
+        staged.interrupt()
+        staged.mount()
+        seen = (
+            "const seen = s => [...document.querySelectorAll(s)].filter(e => e.checkVisibility());"
+            "return {headline: document.getElementById('headline').textContent,"
+            " status: document.getElementById('status').textContent, level: document.getElementById('status').dataset.level,"
+            " fields: seen('input').map(e => e.id), actions: seen('#add-actions button, #methods button, #key button').length};"
+        )
+
+        self.open_page(f"vault/methods.html?p={profile_id}")
+        self.wait_state("unavailable")
+        said = msg("err_staging_mounted_inside")  # the page's own words, in the engine's language
+        self.assertIn(".plaintext-migrating", said)
+        self.assertNotEqual(said, msg("err_storage_failed"))
+        page = self.m.execute(seen)
+        self.assertEqual(
+            (page["status"], page["level"], page["headline"], page["fields"], page["actions"]),
+            (said, "error", msg("vaultUnreadHeadline"), [], 0),
+            page,
+        )
+        self.shoot("16i-methods-staging-mounted-inside")
+
+        self.open_page(f"vault/phone.html?p={profile_id}")
+        self.wait_state("error")
+        page = self.m.execute(seen)
+        self.assertEqual((page["status"], page["level"], page["fields"]), (said, "error", []), page)
+        self.shoot("16i-phone-staging-mounted-inside")
+        self.assertEqual(self.engines(path), [], "started beside the staged folder")
+        staged.assert_kept()
+
+        staged.release()
+        self.settle_staged(profile_id, staged)
+
+    def test_16j_the_methods_pages_changes_are_refused_beside_a_staged_folder_with_a_file_system_mounted_inside_it(self):
+        """#1544: each change of the methods page (a password added, the computer login added, a new recovery code, a
+        method removed), confirmed with the current password, for a protected profile with a file system mounted inside
+        its staged folder. The helper refuses each before anything is changed ("staging-mounted-inside": it settles the
+        profile first), and the page says err_staging_mounted_inside, which names the staged folder, as an error: the
+        same key file and methods, no new code shown, nothing kept in the keyring, nothing started, and the folder, the
+        mount and its file as they were.
+
+        As in test_16h, the folder is made by the test once the page was read (beside it the first read is refused,
+        test_16i): an empty folder of this user's with another container's volume mounted inside it
+        (tests/lib/staged_mount.py), no protection's. It is taken away before the profile is read again."""
+        msg = lambda key: self.m.execute("return browser.i18n.getMessage(arguments[0]);", [key])  # noqa: E731
+        profile_id, _code = self.create_via_api("Metodos montado", password=PASSWORD, keyring=False)
+        path = self.profile_path(profile_id)
+        box = storage.Container(path)
+        staging = path.with_name(path.name + ".plaintext-migrating")
+        self.addCleanup(self.tidy_staging, staging)  # after the mount's clean-up, registered after it
+        staged = self.staged_mount(path, "16j")
+        self.open_page(f"vault/methods.html?p={profile_id}")
+        self.wait_state("idle")
+        rows = "return [...document.querySelectorAll('#methods > li')].map(li => li.dataset.method).sort();"
+        self.assertEqual(self.m.execute(rows), ["password", "recovery-code"])
+        self.assertTrue(self.m.execute("return !document.getElementById('add-keyring').hidden;"), "no computer login")
+        first = self.m.execute("return document.querySelector('#methods > li[data-method=password]').dataset.envelope;")
+        key_file = box.vault_path.read_bytes()  # as it is once the page read it
+        keyring = self.keyring_store.read_bytes() if self.keyring_store.exists() else None
+        staging.mkdir(mode=0o700)
+        staged.mount()
+        said = msg("err_staging_mounted_inside")
+        self.assertIn(".plaintext-migrating", said)
+
+        def add_password() -> None:
+            self.click("#add-password")
+            self.type_into("new-password", "second pass 22")
+            self.type_into("new-password2", "second pass 22")
+            self.type_into("current", PASSWORD)
+            self.click("#password-form button[type=submit]")
+
+        def add_keyring() -> None:
+            self.type_into("current", PASSWORD)
+            self.click("#add-keyring")
+
+        def new_code() -> None:
+            self.type_into("current", PASSWORD)
+            self.click("#new-code")
+            self.click("dialog[open] button[value=confirm]")
+
+        def remove_method() -> None:
+            self.type_into("current", PASSWORD)
+            self.click(f"#methods > li[data-envelope='{first}'] button")
+            self.click("dialog[open] button[value=confirm]")
+
+        for name, change in (
+            ("add-password", add_password),
+            ("add-keyring", add_keyring),
+            ("new-recovery-code", new_code),
+            ("remove-method", remove_method),
+        ):
+            with self.subTest(name):
+                # The status line emptied first, so that the words waited for are this change's.
+                self.m.execute("document.getElementById('status').textContent = '';")
+                change()
+                self.assertTrue(harness.wait_until(lambda: self.status_text() == said, 60), self.status_text())
+                self.assertEqual(self.status_line()["level"], "error")
+                self.wait_state("idle")
+                self.shoot(f"16j-{name}-staging-mounted-inside")
+                # Refused before anything was changed: the same key file and methods, no code to type back.
+                self.assertEqual(box.vault_path.read_bytes(), key_file)
+                self.assertEqual(self.m.execute(rows), ["password", "recovery-code"])
+                self.assertTrue(self.m.execute("return document.getElementById('code-step').hidden;"))
+                self.assertEqual(self.keyring_store.read_bytes() if self.keyring_store.exists() else None, keyring)
+                self.assertFalse(box.mounted())
+                self.assertEqual(self.engines(path), [])
+                staged.assert_kept()
+
+        # The folder made here goes before the profile is read again, which would settle it otherwise.
+        staged.release()
+        self.tidy_staging(staging)
+        self.assertFalse(staging.exists())
+        status = self.call("return V.status(args[0]);", profile_id)
+        self.assertEqual((status["encrypted"], status["locked"], len(status["methods"])), (True, True, 2), status)
+        self.assertEqual(box.vault_path.read_bytes(), key_file)
+        self.call("await P.remove(args[0]);", profile_id)
+
+    def test_16k_the_hold_before_an_engine_starts_names_a_file_system_mounted_inside_the_staged_folder(self):
+        """#1544, #1532: the hold before the Shell starts an engine on a protected profile it read as unlocked (the
+        helper's `hold-for-engine`, #1108) settles the profile too, and is refused ("staging-mounted-inside") when a file
+        system was mounted inside its staged folder after the Shell's own look. The profile panel's "Open" (switchTo,
+        #launchChecked) then says err_staging_mounted_inside, which names the staged folder, as an error, and "Open link
+        in profile" (routing's openIn, #launchRouted) fails with that code. Nothing starts, the link is not requested,
+        the volume stays open (nothing locked or unmounted), the key file is the same, and the folder, the mount and its
+        file are kept.
+
+        A stand-in for the timing only (GATE_HOLD): the Shell looks at the staged folder first (#settled, and routing's
+        #reachable), and with the folder there that look refuses it through `status`, before any hold; the hold meets
+        the mount only when it comes between the two, a moment a test cannot reach from outside. So the check
+        NulavioProfiles.sendOrStart runs before it starts an engine (the hold itself) waits once, there, while the test
+        makes the folder: an empty folder of this user's with another container's volume mounted inside it
+        (tests/lib/staged_mount.py), no protection's, as in test_16h. The pause then runs the real check: the profile's
+        lock state, the helper's hold and its answer, with a real gocryptfs volume at P and one in the folder, are the
+        Shell's and the launcher's own, and nothing is answered for them. Had the hold not refused, an engine would
+        have started and this test would fail. Each folder is taken away before the profile is read again."""
+        msg = lambda key: self.m.execute("return browser.i18n.getMessage(arguments[0]);", [key])  # noqa: E731
+        profile_id, _code = self.create_via_api("Retido", password=PASSWORD, keyring=False)
+        path = self.profile_path(profile_id)
+        box = storage.Container(path)
+        staging = path.with_name(path.name + ".plaintext-migrating")
+        helper = "const { helper } = ChromeUtils.importESModule(args[0] + '/NulavioVault.sys.mjs');"
+
+        def lock() -> None:  # the last clean-up: after the engines were stopped and the folders taken away
+            if box.mounted():
+                self.call(helper + "await helper({op: 'lock', path: args[1]}); return true;", SHELL, str(path))
+
+        self.addCleanup(lock)
+        self.addCleanup(self.call, GATE_OFF)
+        self.addCleanup(self.tidy_staging, staging)
+        # Unlocked as the Vault's unlock page does, without its watcher (test_profile_chooser's starts_unlocked): nothing
+        # locks it again during the test.
+        unlocked = self.call(
+            helper + "return helper({op: 'unlock', path: args[1], method: 'password', secret: args[2], autolock: false});",
+            SHELL,
+            str(path),
+            PASSWORD,
+        )
+        self.assertEqual(unlocked.get("unlocked"), True, unlocked)
+        self.assertTrue(box.mounted())
+        key_file = box.vault_path.read_bytes()
+        said = msg("err_staging_mounted_inside")
+        self.assertIn(".plaintext-migrating", said)
+        self.assertNotEqual(said, msg("err_storage_failed"))
+
+        def at_the_hold(staged: StagedMount) -> None:
+            """Once the launch waits at the hold, the folder and the mount are made, and the launch goes on."""
+            self.assertTrue(harness.wait_until(lambda: self.call(GATE_REACHED), timeout=60), "the launch did not reach the hold")
+            self.assertEqual(self.engines(path), [])
+            staging.mkdir(mode=0o700)
+            staged.mount()
+            self.call(GATE_GO)
+
+        def kept(staged: StagedMount) -> None:
+            self.assertEqual(self.engines(path), [], "started beside the staged folder")
+            self.assertTrue(box.mounted(), "the volume was closed")
+            self.assertEqual(box.vault_path.read_bytes(), key_file)
+            staged.assert_kept()
+            # The folder made here goes before the profile is read again, which would settle it otherwise.
+            staged.release()
+            self.tidy_staging(staging)
+            self.assertFalse(staging.exists())
+            self.call(GATE_OFF)
+
+        with self.subTest("the profile panel"):
+            staged = self.staged_mount(path, "16k-panel")
+            self.call(GATE_HOLD, str(path))
+            self.open_page("profiles/popup.html")
+            row = f".popup__item[data-profile-id='{profile_id}']"
+            shown = "return document.querySelector(arguments[0])?.getAttribute('aria-label') ?? null;"
+            label = harness.wait_until(lambda: self.m.execute(shown, [row]), timeout=20)
+            opens = self.m.execute("return browser.i18n.getMessage('profilesOpenNamed', [arguments[0]]);", ["Retido"])
+            self.assertTrue((label or "").startswith(opens), label)  # read as unlocked: "Open", not "Unlock"
+            self.click(row)
+            at_the_hold(staged)
+            self.assertTrue(harness.wait_until(lambda: self.status_text() == said, timeout=60), self.status_text())
+            line = self.status_line()
+            self.assertEqual((line["text"], line["level"]), (said, "error"), line)
+            self.assertTrue(self.m.execute("return document.querySelector(arguments[0]) !== null;", [row]), "the panel closed")
+            self.shoot("16k-panel-hold-staging-mounted-inside")
+            kept(staged)
+
+        with self.subTest("Open link in profile"):
+            staged = self.staged_mount(path, "16k-routing")
+            self.call(GATE_HOLD, str(path))
+            url = self.server.url("/page/held-beside-the-mount")
+            self.call(
+                "R.__opened = R.openIn(args[0], args[1]).then(v => ({ok: v}), e => ({error: e?.code ?? String(e)}));return true;",
+                profile_id,
+                url,
+            )
+            at_the_hold(staged)
+            self.assertEqual(
+                self.call("const opened = await R.__opened; delete R.__opened; return opened;"),
+                {"error": "staging-mounted-inside"},
+            )
+            self.assertEqual(self.server.requests_to("/page/held-beside-the-mount"), [])
+            kept(staged)
+
+        lock()
+        self.assertFalse(box.mounted())
+        self.assertEqual(self.engines(path), [])
+        self.call("await P.remove(args[0]);", profile_id)
+
+    def test_16l_the_create_page_names_a_staged_folder_with_a_file_system_mounted_inside_it(self):
+        """#1544: the create page's new protected profile, when a file system is mounted inside the staged folder beside
+        the profile it made. The helper's `encrypt` settles the profile first and refuses it ("staging-mounted-inside")
+        before anything is made; the page says err_staging_mounted_inside, which names the staged folder, under its
+        protection step, and shows no recovery code. The profile made for it is taken away again (the Vault's
+        createProtected: never a profile the person takes for protected), no key file is made, nothing starts, and the
+        folder, the mount and its file are kept.
+
+        A stand-in for the timing only (GATE_CREATE): the profile's folder is made by the engine when the page asks for
+        it, with a name of the engine's, and protected right after, so a folder beside it can only come between the
+        two. NulavioProfiles.create waits once, after it made the profile and before it answers, while the test makes
+        the folder: an empty folder of this user's with another container's volume mounted inside it
+        (tests/lib/staged_mount.py), as in test_16h. The page, the Vault's createProtected, the helper's refusal and
+        the removal are the Shell's and the launcher's own, and nothing is answered for them: had `encrypt` not refused,
+        the page would show a recovery code and this test would fail. The folder is taken away afterwards."""
+        msg = lambda key: self.m.execute("return browser.i18n.getMessage(arguments[0]);", [key])  # noqa: E731
+        made_here: dict[str, Path] = {}
+        self.addCleanup(self.call, GATE_OFF)
+        self.addCleanup(lambda: made_here and self.tidy_staging(made_here["staging"]))
+        self.call(GATE_CREATE)
+        self.open_page("vault/create.html")
+        self.wait_state("profile", "step")
+        self.type_into("name", "Criado montado")
+        self.click("#step-profile button[type=submit]")
+        self.wait_state("protection", "step")
+        self.type_into("password", PASSWORD)
+        self.type_into("password2", PASSWORD)
+        self.m.execute("document.querySelector('#step-protection button[type=submit]').click();")
+        made = harness.wait_until(lambda: self.call(GATE_REACHED), timeout=60)
+        self.assertTrue(made, "the page did not make the profile")
+        path = Path(made["path"])
+        staging = path.with_name(path.name + ".plaintext-migrating")
+        made_here["staging"] = staging
+        staged = self.staged_mount(path, "16l")
+        staging.mkdir(mode=0o700)
+        staged.mount()
+        self.call(GATE_GO)
+
+        said = msg("err_staging_mounted_inside")
+        self.assertIn(".plaintext-migrating", said)
+        error = lambda: self.m.execute("return document.getElementById('protection-error').textContent;")  # noqa: E731
+        self.assertTrue(harness.wait_until(lambda: error() == said, timeout=120), error())
+        self.assertEqual(self.state("step"), "protection")  # no recovery code: nothing was protected
+        self.assertEqual(self.m.execute("return document.getElementById('code').dataset.code ?? null;"), None)
+        self.shoot("16l-create-staging-mounted-inside")
+        # Refused before anything was made: no key file, the profile made for it gone again, nothing started.
+        self.assertFalse(staged.box.root.exists())
+        self.assertNotIn(made["id"], self.call("return (await P.list()).profiles.map(p => p.id);"))
+        self.assertEqual(self.engines(path), [], "started beside the staged folder")
+        staged.assert_kept()
+
+        staged.release()
+        self.tidy_staging(staging)
+        self.assertFalse(staging.exists())
 
     def test_17_an_unfinished_recovery_code_replacement_is_undone_and_the_unlock_page_says_so(self):
         """#187: a new recovery code never typed back (the page left) is undone by the next unlock with
