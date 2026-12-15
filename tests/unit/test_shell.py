@@ -643,6 +643,26 @@ class VaultKeyringLeftTest(unittest.TestCase):
         self.assertIn("chaveiro do sistema", locale("pt_BR")["methodsKeyringLeft"]["message"])
 
 
+def vault_helper_refusals() -> dict:
+    """What tests/lib/vault_helper_refusal_driver.mjs prints: each case's answer through the Shell's way to the helper."""
+    from nulavio_launcher.vault import storage
+
+    done = subprocess.run(
+        [
+            "node",
+            str(ROOT / "tests" / "lib" / "vault_helper_refusal_driver.mjs"),
+            str(SHELL / "modules" / "NulavioTools.sys.mjs"),
+            str(SHELL / "modules" / "NulavioVault.sys.mjs"),
+            storage.MOUNTED_INSIDE,  # as the helper writes it, so that the Shell's copy cannot drift from it
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    return json.loads(done.stdout)
+
+
 @requires_node
 class VaultMountedInsideStagingTest(unittest.TestCase):
     """#1493: the helper refuses a folder at P.plaintext-migrating with a file system mounted at a folder inside it as
@@ -655,22 +675,7 @@ class VaultMountedInsideStagingTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        from nulavio_launcher.vault import storage
-
-        done = subprocess.run(
-            [
-                "node",
-                str(ROOT / "tests" / "lib" / "vault_helper_refusal_driver.mjs"),
-                str(SHELL / "modules" / "NulavioTools.sys.mjs"),
-                str(SHELL / "modules" / "NulavioVault.sys.mjs"),
-                storage.MOUNTED_INSIDE,  # as the helper writes it, so that the Shell's copy cannot drift from it
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=True,
-        )
-        cls.cases = json.loads(done.stdout)
+        cls.cases = vault_helper_refusals()
 
     def test_the_helpers_storage_failed_for_a_mount_inside_the_staged_folder_has_a_code_of_its_own(self):
         for name, op in (
@@ -741,6 +746,61 @@ class VaultMountedInsideStagingTest(unittest.TestCase):
         self.assertIn(".plaintext-migrating", pages["pt_BR"])
         for name in ("en-US", "pt-BR"):
             self.assertIn("{ $entry }", chooser[name])
+
+
+@requires_node
+class VaultFolderMountedForgetTest(unittest.TestCase):
+    """#991: the helper's `forget`, which Settings asks before it deletes a protected profile (NulavioProfiles.remove),
+    refuses a file system mounted at or in P.vault before it deletes anything. It answered "busy", which Settings said
+    as err_busy, "Try again in a moment": that fails until the person unmounts it, and named neither the folder nor the
+    step. It has a code of its own now, "vault-folder-mounted", which the Shell's way to the helper passes on as it is
+    (the real helper() and callTool, tests/lib/vault_helper_refusal_driver.mjs), with words in both languages that say
+    nothing was deleted, name the .vault folder and say to unmount it and delete the profile again. One mounted after
+    forget's look is still "busy" (what is left kept), and the next try meets it at the look and names it."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = vault_helper_refusals()
+
+    def test_the_shell_passes_the_code_on_and_any_other_busy_stays_busy(self):
+        said = {"error": "vault-folder-mounted", "name": "VaultError", "asked": ["forget"]}
+        self.assertEqual(self.cases["forget_vault_folder_mounted"], said)
+        self.assertEqual(self.cases["forget_busy"], {"error": "busy", "name": "VaultError", "asked": ["forget"]})
+        self.assertEqual(self.cases["forget_done"], {"answer": {"forgotten": True}, "asked": ["forget"]})
+
+    def test_settings_says_it_by_its_code(self):
+        module = module_text("NulavioProfiles.sys.mjs")
+        start = module.index("  async remove(id, { lastUnprotected = false } = {}) {")
+        remove = module[start : module.index("\n  }\n", start)]
+        # Not caught there: the helper's code reaches the pane, which says err_<code>.
+        self.assertIn('      await lazy.vaultHelper({ op: "forget", path: profile.path });\n', remove)
+        panes = (SHELL / "settings" / "native" / "panes.mjs").read_text(encoding="utf-8")
+        self.assertIn("shell.NulavioProfiles.remove(profile.id, { lastUnprotected: last })", panes)
+        self.assertIn('outcome = { busy: false, error: msg(`err_${code}`) || msg("err_unexpected") };', panes)
+        launcher = (ROOT / "launcher" / "nulavio_launcher" / "vault" / "cli.py").read_text(encoding="utf-8")
+        self.assertIn('"vault-folder-mounted", "a file system is mounted in the profile\'s vault folder', launcher)
+
+    def test_its_words_name_the_vault_folder_and_say_to_unmount_it_in_both_languages(self):
+        words_of = {
+            "en": (
+                ("Nothing was deleted.", ".vault", "the profile was not deleted", "unmount that file system",
+                 "delete the profile again"),
+                ("try again in a moment", "nothing was changed"),
+            ),
+            "pt_BR": (
+                ("Nada foi apagado.", ".vault", "o perfil não foi apagado", "desmonte esse sistema de arquivos",
+                 "apague o perfil de novo"),
+                ("tente de novo em instantes", "nada foi alterado"),
+            ),
+        }  # fmt: skip
+        for name, (said, never) in words_of.items():
+            with self.subTest(locale=name):
+                text = locale(name)["err_vault_folder_mounted"]["message"]
+                for part in said:
+                    self.assertIn(part, text)
+                for part in never:
+                    self.assertNotIn(part, text.lower())
+                self.assertNotEqual(text, locale(name)["err_busy"]["message"])
 
 
 class AssistantForgetKeyringWordsTest(unittest.TestCase):

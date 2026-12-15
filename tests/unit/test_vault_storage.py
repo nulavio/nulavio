@@ -1077,16 +1077,39 @@ class VaultFolderTest(StorageCase):
     def test_forget_deletes_nothing_through_a_file_system_mounted_in_the_vault_folder(self):
         # #991: the helper's `forget` made every folder in P.vault writable by path and deleted it with shutil.rmtree,
         # through a file system mounted there (another of the user's, a maintenance mount left behind). It is refused
-        # now ("busy") before anything is deleted: the key file, the volume and the mount are as they were.
+        # now before anything is deleted: the key file, the volume and the mount are as they were. With a code of its
+        # own, "vault-folder-mounted", which the helper answers as it is and Settings says as err_vault_folder_mounted
+        # (unmount it, then delete again); "busy" was said as "try again in a moment", which no wait fixes.
         prof, _ = self.encrypted_profile()
         box = storage.Container(prof.path)
         kept, locked = self._mounted_with_a_locked_folder(box.root / "extra", "forget-other")
         with self.assertRaises(VaultError) as ctx:
             vault_cli.api_request({"op": "forget", "path": str(prof.path)})
-        self.assertEqual(ctx.exception.code, "busy", str(ctx.exception))
+        self.assertEqual(ctx.exception.code, "vault-folder-mounted", str(ctx.exception))
+        self.assertEqual(self._helper_answer({"op": "forget", "path": str(prof.path)}), {"error": "vault-folder-mounted"})
         self._still_mounted(box.root / "extra", kept, locked)
         self.assertTrue(box.vault_path.exists())
         self.assertTrue(box.exists())
+        unmount_under(box.root / "extra", storage.mounted_paths())  # as the words say: unmounted, and deleted again
+        self.assertEqual(self._helper_answer({"op": "forget", "path": str(prof.path)}), {"forgotten": True})
+        self.assertFalse(box.root.exists())
+
+    def _helper_answer(self, request: dict) -> dict:
+        """The helper's answer to `request` (`vault api`, _api), as the Shell reads it: JSON on standard output."""
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(request))), contextlib.redirect_stdout(out):
+            self.assertEqual(vault_cli._api(argparse.Namespace()), 0)
+        return json.loads(out.getvalue())
+
+    def test_forget_answers_another_busy_as_busy_not_the_vault_folders_code(self):
+        # "vault-folder-mounted" is for a mount at or in P.vault only: a "busy" from the profile's own look before it
+        # (profiles.container(), which settles what was interrupted under the state lock; stood in for here) is still
+        # "busy", and still said as err_busy.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        with mock.patch.object(vault_cli.profiles, "container", side_effect=storage.StorageError("busy", "held")):
+            self.assertEqual(self._helper_answer({"op": "forget", "path": str(prof.path)}), {"error": "busy"})
+        self.assertTrue(box.vault_path.exists())
 
     def test_forget_deletes_nothing_through_a_file_system_mounted_in_the_vault_folder_after_its_look(self):
         # #991: one mounted in P.vault after forget's look is not deleted through either: the deletion goes through
@@ -1105,6 +1128,9 @@ class VaultFolderTest(StorageCase):
             vault_cli.api_request({"op": "forget", "path": str(prof.path)})
         self.assertEqual(ctx.exception.code, "busy", str(ctx.exception))
         self.assertIn("it is kept", str(ctx.exception))
+        self._still_mounted(box.root / "extra", *late[0])
+        # Asked again with it still there, forget meets it at its look and names it ("vault-folder-mounted").
+        self.assertEqual(self._helper_answer({"op": "forget", "path": str(prof.path)}), {"error": "vault-folder-mounted"})
         self._still_mounted(box.root / "extra", *late[0])
         unmount_under(box.root / "extra", storage.mounted_paths())  # once it is gone, forget is asked again and done
         self.assertEqual(vault_cli.api_request({"op": "forget", "path": str(prof.path)}), {"forgotten": True})
