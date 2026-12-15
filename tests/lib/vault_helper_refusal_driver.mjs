@@ -4,6 +4,8 @@
 // P.plaintext-migrating with a file system mounted at a folder inside it as "storage-failed", with the entry and what it
 // is beside it (#991); the Shell says it as "staging-mounted-inside", whose words name that folder (#1493), and so does
 // its hold before an engine starts (holdForStart, `hold-for-engine`, #1532). Any other "storage-failed" stays as it is.
+// The helper's `forget` (before Settings deletes a protected profile) refuses a file system mounted at or in P.vault with
+// a code of its own, "vault-folder-mounted", which the Shell passes on as it is, and any other "busy" stays "busy" (#991).
 // Used by tests/unit/test_shell.py; the real helper's answer is tested in tests/unit/test_vault_storage.py.
 //
 //     node tests/lib/vault_helper_refusal_driver.mjs <NulavioTools module> <NulavioVault module> <what>
@@ -78,6 +80,7 @@ const entry = "/profiles/work.plaintext-migrating";
 const status = () => helper({ op: "status", path: "/profiles/work" });
 const unlock = () => helper({ op: "unlock", path: "/profiles/work", method: "password", secret: "a password" });
 const hold = () => holdForStart("/profiles/work");
+const forget = () => helper({ op: "forget", path: "/profiles/work" });
 const CASES = {
   mounted_inside: [status, { error: "storage-failed", entry, what: mountedInside }],
   mounted_inside_unlock: [unlock, { error: "storage-failed", entry, what: mountedInside }],
@@ -95,6 +98,10 @@ const CASES = {
   hold_busy: [hold, { error: "busy" }],
   hold_locked: [hold, { error: "locked" }],
   hold_held: [hold, { held: true }],
+  // #991: forget's refusal of a mount at or in P.vault, its other "busy", and its answer.
+  forget_vault_folder_mounted: [forget, { error: "vault-folder-mounted" }],
+  forget_busy: [forget, { error: "busy" }],
+  forget_done: [forget, { forgotten: true }],
 };
 
 const out = {};

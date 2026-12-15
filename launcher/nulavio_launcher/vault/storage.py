@@ -357,6 +357,66 @@ def _remove_folder(parent: int, name: str, home: bytes, top: Path, *, keep: bool
             raise
 
 
+def _copy_staged(staging: Path, target: Path) -> None:
+    """Copy the staged folder's files into the protection's volume mounted at `target` (#991), as shutil.copytree and
+    shutil.copy2 did (links as links, modes, times, extended attributes), but read through handles, never through
+    another mount. The strict look before the rename refuses a file system mounted inside P; one mounted in the staged
+    folder after it was read by path, its files copied into the volume in place of the ones it covers, and the receipt
+    then published for a copy without them. Here every folder and file is opened with O_NOFOLLOW relative to its
+    folder's handle, and must be on the mount the staged folder's parent is on (by mount id, _mount_id, as
+    _remove_tree() goes) before anything is read from it; one whose mount id cannot be read is refused too. A refusal
+    is "storage-failed" before the receipt, so the caller undoes the protection and the staged files and the mount are
+    kept. Anything but a folder, a link or a regular file (a FIFO, a socket) is refused, as the copy by path failed on
+    it."""
+    parent = os.open(staging.parent, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        home = _mount_id(parent)
+        if home is None:
+            raise StorageError("storage-failed", f"the mount of {printable(staging.parent.name)} cannot be read: nothing copied")
+        _copy_folder(parent, staging.name, home, staging, target, top=True)
+    finally:
+        os.close(parent)
+
+
+def _copy_folder(parent: int, name: str, home: bytes, staging: Path, dest: Path, *, top: bool) -> None:
+    """_copy_staged()'s walk of the folder `name` in the folder whose handle is `parent`, into `dest` (made here, with
+    the folder's modes and times once it is full, unless `top`: the volume's root keeps its own)."""
+    refused = f"a file system is mounted in {printable(staging.name)}, or its mount is unknown: nothing on it is copied"
+    held = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+    try:
+        if _mount_id(held) != home:
+            raise StorageError("storage-failed", refused)
+        folder = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=held)  # "." never crosses a mount
+    finally:
+        os.close(held)
+    try:
+        if not top:
+            os.mkdir(dest)
+        for entry in os.listdir(folder):
+            info = os.stat(entry, dir_fd=folder, follow_symlinks=False)
+            to = dest / entry
+            if stat.S_ISLNK(info.st_mode):
+                os.symlink(os.readlink(entry, dir_fd=folder), to)
+                os.utime(to, ns=(info.st_atime_ns, info.st_mtime_ns), follow_symlinks=False)
+            elif stat.S_ISDIR(info.st_mode):
+                _copy_folder(folder, entry, home, staging, to, top=False)
+            elif stat.S_ISREG(info.st_mode):
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+                source = os.open(entry, flags, dir_fd=folder)
+                try:
+                    if _mount_id(source) != home or not stat.S_ISREG(os.fstat(source).st_mode):
+                        raise StorageError("storage-failed", refused)
+                    shutil.copy2(f"/proc/self/fd/{source}", to)  # the file this handle holds, not a lookup by name
+                finally:
+                    os.close(source)
+            else:
+                raise StorageError("storage-failed", f"{printable(entry)} in {printable(staging.name)} is not a file or a folder")
+        if not top:
+            shutil.copystat(f"/proc/self/fd/{folder}", dest)
+    finally:
+        os.close(folder)
+
+
 class UnsafeVaultPath(StorageError, paths.UnsafePathError):
     """P.vault, or a file in it, that the Vault would follow to another folder or share with another file (I9, #841).
     A StorageError ("storage-failed") for the helper's answer and `nulavio vault`; a paths.UnsafePathError for the
@@ -2410,12 +2470,7 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
                     vault.save()
                     container.init(vault)
                     container.mount(vault)
-                    for item in staging.iterdir():
-                        target = path / item.name
-                        if item.is_dir() and not item.is_symlink():
-                            shutil.copytree(item, target, symlinks=True)
-                        else:
-                            shutil.copy2(item, target, follow_symlinks=False)
+                    _copy_staged(staging, path)  # never through a file system mounted in it since the look (#991)
                     container.unmount()
                 except BaseException:
                     _undo(path, staging)
@@ -2557,11 +2612,9 @@ def _rekey_remove_staging(box: Container) -> None:
             if Container._is_mounted(where):
                 raise StorageError("busy", "a volume is still mounted for a new key")
             os.rmdir(where)  # empty, or this stops here
-    cipher = staging / "cipher"
-    if cipher.exists():
-        for dirpath, _dirs, _files in os.walk(cipher):
-            os.chmod(dirpath, 0o700)
-        shutil.rmtree(cipher)
+    # Through handles, never on another mount (_remove_tree, #991): a file system mounted in the new volume's
+    # encrypted folder is "busy", kept as it is, and the rest is removed the next time (recover_rekey).
+    _remove_tree(staging / "cipher", code="busy")
     for leftover in staging.iterdir():
         leftover.unlink()  # the new key file, its copy, a temporary one
     with contextlib.suppress(FileNotFoundError):
@@ -2722,10 +2775,7 @@ def _rekey_finish(box: Container) -> None:
         if (staging / name).exists():
             os.replace(staging / name, box.root / name)
     _fsync_dir(box.root)
-    if old_cipher.exists():
-        for dirpath, _dirs, _files in os.walk(old_cipher):
-            os.chmod(dirpath, 0o700)
-        shutil.rmtree(old_cipher)
+    _remove_tree(old_cipher, code="busy")  # never through a file system mounted in it (#991): kept, and "busy"
     _rekey_remove_staging(box)  # the marker first
     _fsync_dir(box.root)
 

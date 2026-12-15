@@ -30,7 +30,9 @@ from .storage import (
     MountedInProfile,
     StorageError,
     UnsafeStaging,
+    _remove_tree,
     encrypt_existing,
+    mounted_paths,
     rekey_space,
     resolved_folder,
     signals_as_exceptions,
@@ -949,9 +951,23 @@ def api_request(request: dict) -> dict:
             # A new key that was interrupted and not settled yet (its state lock refused, say): a copy may still be
             # mounted under rekey/, and nothing is deleted through a volume (#952 review, round 3).
             raise StorageError("storage-failed", "an interrupted new key is not settled yet")
-        for dirpath, _dirs, _files in os.walk(box.root):
-            os.chmod(dirpath, 0o700)
-        shutil.rmtree(box.root)
+        # Anything mounted at or in P.vault (a maintenance mount, another file system of the user's) is not the key
+        # file's to delete through (#991): refused before anything is removed, read strictly, with a code of its own
+        # ("vault-folder-mounted"), whose words say to unmount it and delete the profile again; "busy" would be said as
+        # "try again in a moment", which no wait fixes. One mounted there after this look is refused by the deletion
+        # itself, which goes through handles and stops at a mount point, with it and what is left kept: "busy", as for
+        # the other clean-ups, and the next forget meets it at this look and names it (Settings asks forget only while
+        # vault.json is there, which that first try may have deleted).
+        try:
+            vault_folder = box.root.parent.resolve() / box.root.name
+            inside = any(Path(mount).is_relative_to(vault_folder) for mount in mounted_paths(strict=True))
+        except (OSError, RuntimeError) as exc:
+            raise StorageError("storage-failed", f"the mount table could not be read ({type(exc).__name__})") from None
+        if inside:
+            raise StorageError(
+                "vault-folder-mounted", "a file system is mounted in the profile's vault folder: nothing was deleted"
+            )
+        _remove_tree(box.root, code="busy")
         os.chmod(prof.path, 0o700)
         log_event("vault.forget", profile=prof.name)
         return {"forgotten": True}
