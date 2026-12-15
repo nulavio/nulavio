@@ -651,7 +651,7 @@ class VaultMountedInsideStagingTest(unittest.TestCase):
     listing's JSON does, and the Shell's way to it (NulavioVault's helper, through the real NulavioTools callTool:
     tests/lib/vault_helper_refusal_driver.mjs) says it as "staging-mounted-inside", which the chooser, the profile
     panel, Settings, routing and the Vault's pages treat as the other refusals at the staging path. Any other
-    "storage-failed" stays as it is."""
+    "storage-failed" stays as it is. The hold before an engine starts (holdForStart) too since #1532."""
 
     @classmethod
     def setUpClass(cls):
@@ -689,10 +689,23 @@ class VaultMountedInsideStagingTest(unittest.TestCase):
             ("what_of_another_code", "staging-refused"),
             ("staging_refused", "staging-refused"),
             ("hold_storage_failed", "storage-failed"),
+            ("hold_other_what", "storage-failed"),
+            ("hold_busy", "hold-busy"),
+            ("hold_locked", "locked"),
         ):
             with self.subTest(name):
                 self.assertEqual(self.cases[name]["error"], code, self.cases[name])
         self.assertEqual(self.cases["answered"]["answer"], {"encrypted": True, "locked": True, "methods": []})
+        self.assertEqual(self.cases["hold_held"], {"answer": "held", "asked": ["hold-for-engine"]})
+
+    def test_the_hold_before_an_engine_starts_says_it_with_the_same_code(self):
+        """#1532: the hold before an engine starts on a profile read as unlocked (holdForStart, the helper's
+        `hold-for-engine`, #1108) meets the same refusal when it settles the profile, and the helper answers it with the
+        entry and what it is beside "storage-failed" now. The real holdForStart, through the real helper and callTool,
+        throws "staging-mounted-inside" for it, which the chooser's hold(), the profile menus and routing read as the
+        refusals at the staging path."""
+        said = {"error": "staging-mounted-inside", "name": "VaultError", "asked": ["hold-for-engine"]}
+        self.assertEqual(self.cases["hold_mounted_inside"], said)
 
     def test_its_words_name_the_staged_folder_and_say_to_move_nothing_in_both_languages(self):
         """The words follow `nulavio run`'s (vault.cli MOUNTED_INSIDE_WORDS) and the policy for an interrupted

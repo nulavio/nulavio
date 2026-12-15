@@ -654,11 +654,14 @@ class NulavioRoutingClass {
       if (lock === "unlocked") {
         // Held by the Vault's tools until the engine started next has it, so its auto-lock watcher does not unmount it
         // under that engine (#1108); its volume gone by now, it is locked. Any other refusal of the hold starts nothing.
+        // A file system mounted inside the staged folder, which the hold meets as it settles the profile, is the
+        // refusal at the staging path that `status` gives for it (#1493, #1532): failed with as such, so that a rule's
+        // held link keeps its code for the blocked page's words, as HELD_REFUSALS does for `status`.
         try {
           await lazy.holdForStart(profile.path);
         } catch (e) {
-          if (e?.code === "locked") {
-            fail("locked");
+          if (e?.code === "locked" || e?.code === "staging-mounted-inside") {
+            fail(e.code);
           }
           throw e;
         }

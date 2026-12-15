@@ -17,7 +17,9 @@
 // asked, which Nulavio pages opened (the unlock page, the blocked page) and what was logged.
 //
 //     node tests/lib/routing_open_in_driver.mjs <NulavioRouting module> <NulavioRouter module> <NulavioProfiles module>
-//         <NulavioVault module>
+//         <NulavioVault module> <what>
+//
+// <what>: the launcher's storage.MOUNTED_INSIDE, as the helper writes it beside "storage-failed" (#1493, #1532).
 
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -659,10 +661,15 @@ const unmountedWhileHeldBack = request => {
   return holdAnswers(request);
 };
 // The helper refuses the hold (#1464): "busy" while another change holds the profile's state lock, which holdForStart
-// says as "hold-busy"; any other refusal ("storage-failed" here) is passed on as the helper said it.
-const holdRefused = code => () => {
-  throw Object.assign(new Error("the hold was refused"), { code });
+// says as "hold-busy"; any other refusal ("storage-failed" here) is passed on as the helper said it. `beside`: what the
+// helper's answer says beside the code, which callTool keeps as the error's `what` (#1493): with "storage-failed" for a
+// file system mounted inside the staged folder (#1532), which NulavioVault's helper says as "staging-mounted-inside".
+const holdRefused = (code, beside = {}) => () => {
+  throw Object.assign(new Error("the hold was refused"), { code, ...beside });
 };
+const MOUNTED_INSIDE = process.argv[6];
+const mountedInside = holdRefused("storage-failed", { what: MOUNTED_INSIDE });
+const otherWhat = holdRefused("storage-failed", { what: "a folder whose mounts cannot be checked (OSError)" });
 
 const results = {
   running: await openIn(2, "https://bank.example/page"),
@@ -672,6 +679,8 @@ const results = {
   unmounted_before_start: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: unmountedWhileHeldBack }),
   hold_busy: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: holdRefused("busy") }),
   hold_storage_failed: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: holdRefused("storage-failed") }),
+  hold_mounted_inside: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: mountedInside }),
+  hold_other_what: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: otherWhat }),
   cold: await openIn(2, "https://bank.example/page", { running: false }),
   unlocked: await openIn(2, "https://bank.example/page", { lock: "unlocked" }),
   current: await openIn(1, "https://bank.example/page"),
@@ -740,6 +749,9 @@ results.rule = {
   locks_on_send: await routed({ lock: "unlocked", running: false, lockOnSend: true }), // #1106
   unlocked_cold: await routed({ lock: "unlocked", running: false, onTool: holdAnswers }), // #1108
   unmounted_before_start: await routed({ lock: "unlocked", running: false, onTool: unmountedWhileHeldBack }),
+  hold_storage_failed: await routed({ lock: "unlocked", running: false, onTool: holdRefused("storage-failed") }),
+  hold_mounted_inside: await routed({ lock: "unlocked", running: false, onTool: mountedInside }), // #1532
+  hold_other_what: await routed({ lock: "unlocked", running: false, onTool: otherWhat }),
   deleted_before_start: await routed({ running: false, onLockRead: n => n === 2 && profiles.delete(2) }), // #1106 review
   id_reused_before_start: await routed({ running: false, onLockRead: n => n === 2 && profiles.set(2, HEIR) }),
   staged_plain_undone: await routed({ running: false, staged: true, settle: undone }),

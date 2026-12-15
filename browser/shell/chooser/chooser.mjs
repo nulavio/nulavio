@@ -722,7 +722,9 @@ function atStartup(document) {
  * profile's chooser, whose launch is held by the Shell's own check (atStartup). LOCKED when its
  * volume is gone by now: the caller asks for it as for a locked profile. Otherwise nothing is started, and a notice
  * says why (false): another change to the profile in progress ("hold-busy"), the tools not answering ("helper-failed":
- * they are there, since without them the profile starts unheld, so not the "missing" words, #1464), or anything else.
+ * they are there, since without them the profile starts unheld, so not the "missing" words, #1464), a file system
+ * mounted inside the staged folder, which the hold meets as it settles the profile ("staging-mounted-inside": the notice
+ * that names that folder, as for the same refusal met by `status`, #1493, #1532), or anything else.
  */
 async function hold(document, profile) {
   if (!atStartup(document)) {
@@ -746,6 +748,9 @@ async function hold(document, profile) {
     }
     if (e?.code === "helper-failed") {
       return await noticeDialog(document, t("helper-failed-headline"), t("helper-failed"));
+    }
+    if (e?.code === "staging-mounted-inside") {
+      return await stagingRefused(document, profile, e.code);
     }
     if (UNAVAILABLE.has(e?.code ?? "")) {
       return await noticeDialog(document, t("unavailable-headline"), t("storage-missing"));
