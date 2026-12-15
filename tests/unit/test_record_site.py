@@ -255,10 +255,66 @@ class WindowReadyTest(unittest.TestCase):
             self.assertIn(record_site.TABS_LOADED, script)
             self.assertTrue(script.endswith("return loaded;"), script)
 
-    def settle(self, clears_after: int | None):
-        """blocker_settled on a window whose late mark goes once `clears_after` reloads were made (never, for None)."""
+    PAGE = "http://127.0.0.1:4040/recipes"
+    ERROR = "about:neterror?e=connectionFailure&u=http%3A//127.0.0.1%3A4040/recipes"
+
+    def ready(self, opened: list):
+        """window_ready on a window whose OPEN_PAGES script reports `opened`; returns its error and the later steps run."""
+        later = []
+
+        def chrome(script):
+            return "en-US" if script == "return Services.locale.appLocaleAsBCP47;" else None
+
+        def chrome_async(_m, script, *_args):
+            return opened if script == record_site.OPEN_PAGES else None
+
+        with (
+            unittest.mock.patch.object(record_site, "chrome_async", chrome_async),
+            unittest.mock.patch.object(record_site, "blocker_settled", lambda _m: later.append("blocker")),
+            unittest.mock.patch.object(record_site, "follow_selected_tab", lambda _m: later.append("follow")),
+        ):
+            try:
+                record_site.window_ready(unittest.mock.Mock(chrome=chrome), [self.PAGE], "en-US")
+                error = None
+            except RuntimeError as raised:
+                error = raised
+        return error, later
+
+    def test_a_window_whose_page_opened_on_an_error_page_is_not_filmed(self):
+        error, later = self.ready([[self.PAGE, self.ERROR]])
+        self.assertRegex(str(error), "did not load its page")
+        self.assertEqual(later, [])
+        self.assertEqual(self.ready([[self.PAGE, self.PAGE]]), (None, ["blocker", "follow"]))
+
+    def routed(self, shown: str):
+        """routed_page_shown on a work window whose selected tab shows `shown` once it is no longer busy."""
+        scripts = []
+
+        def chrome(script):
+            scripts.append(script)
+            return {record_site.ROUTED_NOTICE: "Opened here by a rule", record_site.ROUTED_BUSY: False}.get(script)
+
+        def chrome_async(_m, script, *_args):
+            self.assertEqual(script, record_site.SELECTED_LOADED)
+            return [["http://localhost:4040/intranet", shown]]
+
+        with (
+            unittest.mock.patch.object(record_site, "chrome_async", chrome_async),
+            unittest.mock.patch.object(record_site.time, "sleep"),
+        ):
+            said = record_site.routed_page_shown(unittest.mock.Mock(chrome=chrome))
+        self.assertEqual(scripts, [record_site.ROUTED_SELECT, record_site.ROUTED_NOTICE, record_site.ROUTED_BUSY])
+        return said
+
+    def test_a_routed_tab_on_an_error_page_is_not_filmed(self):
+        self.assertEqual(self.routed("http://localhost:4040/intranet"), "Opened here by a rule")
+        with self.assertRaisesRegex(RuntimeError, "did not load its page"):
+            self.routed("about:neterror?e=connectionFailure&u=http%3A//localhost%3A4040/intranet")
+
+    def settle(self, clears_after: int | None, reloaded: str = PAGE):
+        """blocker_settled on a window whose late mark goes once `clears_after` reloads were made (never, for None),
+        and whose tab shows `reloaded` after each reload."""
         reloads, looks = [], []
-        page = "http://127.0.0.1:4040/recipes"
 
         def chrome(script):
             self.assertEqual(script, record_site.BLOCKER_LATE)
@@ -268,7 +324,7 @@ class WindowReadyTest(unittest.TestCase):
         def reload(_m, script):
             self.assertEqual(script, record_site.RELOAD_PAGES)
             reloads.append(script)
-            return [[page, page]]
+            return [[self.PAGE, reloaded]]
 
         with (
             unittest.mock.patch.object(record_site, "chrome_async", reload),
@@ -295,6 +351,11 @@ class WindowReadyTest(unittest.TestCase):
 
     def test_a_window_that_is_never_marked_is_not_reloaded(self):
         self.assertEqual(self.settle(clears_after=0)[:2], (None, 0))
+
+    def test_a_reload_that_ends_on_an_error_page_fails_at_once(self):
+        error, reloads, _looks = self.settle(clears_after=None, reloaded=self.ERROR)
+        self.assertRegex(str(error), "did not load its page")
+        self.assertEqual(reloads, 1)
 
 
 class WatchTest(unittest.TestCase):

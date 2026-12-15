@@ -818,6 +818,26 @@ def window_ready(m, pages: list[str], locale: str) -> None:
     follow_selected_tab(m)
 
 
+ROUTED_SELECT = (
+    "const t = gBrowser.tabs.find(t => t.linkedBrowser.currentURI.spec.endsWith('/intranet')); gBrowser.selectedTab = t;"
+)
+ROUTED_NOTICE = (
+    "const n = document.querySelector('#nulavio-band-widget .nv-band-route');"
+    "return n && !n.hidden ? n.textContent.trim() : null;"
+)
+ROUTED_BUSY = "return gBrowser.selectedTab.hasAttribute('busy');"
+
+
+def routed_page_shown(child) -> str:
+    """Select the tab the rule opened in the work profile and wait for the band's note that the rule opened it, then
+    for the page itself: not busy, and not an error page at its address. Returns the note."""
+    child.chrome(ROUTED_SELECT)
+    said = wait(lambda: child.chrome(ROUTED_NOTICE), 15, "the band's note that the rule opened it")
+    wait(lambda: not child.chrome(ROUTED_BUSY), 15, "the routed page loaded")
+    pages_loaded(chrome_async(child, SELECTED_LOADED))
+    return said
+
+
 def follow_selected_tab(m) -> None:
     """Point the driver's content context at the window's selected tab (tabs were replaced under it)."""
     want = m.chrome("return gBrowser.selectedBrowser.currentURI.spec;")
@@ -1145,17 +1165,7 @@ class Scenes:
         wait(lambda: any(u.endswith("/intranet") for u in child.chrome(tabs)), 30, "the link in the work profile")
         if any(u.endswith("/intranet") for u in m.chrome(tabs)):
             raise RuntimeError("the link was loaded in the personal profile too")
-        select = (
-            "const t = gBrowser.tabs.find(t => t.linkedBrowser.currentURI.spec.endsWith('/intranet')); gBrowser.selectedTab = t;"
-        )
-        child.chrome(select)
-        notice = (
-            "const n = document.querySelector('#nulavio-band-widget .nv-band-route');"
-            "return n && !n.hidden ? n.textContent.trim() : null;"
-        )
-        said = wait(lambda: child.chrome(notice), 15, "the band's note that the rule opened it")
-        wait(lambda: not child.chrome("return gBrowser.selectedTab.hasAttribute('busy');"), 15, "the routed page loaded")
-        pages_loaded(chrome_async(child, SELECTED_LOADED))  # the page itself, not an error page at its address
+        said = routed_page_shown(child)
         time.sleep(ROUTED_SETTLE)  # the tab's own loading animation is over before the frame the poster is made from
         if fx.hits.count("/intranet") != 1:
             raise RuntimeError(f"the routed page was requested {fx.hits.count('/intranet')} times")
