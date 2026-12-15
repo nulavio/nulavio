@@ -1,5 +1,8 @@
 package net.nulavio.nv1;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -89,8 +92,22 @@ public final class Json {
 
     // -- parsing --------------------------------------------------------------------------
 
+    /**
+     * Reads strict UTF-8, as the desktop does (#1498): {@code new String(data, UTF_8)} would turn malformed bytes
+     * into U+FFFD, which the desktop refuses (#1506).
+     */
     public static Map<String, Object> parseObject(byte[] data) {
-        return parseObject(new String(data, StandardCharsets.UTF_8));
+        String text;
+        try {
+            text = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(data))
+                    .toString();
+        } catch (CharacterCodingException e) {
+            throw new PhoneRejected("bad-message");
+        }
+        return parseObject(text);
     }
 
     @SuppressWarnings("unchecked")

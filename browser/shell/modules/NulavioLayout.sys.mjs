@@ -21,6 +21,7 @@ export const PREF_IMMERSIVE = "nulavio.layout.immersive";
 export const ADOPTED_LAUNCHER_WIDTH = 224;
 const PRESETS = Object.freeze({ lateral: "always-show", top: "hide-on-close", focus: "expand-on-hover" });
 const SIDEBAR_PREFS = ["sidebar.verticalTabs", "sidebar.visibility", "sidebar.revamp"];
+const LATERAL_SELECTED = "nulavio-lateral-selected";
 const OBSERVED_PREFS = [...SIDEBAR_PREFS, PREF_CHOICE_PENDING];
 // Note: SidebarManager.init() automatically writes sidebar.visibility="hide-on-close"
 // when verticalTabs is false, so "hide-on-close" in memory alone is not a prior-session signal.
@@ -47,6 +48,7 @@ ChromeUtils.defineLazyGetter(lazy, "ClipboardHelper", () =>
 ChromeUtils.defineESModuleGetters(lazy, {
   CustomizableUI: "moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs",
   NetUtil: "resource://gre/modules/NetUtil.sys.mjs",
+  NulavioAI: "resource://builtin-addons/nulavio-shell/modules/NulavioAI.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
 });
 
@@ -528,6 +530,11 @@ async function applyPreset(target, preset, ticket) {
         // Showing the launcher affects only its expansion/visibility, keeping
         // open panels, widths, position, tools and tab/group data intact.
         showLauncher(sidebar._state, preset === "lateral");
+        if (preset === "lateral") {
+          // Selecting Lateral explicitly replaces a temporary Immersive expansion even
+          // when neither native preference changes. Only notify windows we actually updated.
+          Services.obs.notifyObservers(w, LATERAL_SELECTED);
+        }
         // The engine drops a hover toggle that a later one superseded (_expandOnHoverToggleID).
         await sidebar.toggleExpandOnHover(preset === "focus");
         if (!current()) {
@@ -568,7 +575,8 @@ export const NulavioLayout = {
       setAdoptionMarkers(false);
       return "unavailable";
     }
-    const nonInteractive = Boolean(Services.prefs.getStringPref("nulavio.ai.workspace", ""))
+    // An agent's window by NulavioAI's test of the mark, never the pref alone: a killed bridge leaves it behind (#827).
+    const nonInteractive = Boolean(lazy.NulavioAI.workspaceAgentNow())
       || Services.prefs.getBoolPref("nulavio.profile.temporary", false);
     setAdoptionMarkers(!nonInteractive);
     scheduleInitialLateralCommit();
@@ -619,7 +627,7 @@ export const NulavioLayout = {
       }
     }
     const nonInteractive = lazy.PrivateBrowsingUtils.isWindowPrivate(win)
-      || Boolean(Services.prefs.getStringPref("nulavio.ai.workspace", ""))
+      || Boolean(await lazy.NulavioAI.workspaceAgent()) // not the pref alone (#827)
       || Services.prefs.getBoolPref("nulavio.profile.temporary", false);
     // QA B-3: a marker pinned by the administrator (autoconfig) is not a choice the person can
     // close, so it never shows the one-time card.
@@ -756,6 +764,11 @@ export const NulavioLayout = {
     const changed = () => {
       if (active) listener();
     };
+    // A temporary Immersive expansion can become permanent without a DOM
+    // mutation. Read the saved state after the window observer has updated it.
+    const onLateralSelected = win => {
+      if (win === currentWin) win.queueMicrotask(changed);
+    };
     const onWindowUnload = () => {
       unsubscribe();
     };
@@ -815,6 +828,7 @@ export const NulavioLayout = {
         currentBrowser = null;
       }
       detachWindow();
+      Services.obs.removeObserver(onLateralSelected, LATERAL_SELECTED);
       for (const pref of OBSERVED_PREFS) Services.prefs.removeObserver(pref, changed);
     }
     if (currentBrowser) {
@@ -827,6 +841,7 @@ export const NulavioLayout = {
     } else {
       attachWindow(initialWin);
     }
+    Services.obs.addObserver(onLateralSelected, LATERAL_SELECTED);
     for (const pref of OBSERVED_PREFS) Services.prefs.addObserver(pref, changed);
     return unsubscribe;
   },

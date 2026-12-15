@@ -20,6 +20,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   callTool: "resource://builtin-addons/nulavio-shell/modules/NulavioTools.sys.mjs",
   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
   engineOnProfile: "resource://builtin-addons/nulavio-shell/modules/NulavioEngineLock.sys.mjs",
+  holdForStart: "resource://builtin-addons/nulavio-shell/modules/NulavioVault.sys.mjs",
   profileLockState: "resource://builtin-addons/nulavio-shell/modules/NulavioVaultState.sys.mjs",
   PENDING_FILE: "resource://builtin-addons/nulavio-shell/modules/NulavioSearch.sys.mjs",
   validatePending: "resource://builtin-addons/nulavio-shell/modules/NulavioSearch.sys.mjs",
@@ -54,10 +55,17 @@ export const PREF_START_CHOOSER = "nulavio.profiles.startChooserAdopted";
 export const PREF_START_PROFILE = "nulavio.profiles.startProfile";
 // On SelectableProfileService.launchInstance once Nulavio's lock check stands in front of it: the engine's own method.
 const GUARDED = Symbol.for("nulavio.profiles.launchGuard");
+// The bar that says why a launch from the engine's menus started nothing (#1464), in the words the profile panel and
+// Settings show for that refusal.
+const REFUSED_BAR = "nulavio-launch-refused";
+// How long a refusal's bar waits for the one before it to be in place, so that it replaces that one (#1464).
+const REFUSAL_WAIT_MS = 5000;
 // The Vault helper's refusals of what is at `P.plaintext-migrating` for what it is (the launcher's vault.cli
 // STAGING_CODES): each has words of its own (err_*, the chooser's notices) that say what to do, which no wait helps.
-// Passed on as they are by #settled (#1186); any other code of the helper's there is "migrating".
-const STAGING_REFUSALS = new Set(["staging-refused", "staging-unproven", "profile-folder-refused"]);
+// Passed on as they are by #settled (#1186); any other code of the helper's there is "migrating". With them, a folder
+// there with a file system mounted inside it, the helper's "storage-failed" that NulavioVault's helper says as
+// "staging-mounted-inside" (#991, #1493): "migrating" asked the person to wait for something no wait fixes.
+const STAGING_REFUSALS = new Set(["staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside"]);
 // The engine's flag that brings a running profile's window forward (SelectableProfileService's COMMAND_LINE_ACTIVATE):
 // what its launchInstance sends a running instance when there are no addresses, and starts the engine with otherwise.
 // The Shell sends it itself for a profile's window (#1334), so an engine update checks that launchInstance still does
@@ -212,6 +220,11 @@ export function startingProfileName(toolkitName) {
   return WebExtensionPolicy.getByID("shell@nulavio.net")?.extension?.localizeMessage("templatePersonal") || "Personal";
 }
 
+/** The Shell's own message `key` (its _locales), or "" when it has none or the Shell is not there. */
+function shellMessage(key) {
+  return WebExtensionPolicy.getByID("shell@nulavio.net")?.extension?.localizeMessage(key) || "";
+}
+
 function checkColor(color) {
   if (!COLORS.includes(color)) {
     fail("invalid-color");
@@ -243,6 +256,8 @@ class NulavioProfilesClass {
   // Profile directory -> the time before which nothing is sent there while a start is in flight (STALL_FACTOR); gone once
   // something shows that no engine there holds the name without answering.
   #stalled = new Map();
+  // The menus' refusal bars, one at a time in the order they came (#1464): what the next one waits for.
+  #refusals = Promise.resolve();
 
   get #service() {
     return lazy.SelectableProfileService;
@@ -934,9 +949,21 @@ class NulavioProfilesClass {
    * at the staging path that is refused for what it is, read here or by the helper (#1069, #1186; their words say what
    * to do, as the chooser's do), "not-found" when the profile was deleted, or its id given to another, while it was
    * read; with the lock state's own error when that cannot be read.
+   *
+   * `path`: the directory of the profile the caller checked (the unlock page bound to it, the Vault's unlock of it), or
+   * null. With one, the profile is switched to by id and directory (#1169): a profile that has the id at another
+   * directory, a new one that got a deleted profile's id after the caller's check, fails with "not-found" before
+   * anything is read of it, started or brought forward. The comparison is made on the record the id names now, in the
+   * same turn as that lookup; #launchChecked compares it again after its own last wait, before anything is sent.
    */
-  async switchTo(id) {
+  async switchTo(id, path = null) {
+    if (path !== null && typeof path !== "string") {
+      fail("bad-request");
+    }
     const profile = await this.#profile(id);
+    if (path !== null && profile.path !== path) {
+      fail("not-found");
+    }
     if (profile.id === this.#service.currentProfile?.id) {
       return { action: "current" };
     }
@@ -961,6 +988,9 @@ class NulavioProfilesClass {
     if (done === "profile-folder-refused") {
       fail("profile-folder-refused"); // the profile's own folder is a file, a link or another user's (#1192)
     }
+    if (done === "staging-mounted-inside") {
+      fail("staging-mounted-inside"); // a file system mounted inside the staged folder: nothing to move (#991, #1493)
+    }
     fail("migrating"); // a protection it cannot settle now (#1033), or a lock that names a live process (#1043)
   }
 
@@ -978,6 +1008,8 @@ class NulavioProfilesClass {
    * is settled first, as the chooser does, or nothing is started (#settled, #1033). The state is read at each launch,
    * from the profile's files, as switchTo() and routing read it. Of several addresses meant for a locked profile, the
    * unlock page carries the first. In an engine an agent drives, they start nothing (agent-window, as switchTo()).
+   * A launch refused for any other reason (the hold's refusals, an interrupted protection, an entry refused at the
+   * staging path, a profile gone) starts nothing and says why in a bar of the window (#1464), where it was only logged.
    */
   guardLaunches() {
     const service = this.#service;
@@ -985,10 +1017,59 @@ class NulavioProfilesClass {
       return;
     }
     const guarded = (profile, urls) => {
-      this.#launchChecked(profile, urls).catch(e => console.error("Nulavio profiles: launch", e));
+      const origin = Services.wm?.getMostRecentWindow?.("navigator:browser") ?? null;
+      this.#launchChecked(profile, urls).then(
+        done => {
+          if (done !== "launched" && done !== "unlock") {
+            this.#sayRefused(done, origin); // logged where it was decided
+          }
+        },
+        e => {
+          console.error("Nulavio profiles: launch", e);
+          this.#sayRefused(e?.code, origin);
+        }
+      );
     };
     guarded[GUARDED] = service.launchInstance;
     service.launchInstance = guarded;
+  }
+
+  /**
+   * Why a launch from the engine's menus started nothing (#1464): a bar in the browser window where the launch started
+   * (captured before the async check, falling back to the most recent browser window if it closed meanwhile), in the
+   * words the profile panel and Settings show for the same refusal: the Shell's `err_<code>` message, or err_unexpected
+   * for a code it has no message for (as lib/ui.js errorText). A later refusal replaces it. Bars are shown one at a
+   * time, in the order the refusals came: the engine's appendNotification waits before it puts a window's first bar in
+   * place, and a refusal meanwhile would not see that bar to replace it (as NulavioRouting.showRefusal, #1167); the next
+   * one waits for that for REFUSAL_WAIT_MS at most. With no browser window, or without the Shell's messages, nothing is
+   * shown, and the refusal stays logged.
+   */
+  #sayRefused(code, origin = null) {
+    const turn = this.#refusals.then(() => {
+      const win = origin && !origin.closed ? origin : Services.wm?.getMostRecentWindow?.("navigator:browser") ?? null;
+      const box = win && !win.closed ? win.gNotificationBox : null;
+      const key = typeof code === "string" && /^[a-z][a-z-]{0,63}$/.test(code) ? `err_${code.replaceAll("-", "_")}` : null;
+      const label = (key && shellMessage(key)) || shellMessage("err_unexpected");
+      if (!box || !label) {
+        return null;
+      }
+      box.getNotificationWithValue(REFUSED_BAR)?.close();
+      return { appended: box.appendNotification(REFUSED_BAR, { label, priority: box.PRIORITY_WARNING_MEDIUM }, []) };
+    });
+    this.#refusals = turn
+      .then(async shown => {
+        if (!shown) {
+          return;
+        }
+        let timer;
+        try {
+          await Promise.race([shown.appended, new Promise(resolve => (timer = lazy.setTimeout(resolve, REFUSAL_WAIT_MS)))]);
+        } finally {
+          lazy.clearTimeout(timer);
+        }
+      })
+      .catch(() => {});
+    turn.catch(e => console.error("Nulavio profiles: refusal bar", e));
   }
 
   /** The engine's own launchInstance again (the Shell stopped without the application). */
@@ -1036,7 +1117,7 @@ class NulavioProfilesClass {
    * folder of another user's or a mount, one beside a P that holds files, an unproven protected copy, a profile folder
    * that is a file, a link or another user's); "migrating" for anything else (an entry that cannot be looked up, which
    * may be the protection's own folder, a helper that failed otherwise, staged files still there). The engine's menus
-   * show no notice for it (the chooser does); switchTo() and routing fail with that reason, whose words say what to do.
+   * say it in a bar (#1464), and switchTo() and routing fail with it, in the same words, which say what to do.
    */
   async #settled(profile) {
     let staged;
@@ -1101,8 +1182,15 @@ class NulavioProfilesClass {
    * there fails at once or reaches the engine meanwhile (nothing there holds the name without answering), and a launch
    * whose wait ended at the deadline sends nothing more itself (its caller reads the profile again, and that send is
    * the next one).
+   *
+   * `beforeStart`: an async check run after nothing answered and before an engine is started, when one would be
+   * (#1106): routing reads the profile's lock state again there, since its engine may have exited and its Vault locked
+   * the profile while the link was sent; routing and the menus have the Vault's tools hold an unlocked profile there,
+   * until the engine started next has it (holdForStart, #1108). What it throws is thrown, and nothing is started or
+   * held. A start that
+   * another launch began while it ran is waited for, as by any launch that finds one in flight.
    */
-  async sendOrStart(path, args, start = true) {
+  async sendOrStart(path, args, start = true, beforeStart = null) {
     const service = this.#service;
     const quiet = () => ChromeUtils.now() < (this.#stalled.get(path) ?? 0);
     const send = () => {
@@ -1151,7 +1239,14 @@ class NulavioProfilesClass {
     if (!start) {
       return null;
     }
-    // In flight from here, in the same turn as the failed send above: no other launch runs in between.
+    if (beforeStart) {
+      await beforeStart();
+      if (this.#starts.has(path)) {
+        return this.sendOrStart(path, args, start, beforeStart); // another launch started it meanwhile: wait for that
+      }
+    }
+    // In flight from here, in the same turn as the failed send above, or as the look for a start in flight after the
+    // check: no other launch runs in between.
     this.#startHeld(path, () => service.execProcess(["--profile", path, ...args]));
     return "started";
   }
@@ -1231,7 +1326,7 @@ class NulavioProfilesClass {
       // service, or to a new one started on the profile's folder with an argument list, no shell.
       // "explicit": the band of the other profile does not credit the tab to a rule there (#785 review).
       // Its window alone (the menus' Profiles lists, the profile panel's "Open"): the engine's activation flag, which
-      // its launchInstance (Firefox 161.0.1) sends a running instance when there are no addresses, and otherwise
+      // its launchInstance (Firefox 162.0) sends a running instance when there are no addresses, and otherwise
       // starts the engine with, after "--profile <path>". Through sendOrStart, which knows which of the two it did
       // (#1334): only a start is held as a start in flight, so a window brought forward holds nothing, and a profile
       // closed after that starts again at its next launch. While a start of the profile is in flight it waits for that
@@ -1241,13 +1336,29 @@ class NulavioProfilesClass {
       const args = urls?.length
         ? [`--${lazy.ROUTED_FLAG}`, `--${lazy.ROUTE_BY_FLAG}`, "explicit", ...urls.flatMap(url => ["-new-tab", url])]
         : [`--${ACTIVATE_FLAG}`];
-      const done = await this.sendOrStart(profile.path, args, settled === "start");
+      // An unlocked profile is held by the Vault's tools from just before its engine is started until that engine has
+      // it (#1108): its auto-lock watcher, whose grace period may end meanwhile, or which may be closing the profile
+      // whose engine has just exited, would otherwise unmount it under the new engine, which then starts on the bare,
+      // read-only folder. Its volume gone by then ("locked"), nothing is started and the launch is an unlock, below.
+      const hold = state === "unlocked" ? () => lazy.holdForStart(profile.path) : null;
+      let done;
+      try {
+        done = await this.sendOrStart(profile.path, args, settled === "start", hold);
+      } catch (e) {
+        if (e?.code !== "locked") {
+          throw e;
+        }
+        console.error("Nulavio profiles: locked before its start", e);
+        state = "locked";
+      }
       if (done === "delivered" || done === "started") {
         return "launched";
       }
-      // Nothing answered: an engine taken for open did not (it exited, or its remote service is not there), or a start
-      // in flight ended without its engine answering. Read again before anything starts.
-      return this.#launchChecked(profile, urls, { again: settled === "reuse", panel });
+      if (state !== "locked") {
+        // Nothing answered: an engine taken for open did not (it exited, or its remote service is not there), or a
+        // start in flight ended without its engine answering. Read again before anything starts.
+        return this.#launchChecked(profile, urls, { again: settled === "reuse", panel });
+      }
     }
     if (settled === "reuse") {
       // An open engine runs on a plain or unlocked profile only: this lock names some other process. No unlock page,

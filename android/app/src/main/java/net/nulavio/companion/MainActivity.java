@@ -37,6 +37,7 @@ import java.util.function.Consumer;
 import javax.crypto.Cipher;
 import net.nulavio.nv1.Json;
 import net.nulavio.nv1.Link;
+import net.nulavio.nv1.Nv1;
 import net.nulavio.nv1.Phone;
 import net.nulavio.nv1.PhoneRejected;
 import net.nulavio.nv1.Secrets;
@@ -281,7 +282,7 @@ public final class MainActivity extends Activity {
             showProblem(scannedCodeProblem(e));
             return;
         }
-        long deadline = ((Long) qr.get("e")) * 1000;
+        long deadline = Nv1.deadlineMillis((Long) qr.get("e"));
         showWorking(getString(R.string.waiting_for_computer));
         io.execute(() -> {
             try {
@@ -333,12 +334,21 @@ public final class MainActivity extends Activity {
                         confirm.put("t", "confirm");
                         channel.send(confirm);
                         Map<String, Object> end = channel.recv(remaining(deadline));
-                        if (!"paired".equals(end.get("t"))) {
-                            throw new PhoneRejected(String.valueOf(end.getOrDefault("code", "bad-message")));
+                        try {
+                            phone.onPaired(end); // records the computer only for its sealed "paired" (#649)
+                        } catch (PhoneRejected e) {
+                            if ("error".equals(end.get("t"))) {
+                                throw e; // the computer said why: shown as before
+                            }
+                            // A bare "paired" (an older Nulavio) or a line that does not open: not recorded here.
+                            reloadPhone();
+                            main.post(() -> showProblem(getString(R.string.error_pairing_unconfirmed, computer)));
+                            return;
                         }
                         box.saveState(phone.toState());
                         main.post(() -> showHome(getString(R.string.paired, computer)));
                     } catch (Exception e) {
+                        phone.cancelPairing();
                         reloadPhone();
                         fail(e);
                     }
@@ -371,8 +381,8 @@ public final class MainActivity extends Activity {
         }
         String profile = String.valueOf(request.get("profile_name"));
         String computer = String.valueOf(request.get("desktop_name"));
-        long expiresAt = ((Long) request.get("expiry")) * 1000;
-        long deadline = expiresAt + SKEW_MILLIS;
+        long expiresAt = Nv1.deadlineMillis((Long) request.get("expiry"));
+        long deadline = expiresAt > Long.MAX_VALUE - SKEW_MILLIS ? Long.MAX_VALUE : expiresAt + SKEW_MILLIS;
         // Listen now, so the computer can show that the phone has the request while the user decides.
         CompletableFuture<Link.Channel> connected = CompletableFuture.supplyAsync(() -> {
             try {
@@ -423,15 +433,24 @@ public final class MainActivity extends Activity {
                         message.put("t", "response");
                         channel.send(message);
                         Map<String, Object> end = channel.recv(remaining(deadline));
-                        if (!"ok".equals(end.get("t"))) {
-                            throw new PhoneRejected(String.valueOf(end.getOrDefault("code", "bad-message")));
+                        try {
+                            phone.onUnlocked(end); // "unlocked" only for this request's sealed "ok" (#649)
+                        } catch (PhoneRejected e) {
+                            if ("error".equals(end.get("t"))) {
+                                throw e; // the computer said why: shown as before
+                            }
+                            // A bare "ok" (an older Nulavio) or a line that does not open: no success shown.
+                            main.post(() -> showProblem(getString(R.string.error_unlock_unconfirmed, profile)));
+                            return;
                         }
                         main.post(() -> showHome(getString(R.string.unlocked, profile, computer)));
                     } catch (java.util.concurrent.TimeoutException e) {
+                        phone.cancelUnlock();
                         // Past the request's expiry the computer has stopped waiting: say so, not "unreachable".
                         boolean expired = System.currentTimeMillis() > expiresAt;
                         fail(new PhoneRejected(expired ? "expired" : "unreachable"));
                     } catch (Exception e) {
+                        phone.cancelUnlock();
                         fail(e);
                     }
                 });
@@ -531,6 +550,7 @@ public final class MainActivity extends Activity {
             case "bad-expiry": return getString(R.string.error_bad_expiry);
             case "not-for-this-phone": return getString(R.string.error_not_for_this_phone);
             case "unreachable": case "timeout": case "closed": return getString(R.string.error_unreachable);
+            case "cancelled": return getString(R.string.error_cancelled); // the computer ended the request (#832)
             case "sas-mismatch": return getString(R.string.pairing_cancelled);
             case "unsupported-version": return getString(R.string.error_version);
             case "bad-commitment": return getString(R.string.error_bad_commitment);
@@ -573,7 +593,7 @@ public final class MainActivity extends Activity {
     }
 
     private static int remaining(long deadlineMillis) {
-        return (int) Math.max(1, deadlineMillis - System.currentTimeMillis());
+        return Nv1.remainingMillis(deadlineMillis, System.currentTimeMillis());
     }
 
     private int dp(int value) {

@@ -6,8 +6,9 @@ and an optional cancel event. A command whose cancel is already set is not sent
 comes after a timeout, a cancel or `until` is dropped (#765). Remote values are
 converted to plain Python values, with DOM nodes kept as `{"sharedId": ...}` handles.
 
-The open dialogs and the downloads are kept apart from the last 500 events the waits look at, as the events arrive, so
-the events of other tabs cannot push them out (#679); both are bounded.
+The open dialogs and the downloads are kept apart from the last 500 events, as the events arrive, so the events of
+other tabs cannot push them out (#679). So is the newest event of each method for each tab, which a wait reads when
+its event is no longer among those 500 (#1400). All three are bounded.
 """
 
 from __future__ import annotations
@@ -45,6 +46,8 @@ class Cancelled(BidiError):
 class Bidi:
     DIALOGS = 256  # tabs with a dialog open that are kept; the oldest goes first
     DOWNLOADS = 50  # downloads kept, the newest (downloads_list lists 50)
+    WAIT_TABS = 1024  # tabs and frames whose newest events the waits can read past the 500 kept; least recent first out
+    WAIT_METHODS = 16  # methods kept for each (the engines send six of them); the least recent goes first
 
     def __init__(self, port: int, timeout: float = 10.0):
         self.ws = WebSocket("127.0.0.1", port, "/session", timeout=timeout)
@@ -55,14 +58,19 @@ class Bidi:
         self._closed: str | None = None
         # Why the connection dropped: the reader refused what the engine sent (a message over the limit, a masked frame,
         # an unknown opcode, text that is not JSON, JSON that is not an object or is nested past the parser's limit, an
-        # event whose method is not a string), while the engine may still run, rather than the engine closing its end,
-        # as one that quits by itself does (#1350, #1358).
+        # event whose method is not a string or whose params are not an object, an error reply whose error or message
+        # is not a string, a success reply whose result is not an object), while the engine may still run, rather than
+        # the engine closing its end, as one that quits by itself does (#1350, #1358, #1384).
         self._refused = False
         self._seq = 0
         self.events: list[tuple[int, dict]] = []
         # The dialog each tab has open, and the downloads in the order they began, each with its end once it came
         # (#679): read from here, not from `events`, which the events of other tabs push out after 500.
         self._dialogs: dict[str, dict] = {}
+        # For each tab (context), the seq of the newest event of each method kept in `events` (#1400): a wait whose
+        # event those 500 no longer hold finds it here. Only the seq, whatever the event's size; a closed tab's go (and
+        # its frames'), and at most WAIT_TABS contexts with WAIT_METHODS methods each are kept.
+        self._latest: dict[str, dict[str, int]] = {}
         self._downloads: list[list] = []  # [downloadWillBegin params, downloadEnd params or None]
         # Events with a handler (on()) go to it, in order, on a thread of their own: a handler may send
         # commands, whose results this reader delivers. They are not kept in `events`.
@@ -111,15 +119,25 @@ class Bidi:
                 # the message: it reaches the callers' errors.
                 if not isinstance(message, dict):
                     raise ValueError("a message that is not a JSON object")
-                if message.get("type") == "event" and not isinstance(message.get("method", ""), str):
+                kind = message.get("type")
+                if kind == "event" and not isinstance(message.get("method", ""), str):
                     raise ValueError("an event whose method is not a string")
+                # Nor what the waits and the callers read (#1384): kept, it failed later in the caller's thread, outside
+                # BidiError, or was returned as is, and a `"result": null` read as the `until` event that came first.
+                # Absent stays allowed, as {} and "" below.
+                if kind == "event" and not isinstance(message.get("params", {}), dict):
+                    raise ValueError("an event whose params are not an object")
+                if kind == "error" and not all(isinstance(message.get(key, ""), str) for key in ("error", "message")):
+                    raise ValueError("an error reply whose error or message is not a string")
+                if kind == "success" and not isinstance(message.get("result", {}), dict):
+                    raise ValueError("a success reply whose result is not an object")
                 with self._lock:
-                    if "id" in message and message.get("type") in ("success", "error"):
+                    if "id" in message and kind in ("success", "error"):
                         # Only for a command that still waits: one that stopped waiting (a timeout, a cancel, `until`)
                         # would never take it, and the connection would keep it until it closed (#765).
                         if isinstance(message["id"], int) and message["id"] in self._waiting:
                             self._results[message["id"]] = message
-                    elif message.get("type") == "event":
+                    elif kind == "event":
                         method = message.get("method", "")
                         self._keep(method, message.get("params"))
                         handler = self._handlers.get(method)
@@ -129,12 +147,14 @@ class Bidi:
                             self._seq += 1
                             self.events.append((self._seq, message))
                             del self.events[:-500]
+                            self._keep_latest(method, message)
                     self._lock.notify_all()
         except (ConnectionClosed, OSError) as exc:  # the engine closed its end, or the socket failed
             self._disconnect(exc)
         except (WebSocketError, ValueError, RecursionError) as exc:
             # A frame or a text refused. ValueError: not JSON, not UTF-8, not an object, an event's method that is not a
-            # string; RecursionError: JSON nested deeper than the parser goes, which is not a ValueError (#1358).
+            # string, a reply or an event of a shape the callers cannot use (#1384); RecursionError: JSON nested deeper
+            # than the parser goes, which is not a ValueError (#1358).
             self._disconnect(exc, refused=True)
         self._handled.put(None)
 
@@ -160,6 +180,7 @@ class Bidi:
                     continue
                 if isinstance(info.get("context"), str):
                     self._dialogs.pop(info["context"], None)
+                    self._latest.pop(info["context"], None)
                 if isinstance(info.get("children"), list):
                     todo += info["children"]
         elif method == "browsingContext.downloadWillBegin" and isinstance(params.get("navigation"), (str, type(None))):
@@ -171,6 +192,33 @@ class Bidi:
                 if item[0].get("navigation") == navigation and item[1] is None:
                     item[1] = params
                     break
+
+    def _keep_latest(self, method: str, message: dict) -> None:
+        """The seq of the newest event of this method for its tab, under the lock (#1400). One of another shape is left
+        out."""
+        params = message.get("params")
+        if not isinstance(params, dict) or not isinstance(context := params.get("context"), str):
+            return
+        methods = self._latest.pop(context, {})  # the tab whose event is newest last, for the cap
+        methods.pop(method, None)  # and so the method
+        methods[method] = self._seq
+        while len(methods) > self.WAIT_METHODS:
+            del methods[next(iter(methods))]
+        self._latest[context] = methods
+        while len(self._latest) > self.WAIT_TABS:
+            del self._latest[next(iter(self._latest))]
+
+    def _seen(self, method: str, context: str, after: int) -> dict | None:
+        """An event of this method for this tab after the mark `after`, under the lock: the first the last 500 events
+        hold, or else, when the newest such event is after the mark but no longer among them, its method and tab only
+        (#1400)."""
+        for seq, event in self.events:
+            params = event.get("params")
+            if seq > after and event.get("method") == method and isinstance(params, dict) and params.get("context") == context:
+                return event
+        if self._latest.get(context, {}).get(method, 0) > after:
+            return {"type": "event", "method": method, "params": {"context": context}}
+        return None
 
     def open_dialog(self, context: str) -> dict | None:
         """The dialog open in this tab, if any: its type and message (the page's text, at most 500 characters)."""
@@ -222,10 +270,7 @@ class Bidi:
                         raise BidiError("disconnected", self._closed)
                     if cancel is not None and cancel.is_set():
                         raise Cancelled()
-                    if until is not None and any(
-                        seq > until[2] and e.get("method") == until[0] and e.get("params", {}).get("context") == until[1]
-                        for seq, e in self.events
-                    ):
+                    if until is not None and self._seen(*until) is not None:
                         return None
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -236,23 +281,29 @@ class Bidi:
             with self._lock:  # it waits no more, whatever ended the wait: a later result is dropped (#765)
                 self._waiting.discard(command_id)
                 self._results.pop(command_id, None)
+        # The reader let through only a string error and message, and a result that is an object (#1384), so None
+        # stays what `until` alone returns. The error is capped too: it is the engine's code, and the activity
+        # records it (`error:<code>`).
         if message["type"] == "error":
-            raise BidiError(message.get("error", "unknown error"), message.get("message", "")[:300])
+            raise BidiError(message.get("error", "unknown error")[:100], message.get("message", "")[:300])
         return message.get("result", {})
 
     def mark(self) -> int:
-        """A position in the event stream; wait_event only sees events after it."""
+        """A position in the event stream; wait_event and `until` only see events after it."""
         with self._lock:
             return self._seq
 
     def wait_event(self, method: str, context: str, after: int, timeout: float,
                    cancel: threading.Event | None = None) -> dict | None:  # fmt: skip
+        """Wait for an event of this method for this tab after the mark `after`, and return it (only its method and tab
+        once the last 500 events no longer hold it); None at the timeout, the cancel or a dropped connection. However
+        many events of other tabs came after it, it is seen (#1400); once those 500 no longer hold it, not if its tab
+        was closed since or more than WAIT_TABS other tabs and frames had an event since (`_latest`)."""
         deadline = time.monotonic() + timeout
         with self._lock:
             while True:
-                for seq, event in self.events:
-                    if seq > after and event.get("method") == method and event.get("params", {}).get("context") == context:
-                        return event
+                if (event := self._seen(method, context, after)) is not None:
+                    return event
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or self._closed or (cancel is not None and cancel.is_set()):
                     return None

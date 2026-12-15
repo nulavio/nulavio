@@ -16,8 +16,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -176,6 +178,30 @@ class PathsTest(TempHome):
         self.assertEqual(target.read_text(), "two")
         self.assertEqual(mode(target), 0o600)
         self.assertEqual([p.name for p in self.home.iterdir()], ["f.json"], "no temp files left behind")
+
+    def test_a_temporary_file_left_by_a_dead_writer_does_not_block_a_write(self):
+        # #844: a writer killed before its rename (a phone unlock helper stopped by its 20 s timeout) left its
+        # temporary file, named after its PID; a later process that got the same PID could then write nothing there.
+        paths.ensure_private_dir(self.home)
+        target = self.home / "phone-request"
+        stale = self.home / f".phone-request.tmp-{os.getpid()}"
+        stale.write_text("an earlier writer's")
+        paths.write_private_file(target, "a-session")
+        self.assertEqual(target.read_text(), "a-session")
+        self.assertEqual(mode(target), 0o600)
+        self.assertEqual(stale.read_text(), "an earlier writer's")  # someone else's file: left as it is
+
+    def test_a_link_at_the_temporary_name_is_not_followed(self):
+        # The temporary name is still opened with O_EXCL | O_NOFOLLOW: a link put there is not written through.
+        paths.ensure_private_dir(self.home)
+        outside = self.home / "outside"
+        outside.write_text("kept")
+        with mock.patch.object(paths.secrets, "token_hex", return_value="0123456789abcdef"):
+            (self.home / ".f.json.tmp-0123456789abcdef").symlink_to(outside)
+            with self.assertRaises(FileExistsError):
+                paths.write_private_file(self.home / "f.json", "written")
+        self.assertEqual(outside.read_text(), "kept")
+        self.assertFalse((self.home / "f.json").exists())
 
     def test_xdg_layout_never_touches_mozilla_dirs(self):
         with mock.patch.dict(os.environ, {"NULAVIO_HOME": ""}):
@@ -832,11 +858,19 @@ class ProfileTest(TempHome):
         self.assertEqual(prof.running_pid(), engine.pid)
 
     def later_process(
-        self, exe: str, argv: list[str], profile_dir: Path, *, exe_file: str | None = None, forked: bool = True
+        self,
+        exe: str,
+        argv: list[str],
+        profile_dir: Path,
+        *,
+        exe_file: str | None = None,
+        forked: bool = True,
+        reading_command_line: Callable[[], None] | None = None,
     ) -> bool:
         """_reused_pid for a process started after the lock, a minute ago, whose executable (/proc/<pid>/exe's target,
         and the file it is: `exe_file`, or a deleted one) and command line are these. `forked`: it was forked and ran
-        no exec since (a fork server's child); an engine started from a command line was not."""
+        no exec since (a fork server's child); an engine started from a command line was not. `reading_command_line`:
+        called as /proc/<pid>/cmdline is read, before it gives the command line."""
         lock = Path(self._tmp.name) / "lock"
         lock.touch()
         os.utime(lock, (LOCK_FIXTURE_NOW - 120,) * 2)
@@ -846,7 +880,11 @@ class ProfileTest(TempHome):
         real_stat = os.stat
 
         def read_bytes(path):
-            return cmdline if str(path) == "/proc/4242/cmdline" else real(path)
+            if str(path) != "/proc/4242/cmdline":
+                return real(path)
+            if reading_command_line is not None:
+                reading_command_line()
+            return cmdline
 
         def readlink(path, *args, **kwargs):
             return exe if str(path) == "/proc/4242/exe" else real_readlink(path, *args, **kwargs)
@@ -885,6 +923,24 @@ class ProfileTest(TempHome):
         # A child started as `<executable> -contentproc ...` (its second argument) is one whatever its flags.
         with self.subTest("a content process"):
             self.assertTrue(self.later_process(engine, [engine, "-contentproc", "4242", "tab"], mine, forked=False))
+        # #1448 review: a whole title, the executable's folder there. From the executable's name to the next "/" (in
+        # -greomni's value) it is one entry longer than a file's name can be (ENAMETOOLONG): no file, so a child.
+        installed = base / "engine"
+        installed.mkdir()
+        engine = str(installed / "nulavio-bin")
+        whole = " ".join(
+            [
+                f"{engine} -contentproc -isForBrowser -prefsHandle 0:27109 -prefMapHandle 1:301886",
+                "-jsInitHandle 2:161360 -parentBuildID 20261127145149 -sandboxReporter 3 -chrootClient 4 -ipcHandle 5",
+                "-initialChannelId {cba1cac4-5f0e-4d1b-9a43-2c7e8b6d1f20} -parentPid 14362",
+                f"-greomni {installed}/omni.ja -appomni {installed}/browser/omni.ja -appDir {installed}/browser 2 tab",
+            ]
+        )
+        self.assertGreater(len(os.fsencode(whole[len(str(installed)) + 1 :].split("/")[0])), 255)
+        with self.subTest("a fork server's child with a whole title"):
+            self.assertTrue(self.later_process(engine, [whole], mine, forked=True))
+        with self.subTest("an engine run by a file of that name"):
+            self.assertFalse(self.later_process(engine, [whole], mine, forked=False))
 
     def test_forked_without_exec_reads_the_kernels_flag(self):
         """_forked_without_exec on real processes: a process started by exec is not, its child forked with no exec is
@@ -909,6 +965,144 @@ class ProfileTest(TempHome):
         self.assertFalse(profile._forked_without_exec(parent.pid))
         self.assertTrue(profile._forked_without_exec(child))
         self.assertFalse(profile._forked_without_exec(2**22 + 1))  # above pid_max's limit: no such process
+
+    def test_another_profiles_folder_that_does_not_answer_keeps_the_process_for_the_engine(self):
+        """#1086: the look at the folder another process's command line names (`_another_profiles_engine`) ran in the
+        command's own thread. On a network mount whose server no longer answers, opening that folder does not return,
+        and `nulavio vault status` waited as long with the protection's lock held. The look runs in a thread of its own
+        now, for at most LOOK_SECONDS: one that does not end in time is not another profile's engine, so the
+        process is kept for this profile's engine, the safe side. While it still waits, the next look starts no thread
+        and keeps the process at once; once it ends, looks answer again."""
+        base = Path(self._tmp.name)
+        mine, other = base / "mine", base / "other"
+        mine.mkdir()
+        other.mkdir()
+        (other / "lock").symlink_to("127.0.0.1:+4242")  # made by the engine of that profile, the process asked about
+        os.utime(other / "lock", (LOCK_FIXTURE_NOW,) * 2, follow_symlinks=False)
+        engine = "/usr/lib64/nulavio/nulavio-bin"
+        argv = ["nulavio-bin", "--profile", str(other)]
+        self.assertTrue(self.later_process(engine, argv, mine))  # it answers: another profile's engine, a later process
+        looked, answers = threading.Event(), threading.Event()
+        real_open = os.open
+
+        def hung_open(path, *args, **kwargs):
+            if os.fspath(path) == str(other):
+                looked.set()
+                answers.wait(60)  # a hard mount whose server does not answer
+            return real_open(path, *args, **kwargs)
+
+        self.addCleanup(answers.set)
+        with mock.patch.object(profile, "LOOK_SECONDS", 0.2), mock.patch.object(os, "open", hung_open):
+            began = time.monotonic()
+            self.assertFalse(self.later_process(engine, argv, mine))  # kept for this profile's engine
+            self.assertTrue(looked.is_set())
+            with mock.patch.object(profile.threading, "Thread", side_effect=AssertionError("a second look started")):
+                self.assertFalse(self.later_process(engine, argv, mine))
+            self.assertLess(time.monotonic() - began, 5)
+            answers.set()
+            profile._pending_look.join(10)
+        self.assertFalse(profile._pending_look.is_alive())
+        self.assertTrue(self.later_process(engine, argv, mine))
+
+    def test_an_engine_program_on_a_mount_that_does_not_answer_keeps_the_process_for_the_engine(self):
+        """#1448: two more looks ran in the command's own thread, at the engine program's own file system: whether a
+        fork server's child's title, which starts with the executable's path, is a file (`_engine_child`), and, for an
+        executable an update replaced, whether the file of the literal " (deleted)" name is the process's executable
+        (`_executable_path`). For a program installed on a network mount whose server no longer answers, neither
+        returned. Both are bounded looks now (`_bounded_look`, as the one at another profile's folder, #1086): one that
+        does not end in time keeps the process for this profile's engine, the safe side; once the mount answers, they
+        answer again."""
+        base = Path(self._tmp.name)
+        mine = base / "mine"
+        mine.mkdir()
+        hung = "/mnt/nas/"  # a network mount whose server does not answer
+        engine = f"{hung}nulavio/nulavio-bin"
+        title = [f"{engine} -contentproc -childID 3 -isForBrowser 4242 tab"]  # a fork server's child, retitled
+        child = [engine, "-contentproc", "-childID", "3", "4242", "tab"]
+        looked, answers = threading.Event(), threading.Event()
+        real_stat, real_lstat = os.stat, os.lstat
+
+        def hangs(real):
+            def look(path, *args, **kwargs):
+                if os.fspath(path).startswith(hung):
+                    looked.set()
+                    answers.wait(10)
+                    raise FileNotFoundError(path)  # once it answers: no such file there
+                return real(path, *args, **kwargs)
+
+            return look
+
+        self.addCleanup(answers.set)
+        cases = {
+            "a fork server's child's title": (engine, title),
+            "a replaced executable's literal name": (f"{engine} (deleted)", child),
+        }
+        for name, (exe, argv) in cases.items():
+            with self.subTest(name):
+                looked.clear()
+                answers.clear()
+                with (
+                    mock.patch.object(profile, "LOOK_SECONDS", 0.2),
+                    mock.patch.object(os, "stat", hangs(real_stat)),
+                    mock.patch.object(os, "lstat", hangs(real_lstat)),
+                ):
+                    began = time.monotonic()
+                    self.assertFalse(self.later_process(exe, argv, mine, exe_file=engine))  # kept for the engine
+                    self.assertLess(time.monotonic() - began, 5)
+                    self.assertTrue(looked.is_set())
+                    answers.set()
+                    profile._pending_look.join(10)
+                    self.assertFalse(profile._pending_look.is_alive())
+                    # It answers now: a browser's child, a later process.
+                    self.assertTrue(self.later_process(exe, argv, mine, exe_file=engine))
+
+    def test_a_command_line_that_cannot_be_read_in_time_keeps_the_process_for_the_engine(self):
+        """#1463: the command line (/proc/<pid>/cmdline) was read in the command's own thread. To give it, the kernel
+        takes the process's mmap lock, which a process stuck on a network mount whose server no longer answers (its
+        program installed there) may keep held, or wanted for writing, as long, so `vault status` could wait with the
+        protection's lock held.
+        It is a bounded look now (`_bounded_look`, as the looks of #1086 and #1448): one that does not end in time
+        keeps the process for this profile's engine, the safe side, whatever its executable; while it still waits, the
+        next read starts no thread and keeps the process at once; once it ends, the command line is read again."""
+        base = Path(self._tmp.name)
+        mine = base / "mine"
+        mine.mkdir()
+        engine = "/usr/lib64/nulavio/nulavio-bin"
+        cases = {
+            # Once read: a browser's child, and a program that does not name this profile, both later processes.
+            "an engine's child": (engine, [engine, "-contentproc", "-childID", "3", "4242", "tab"]),
+            "another program": ("/usr/bin/sleep", ["sleep", "600"]),
+        }
+        looked, answers = threading.Event(), threading.Event()
+
+        def hung_read():
+            looked.set()
+            answers.wait(10)  # the process's mmap lock, kept while it waits on the mount
+
+        self.addCleanup(answers.set)
+        for name, (exe, argv) in cases.items():
+            with self.subTest(name):
+                looked.clear()
+                answers.clear()
+                with mock.patch.object(profile, "LOOK_SECONDS", 0.2):
+                    began = time.monotonic()
+                    self.assertFalse(self.later_process(exe, argv, mine, reading_command_line=hung_read))
+                    self.assertTrue(looked.is_set())
+                    with mock.patch.object(profile.threading, "Thread", side_effect=AssertionError("a second look")):
+                        self.assertFalse(self.later_process(exe, argv, mine))  # kept at once
+                    self.assertLess(time.monotonic() - began, 5)
+                    answers.set()
+                    profile._pending_look.join(10)
+                    self.assertFalse(profile._pending_look.is_alive())
+                    self.assertTrue(self.later_process(exe, argv, mine))
+        # A command line that cannot be read (the process gone, another user's) keeps it too, as before, and the
+        # look's thread prints nothing of it.
+        refused = mock.Mock(side_effect=PermissionError("/proc/4242/cmdline"))
+        printed = io.StringIO()
+        with redirect_stderr(printed):
+            self.assertFalse(self.later_process(*cases["another program"], mine, reading_command_line=refused))
+        refused.assert_called_once_with()
+        self.assertEqual(printed.getvalue(), "")
 
     def test_a_browser_of_another_profile_that_got_the_pid_is_not_the_engine(self):
         """#1052: a Firefox or Nulavio started after the lock was taken for this profile's engine whatever it ran, so a
@@ -1349,6 +1543,38 @@ class ProfileTest(TempHome):
         with mock.patch.object(profile.fcntl, "fcntl", getlk):
             self.assertEqual(prof.running_pid(), 999999999)
 
+    def test_a_strict_look_sees_an_engine_that_holds_parentlock_before_its_link(self):
+        """#1168: an engine takes its .parentlock lock before it makes its lock link (nsProfileLock::Lock), so one
+        started outside the launcher has the profile with no link for a moment. running_pid() returned None as soon as
+        the link was missing, and an interrupted protection's undo (strict) removed P under it. A strict look now gives
+        the holder; any other lock held there with no link is a lock that cannot be read (EBUSY). A look that is not
+        strict, and one with nothing held, are unchanged."""
+        prof = self.make()
+        self.assertFalse(os.path.lexists(prof.path / "lock"))
+        engine = self.hold_parentlock(prof.path)
+        self.assertEqual(prof.running_pid(strict=True), engine.pid)
+        self.assertIsNone(prof.running_pid())  # not strict: as before
+        engine.stdin.close()
+        engine.wait(10)
+        self.assertIsNone(prof.running_pid(strict=True))  # free, no link: no engine
+        ofd = "fcntl.fcntl(fd, fcntl.F_OFD_SETLK, struct.pack('hhqqi', fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0).ljust(64, b'\\0'))"
+        tool = self.hold_parentlock(prof.path, take=ofd)  # a lock whose holder the kernel does not name
+        try:
+            with self.assertRaises(OSError) as caught:
+                prof.running_pid(strict=True)
+            self.assertEqual(caught.exception.errno, errno.EBUSY)
+            self.assertIsNone(prof.running_pid())
+        finally:
+            tool.stdin.close()
+            tool.wait(10)
+
+        def getlk(fd, command, arg):  # a holder in a PID namespace this process cannot see: PID 0
+            return struct.pack("hhqqi", profile.fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0).ljust(len(arg), b"\0")
+
+        with mock.patch.object(profile.fcntl, "fcntl", getlk), self.assertRaises(OSError) as caught:
+            prof.running_pid(strict=True)
+        self.assertEqual(caught.exception.errno, errno.EBUSY)
+
     def test_an_engine_lock_that_cannot_be_read_falls_back_to_proc(self):
         """#1083: when .parentlock cannot answer (no POSIX locks on that file system: F_GETLK fails; or it is not a
         file), the PID's process is read from /proc as before, never taken for no engine."""
@@ -1462,11 +1688,12 @@ class ProfileTest(TempHome):
         prof = self.make()
         box = mock.Mock()
         box.mounted.return_value = True
+        box._look_at_mountpoint.return_value = storage.MountLook([], None, None)  # nothing hides P (#992)
         tool = self.hold_parentlock(prof.path)
         self.lock_naming(prof, 999999999, made=time.time())  # the crashed engine's link: no such process here
         self.assertEqual(prof.running_pid(), tool.pid)  # in use
         with (
-            mock.patch.object(profiles, "container", return_value=box),
+            mock.patch.object(profiles, "_container", return_value=(box, False)),
             mock.patch.object(profiles, "_plain", return_value=False),
         ):
             with self.assertRaisesRegex(profile.ProfileInUse, "not signalled"):
@@ -1483,8 +1710,9 @@ class ProfileTest(TempHome):
 
         box = mock.Mock()
         box.mounted.return_value = True
+        box._look_at_mountpoint.return_value = storage.MountLook([], None, None)  # nothing hides P (#992)
         with (
-            mock.patch.object(profiles, "container", return_value=box),
+            mock.patch.object(profiles, "_container", return_value=(box, False)),
             mock.patch.object(profiles, "_plain", return_value=False),
         ):
             profiles.lock(prof, force=True, **kwargs)
@@ -1566,6 +1794,25 @@ class ProfileTest(TempHome):
         profile.delete(prof)
         self.assertFalse(prof.path.exists())
         self.assertTrue(paths.profiles_root().exists())
+
+    def test_delete_of_a_profile_folder_that_is_a_link_loop_deletes_nothing(self):
+        # #1372, the audit of the resolves of P: delete() resolves P only after P.exists(), which is False for a link
+        # loop on every Python (3.11 and 3.12 take ELOOP for "not there", 3.13 and later any OSError), so the loop never
+        # reaches that resolve, faked here to raise as 3.11 and 3.12 do, and nothing is deleted.
+        paths.profiles_root().mkdir(parents=True, exist_ok=True)
+        prof = profile.get("work")
+        prof.path.symlink_to(prof.path.name)  # P -> P
+        real_resolve = Path.resolve
+
+        def resolve(target, *args, **kwargs):
+            if target == prof.path:
+                raise RuntimeError(f"Symlink loop from {str(target)!r}")
+            return real_resolve(target, *args, **kwargs)
+
+        with mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve), self.assertRaises(profile.ProfileError):
+            profile.delete(prof)
+        self.assertTrue(prof.path.is_symlink())
+        self.assertTrue(paths.profiles_root().is_dir())
 
 
 class GuardAtLaunchTest(TempHome):
@@ -1677,6 +1924,19 @@ class GuardAtLaunchTest(TempHome):
         self.assertEqual(code, 3, said)  # prepared: the protective user.js line is gone, the weakened value counts
         self.assertIn("guard [critical] security.sandbox.content.level=0", said)
 
+    def test_a_profile_that_closes_during_an_open_profile_audit_that_refused_it_is_prepared(self):
+        # #805: the open-profile audit finds a critical user.js line, and the engine exits during it. Preparing
+        # replaces that user.js, so the start is not refused on it: the stopped-profile audit decides.
+        self.prof.path.joinpath("prefs.js").write_text("")
+        self.prof.path.joinpath("user.js").write_text(self.WEAK)
+        calls = iter([os.getpid()])
+        with mock.patch.object(profile.Profile, "running_pid", lambda _self: next(calls, None)):
+            code, said = self.run_cli()
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("refusing to start", said)
+        self.assertNotIn("security.sandbox.content.level", said)
+        self.assertNotIn("security.sandbox.content.level", prefs.read_user_prefs(self.prof.path / "user.js"))
+
     def test_confinement_is_set_up_only_after_the_guard_allows_the_start(self):
         for effect in (lambda command, **_: command, confine.ConfineError("not starting: no bubblewrap")):
             with self.subTest(effect), mock.patch.object(confine, "wrap", side_effect=effect) as wrap:
@@ -1724,6 +1984,276 @@ class GuardAtLaunchTest(TempHome):
         code, said = self.run_cli()
         self.assertEqual(code, 3, said)
         self.assertIn("marionette.port", said)
+
+
+def gone_pid() -> int:
+    """The PID of a process that has exited and been reaped."""
+    child = subprocess.Popen([sys.executable, "-I", "-c", ""])
+    child.wait()
+    return child.pid
+
+
+class KilledBridgeMarksTest(TempHome):
+    """#827 (R36): a bridge killed while it drove one of the user's profiles left its four values in prefs.js. The next
+    `nulavio run` of that profile takes them out before its audit, so it starts without --allow-weakened; what is not
+    surely that bridge's is left, and the Guard refuses it as before."""
+
+    OTHER = 'user_pref("termsofuse.acceptedVersion", 4);\n// a comment the engine wrote\n'
+    TAIL = 'user_pref("browser.shell.checkDefaultBrowser", false);\n'
+
+    def setUp(self):
+        super().setUp()
+        self.prof = profile.create("work")
+        self.prefs_js = self.prof.path / "prefs.js"
+
+    def marks(self, mark: str | None) -> str:
+        lines = ['user_pref("remote.prefs.recommended", false);\n']
+        if mark is not None:
+            lines += [
+                f'user_pref("nulavio.ai.workspace", "{mark}");\n',
+                'user_pref("nulavio.ai.target", "profile");\n',
+                'user_pref("nulavio.ai.target.label", "Trabalho \\"casa\\"");\n',
+            ]
+        return "".join(lines)
+
+    def write(self, mark: str | None) -> bytes:
+        data = (self.OTHER + self.marks(mark) + self.TAIL).encode()
+        self.prefs_js.write_bytes(data)
+        return data
+
+    def run_cli(self, *extra: str) -> tuple[int, str]:
+        return GuardAtLaunchTest.run_cli(self, *extra)
+
+    def test_a_killed_bridges_marks_go_and_the_profile_starts(self):
+        self.write(f"ag-0123456789ab:{gone_pid()}")
+        code, said = self.run_cli()
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("remote.prefs.recommended", said)
+        # Every other line stays as the engine wrote it, in its place; the launcher's own block follows them.
+        self.assertTrue(self.prefs_js.read_text().startswith(self.OTHER + self.TAIL), self.prefs_js.read_text())
+        self.assertEqual(sorted(profile.AI_TEMPORARY_PREFS & prefs.read_user_prefs(self.prefs_js).keys()), [])
+        self.assertEqual([f.pref for f in guard.audit(self.prof.path) if f.severity == "critical"], [])
+
+    def test_what_is_not_surely_a_killed_bridges_stays_and_is_refused(self):
+        cases = {
+            "an AI Workspace's bare mark": "ag-0123456789ab",
+            "no mark": None,
+            "a mark whose bridge lives": f"ag-0123456789ab:{os.getpid()}",
+            "a process number no process can have": "ag-0123456789ab:99999999999999999999",
+            "a mark with no agent": f":{gone_pid()}",
+            "a mark that is not a process number": "ag-0123456789ab:12a",
+        }
+        for case, mark in cases.items():
+            with self.subTest(case):
+                data = self.write(mark)
+                code, said = self.run_cli()
+                self.assertEqual(code, 3, said)
+                self.assertIn("guard [critical] remote.prefs.recommended=False", said)
+                self.assertTrue(self.prefs_js.read_bytes().startswith(data))
+
+    def test_a_line_that_also_sets_another_pref_stays_whole(self):
+        both = 'user_pref("remote.prefs.recommended", false); user_pref("browser.startup.page", 1);\n'
+        self.prefs_js.write_text(self.marks(f"ag-0123456789ab:{gone_pid()}") + both)
+        profile.prepare_for_launch(self.prof, {"engine": "test"})
+        self.assertEqual(self.prefs_js.read_text().splitlines(keepends=True)[0], both)
+
+    def test_an_open_profile_is_left_as_it_is(self):
+        data = self.write(f"ag-0123456789ab:{gone_pid()}")
+        os.symlink(f"127.0.0.1:+{os.getpid()}", self.prof.path / "lock")
+        code, said = self.run_cli()
+        self.assertEqual(code, 3, said)
+        self.assertEqual(self.prefs_js.read_bytes(), data)
+
+    def test_a_prefs_js_that_is_a_link_is_not_followed(self):
+        elsewhere = self.home / "elsewhere.js"
+        data = (self.OTHER + self.marks(f"ag-0123456789ab:{gone_pid()}")).encode()
+        elsewhere.write_bytes(data)
+        os.symlink(elsewhere, self.prefs_js)
+        code, said = self.run_cli()
+        self.assertNotEqual(code, 0, said)
+        self.assertEqual(elsewhere.read_bytes(), data)
+        self.assertTrue(self.prefs_js.is_symlink())
+
+    def test_doctor_rates_the_start_as_run_does_and_writes_nothing(self):
+        for mark, rated in ((f"ag-0123456789ab:{gone_pid()}", None), (f"ag-0123456789ab:{os.getpid()}", "fail")):
+            with self.subTest(mark):
+                data = self.write(mark)
+                checks = dict((c.name, c.status) for c in doctor.check_profiles() if c.area == "guard")
+                self.assertEqual(checks.get("work: remote.prefs.recommended"), rated, checks)
+                self.assertEqual(self.prefs_js.read_bytes(), data)
+
+
+ENGINE_STAND_IN = """\
+import fcntl, os, sys
+folder = sys.argv[1]
+fd = os.open(os.path.join(folder, ".parentlock"), os.O_WRONLY | os.O_CREAT, 0o600)
+try:
+    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # F_SETLK over the whole file, as nsProfileLock::LockWithFcntl
+except OSError:
+    print("refused", flush=True)  # one try: the engine tries again for up to 5 s (LockProfile), the test starts it again
+    sys.exit(0)
+link = os.path.join(folder, "lock")
+os.symlink(f"127.0.0.1:+{os.getpid()}", link)  # after the lock, as the engine makes it
+path = os.path.join(folder, "prefs.js")
+try:
+    with open(path, "rb") as f:
+        loaded = f.read()  # the engine loads prefs.js once it has the profile
+except FileNotFoundError:
+    loaded = b""
+print("open", flush=True)
+change = sys.stdin.readline().rstrip("\\n")
+with open(path + ".new", "wb") as f:
+    f.write(loaded + change.encode() + b"\\n")  # it saves what it loaded, with its own change
+os.replace(path + ".new", path)
+os.unlink(link)
+print("saved", flush=True)
+sys.stdin.read()
+"""
+
+
+def engine_stand_in(test: unittest.TestCase, folder: Path) -> tuple[subprocess.Popen, str]:
+    """An engine started on `folder` from outside the launcher (#842): a child process that takes the fcntl lock of
+    the folder's `.parentlock` as the engine does (F_SETLK, which does not wait), and only then makes its `+` link and
+    loads prefs.js. Gives the child and what it said: "refused" when the lock was held (one try; the engine tries again
+    every 100 ms for up to 5 s, which a test does by starting it again), "open" when it has the profile; then a line
+    on its stdin is its change, saved over prefs.js as the engine saves it (what it loaded, with that change), and it
+    says "saved"."""
+    child = subprocess.Popen(
+        [sys.executable, "-I", "-c", ENGINE_STAND_IN, str(folder)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+    test.addCleanup(child.stdout.close)
+    test.addCleanup(child.wait, 10)
+    test.addCleanup(child.stdin.close)
+    return child, child.stdout.readline().strip()
+
+
+def engine_saves(child: subprocess.Popen, change: str) -> None:
+    child.stdin.write(change + "\n")
+    child.stdin.flush()
+    assert child.stdout.readline().strip() == "saved"
+
+
+class EngineStartedDuringPrepareTest(TempHome):
+    """#842: `nulavio run` replaces prefs.js only while no engine uses the profile, and an engine started from outside
+    the launcher (the packaged browser run directly, its own profile menu) does not take prefs_js_lock. The launcher
+    holds the engine's own lock from its look at the profile to the end of the replace: such an engine started in
+    between opens the profile only once the launcher is done, and one that took the profile first is left its
+    prefs.js."""
+
+    ENGINE_CHANGE = 'user_pref("browser.engine.saved", true);'
+
+    def setUp(self):
+        super().setUp()
+        self.prof = profile.create("work")
+        self.prefs_js = self.prof.path / "prefs.js"
+        (self.prof.path / ".parentlock").touch(0o600)  # as an engine that opened the profile before left it
+
+    def test_an_engine_started_during_the_replace_opens_the_profile_only_after_it(self):
+        self.prefs_js.write_text('user_pref("termsofuse.acceptedVersion", 4);\n')
+        real_write = paths.write_private_file
+        said = []
+
+        def write(path, data, **kw):
+            if Path(path).name == "prefs.js" and not said:
+                said.append(engine_stand_in(self, self.prof.path)[1])  # after the look, before the replace
+            return real_write(path, data, **kw)
+
+        with mock.patch.object(paths, "write_private_file", write):
+            written = profile.prepare_for_launch(self.prof, {"engine": "test"})
+        self.assertTrue(written, "nothing to append: the replace was not reached")
+        self.assertEqual(said, ["refused"])
+        replaced = self.prefs_js.read_text()
+        self.assertIn("Nulavio launcher: applied", replaced)
+        # Once the launcher is done, the engine opens the profile, loads the replaced file and saves over it.
+        engine, said_now = engine_stand_in(self, self.prof.path)
+        self.assertEqual(said_now, "open")
+        engine_saves(engine, self.ENGINE_CHANGE)
+        self.assertEqual(self.prefs_js.read_text(), replaced + self.ENGINE_CHANGE + "\n")
+
+    def test_an_engine_that_opened_the_profile_after_the_look_is_left_its_prefs_js(self):
+        # A killed bridge's marks: before #842 they were taken out right after the look, with no look again before.
+        original = (
+            'user_pref("termsofuse.acceptedVersion", 4);\n'
+            'user_pref("remote.prefs.recommended", false);\n'
+            f'user_pref("nulavio.ai.workspace", "ag-0123456789ab:{gone_pid()}");\n'
+        ).encode()
+        self.prefs_js.write_bytes(original)
+        real_running_pid = profile.Profile.running_pid
+        engines = []
+
+        def running_pid(prof, **kw):
+            pid = real_running_pid(prof, **kw)
+            if pid is None and not engines:
+                engines.append(engine_stand_in(self, prof.path))  # right after the launcher's look
+            return pid
+
+        with mock.patch.object(profile.Profile, "running_pid", running_pid), self.assertRaises(profile.ProfileInUse):
+            profile.prepare_for_launch(self.prof, {"engine": "test"})
+        engine, said = engines[0]
+        self.assertEqual(said, "open")
+        self.assertEqual(self.prefs_js.read_bytes(), original, "the launcher wrote into a profile an engine has open")
+        engine_saves(engine, self.ENGINE_CHANGE)
+        self.assertEqual(self.prefs_js.read_bytes(), original + self.ENGINE_CHANGE.encode() + b"\n")
+        self.assertNotIn("pending_seed_write", self.prof.load_settings())
+
+    def test_the_lock_holds_while_the_launcher_reads_the_engines_lock_itself(self):
+        """The lock is an open-file-description one: `running_pid` opening and closing `.parentlock` in this process
+        (parentlock_holder) does not let it go, as it would a POSIX lock. A crashed engine's `+` link is there, so
+        `running_pid` gets past the link to that read. Free again after the block."""
+        lock_link = self.prof.path / "lock"
+        os.symlink(f"127.0.0.1:+{gone_pid()}", lock_link)
+        read = []
+        real_holder = profile.parentlock_holder
+
+        def parentlock_holder(*args, **kw):
+            read.append(True)
+            return real_holder(*args, **kw)
+
+        with profile.engine_lock(self.prof.path, "work") as held:
+            self.assertTrue(held)
+            with mock.patch.object(profile, "parentlock_holder", parentlock_holder):
+                self.assertIsNone(self.prof.running_pid())
+            self.assertEqual(read, [True], "running_pid did not read the engine's lock")
+            lock_link.unlink()  # gone, as the stand-in makes its own
+            self.assertEqual(engine_stand_in(self, self.prof.path)[1], "refused")
+        engine, said = engine_stand_in(self, self.prof.path)
+        self.assertEqual(said, "open")
+        with self.assertRaises(profile.ProfileInUse), profile.engine_lock(self.prof.path, "work"):
+            self.fail("the engine's lock was taken while the engine held it")
+        engine_saves(engine, self.ENGINE_CHANGE)
+
+    def test_no_lock_is_taken_where_it_is_not_the_profiles_own(self):
+        """No `.parentlock` (none is made), a link, a hard link from another profile, or a file system that does not
+        lock: no lock, and the caller looks again right before the replace, as before #842."""
+        lock = self.prof.path / ".parentlock"
+        lock.unlink()
+        with profile.engine_lock(self.prof.path, "work") as held:
+            self.assertFalse(held)
+        self.assertFalse(os.path.lexists(lock))
+        other = self.home / "other.parentlock"
+        other.touch(0o600)
+        for make in (lambda: os.symlink(other, lock), lambda: os.link(other, lock)):
+            with self.subTest(make):
+                make()
+                try:
+                    with profile.engine_lock(self.prof.path, "work") as held:
+                        self.assertFalse(held)
+                finally:
+                    lock.unlink()
+        lock.touch(0o600)
+        no_locks = OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+        with mock.patch.object(profile.fcntl, "fcntl", side_effect=no_locks), profile.engine_lock(self.prof.path, "w") as held:
+            self.assertFalse(held)
+
+    def test_without_the_engines_lock_the_profile_is_looked_at_again_before_the_replace(self):
+        (self.prof.path / ".parentlock").unlink()
+        calls = iter([None])  # the first look finds no engine; the one right before the replace finds one
+        with (
+            mock.patch.object(profile.Profile, "running_pid", lambda _self, **_: next(calls, 4242)),
+            self.assertRaises(profile.ProfileInUse),
+        ):
+            profile.prepare_for_launch(self.prof, {"engine": "test"})
+        self.assertFalse(self.prefs_js.exists())
 
 
 class DryRunCommandTest(TempHome):

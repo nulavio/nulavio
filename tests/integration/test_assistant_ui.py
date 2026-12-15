@@ -730,12 +730,12 @@ class AssistantUiTest(unittest.TestCase):
 
     def test_08_nothing_in_private_windows(self):
         url = self.server.url("/agent-task?word=PRIVATE")
-        opened = chrome_async(
-            self.m,
-            "const w = OpenBrowserWindow({private: true}); await new Promise(r => w.addEventListener('load', r, {once: true}));"
-            "await w.delayedStartupPromise; w.gBrowser.selectedTab = w.gBrowser.addTrustedTab(args[0]); return true;",
-            [url],
-        )
+        main = self.m.send("WebDriver:GetWindowHandle")["value"]
+        harness.open_private_window(self.m)
+        try:
+            opened = chrome_async(self.m, "gBrowser.selectedTab = gBrowser.addTrustedTab(args[0]); return true;", [url])
+        finally:
+            self.m.switch_to(main)  # what follows runs from the normal window: `window` below is that one
         self.assertEqual(opened, {"ok": True})
         self.addCleanup(lambda: chrome_async(self.m, f"{WINDOW}?.close(); return true;", ["private"]))
         loaded = (
@@ -1536,14 +1536,9 @@ class AssistantUiTest(unittest.TestCase):
 
     def test_30_no_selection_menu_or_delivery_in_a_private_window(self):
         url = self.server.url("/long-page?n=200")
-        handles = set(self.m.window_handles())
         main = self.m.send("WebDriver:GetWindowHandle")["value"]
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - handles, timeout=20))
-        private = (set(self.m.window_handles()) - handles).pop()
-        self.m.switch_to(private)
+        harness.open_private_window(self.m)
         try:
-            harness.wait_until(lambda: self.m.current_url() == "about:privatebrowsing", timeout=20)
             self.m.navigate(url)
             self.select_first_paragraph()
             self.m.context_click("p")
@@ -1623,12 +1618,8 @@ class AssistantUiTest(unittest.TestCase):
         self.assertEqual(view["attached"], f"só da aba “Acao” · {url}")
         self.assertEqual(self.provider.count, before)
         # With a private window in front, the action is not offered.
-        handles = set(self.m.window_handles())
         main = self.m.send("WebDriver:GetWindowHandle")["value"]
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - handles, timeout=20))
-        private = (set(self.m.window_handles()) - handles).pop()
-        self.m.switch_to(private)
+        harness.open_private_window(self.m)
         try:
             self.assertTrue(
                 harness.wait_until(
@@ -1740,11 +1731,8 @@ class AssistantUiTest(unittest.TestCase):
                 time.sleep(0.2)
             self.assertEqual(started, set())
             # Not in a private window.
-            handles = set(self.m.window_handles())
             main = self.m.send("WebDriver:GetWindowHandle")["value"]
-            self.m.chrome("OpenBrowserWindow({private: true});")
-            self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - handles, timeout=20))
-            self.m.switch_to((set(self.m.window_handles()) - handles).pop())
+            harness.open_private_window(self.m)
             try:
                 time.sleep(2)  # past a band tick
                 self.assertIsNone(self.band_seal("connected"))

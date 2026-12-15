@@ -67,6 +67,43 @@ return {
 """
 
 
+# The toolbar's profile button as drawn: its most opaque pixel (the glyph, not its 14 % tile) and the toolbar's scheme.
+INK_READ = """
+const done = arguments[arguments.length - 1];
+const button = document.getElementById(arguments[0]);
+const url = getComputedStyle(button).getPropertyValue('--webextension-toolbar-image').match(/url\\("?([^")]+)"?\\)/)?.[1];
+if (!url) { done(null); return; }
+const image = new Image();
+image.onload = () => {
+  const canvas = new OffscreenCanvas(image.width, image.height), ctx = canvas.getContext('2d');
+  ctx.drawImage(image, 0, 0);
+  const px = ctx.getImageData(0, 0, image.width, image.height).data;
+  let best = null;  // the most opaque pixel: the glyph, not its 14 % tile
+  for (let i = 0; i < px.length; i += 4) if (!best || px[i + 3] > best[3]) best = [px[i], px[i + 1], px[i + 2], px[i + 3]];
+  done({ ink: best.slice(0, 3), dark: matchMedia('(prefers-color-scheme: dark)').matches });
+};
+image.onerror = () => done(null);
+image.src = url;
+"""
+INK_LIGHT, INK_DARK = [0x23, 0x49, 0x5A], [0xBF, 0xD0, 0xD6]  # lib/profile-icon.js TOOLBAR_INK
+ANNOUNCE_LOOK = "Services.obs.notifyObservers(null, 'look-and-feel-changed');"  # as the desktop announces a change
+
+
+def drawn_ink(m):
+    """The ink of the toolbar's profile button as drawn now, and the toolbar's scheme (chrome only: wakes nothing)."""
+    m.set_context("chrome")
+    try:
+        return m.execute_async(INK_READ, [ACTION_BUTTON])
+    finally:
+        m.set_context("content")
+
+
+def is_ink(read, want) -> bool:
+    # The glyph's most opaque pixel is not always fully opaque, and taking the transparency back out
+    # rounds: a release run read 189, 207, 213 for 191, 208, 214. The two inks are 100 apart or more.
+    return all(abs(a - b) <= 3 for a, b in zip(read, want, strict=True))
+
+
 @unittest.skipUnless(harness.nulavio_engine(), "engine profiles need the Nulavio build (NULAVIO_ENGINE)")
 class ProfilesTest(unittest.TestCase):
     @classmethod
@@ -550,48 +587,76 @@ class ProfilesTest(unittest.TestCase):
         scheme change reached the browser window but not the page's own matchMedia, so the button kept the other scheme's
         ink (1.78:1 on KDE). Here the toolbar is dark and the pages light (a setting people choose too), and the
         appearance change is announced as the desktop announces it; the ink must be the toolbar's. Then both turn light."""
-        ink = """
-const done = arguments[arguments.length - 1];
-const button = document.getElementById(arguments[0]);
-const url = getComputedStyle(button).getPropertyValue('--webextension-toolbar-image').match(/url\\("?([^")]+)"?\\)/)?.[1];
-if (!url) { done(null); return; }
-const image = new Image();
-image.onload = () => {
-  const canvas = new OffscreenCanvas(image.width, image.height), ctx = canvas.getContext('2d');
-  ctx.drawImage(image, 0, 0);
-  const px = ctx.getImageData(0, 0, image.width, image.height).data;
-  let best = null;  // the most opaque pixel: the glyph, not its 14 % tile
-  for (let i = 0; i < px.length; i += 4) if (!best || px[i + 3] > best[3]) best = [px[i], px[i + 1], px[i + 2], px[i + 3]];
-  done({ ink: best.slice(0, 3), dark: matchMedia('(prefers-color-scheme: dark)').matches });
-};
-image.onerror = () => done(null);
-image.src = url;
-"""
-
-        def drawn():
-            self.m.set_context("chrome")
-            try:
-                return self.m.execute_async(ink, [ACTION_BUTTON])
-            finally:
-                self.m.set_context("content")
-
-        light, dark = [0x23, 0x49, 0x5A], [0xBF, 0xD0, 0xD6]  # lib/profile-icon.js TOOLBAR_INK
-        announce = "Services.obs.notifyObservers(null, 'look-and-feel-changed');"
+        drawn = lambda: drawn_ink(self.m)  # noqa: E731
         for pref in ("browser.theme.toolbar-theme", "browser.theme.content-theme"):
-            self.addCleanup(self.m.chrome, f"Services.prefs.clearUserPref('{pref}');" + announce)
+            self.addCleanup(self.m.chrome, f"Services.prefs.clearUserPref('{pref}');" + ANNOUNCE_LOOK)
         self.m.chrome(
             "Services.prefs.setIntPref('browser.theme.content-theme', 1);"  # pages light
-            "Services.prefs.setIntPref('browser.theme.toolbar-theme', 0);" + announce  # toolbar dark
+            "Services.prefs.setIntPref('browser.theme.toolbar-theme', 0);" + ANNOUNCE_LOOK  # toolbar dark
         )
+        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and d["dark"] and is_ink(d["ink"], INK_DARK), 10), drawn())
+        self.m.chrome("Services.prefs.setIntPref('browser.theme.toolbar-theme', 1);" + ANNOUNCE_LOOK)
+        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and not d["dark"] and is_ink(d["ink"], INK_LIGHT), 10), drawn())
 
-        def is_ink(read, want):
-            # The glyph's most opaque pixel is not always fully opaque, and taking the transparency back out
-            # rounds: a release run read 189, 207, 213 for 191, 208, 214. The two inks are 100 apart or more.
-            return all(abs(a - b) <= 3 for a, b in zip(read, want, strict=True))
 
-        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and d["dark"] and is_ink(d["ink"], dark), 10), drawn())
-        self.m.chrome("Services.prefs.setIntPref('browser.theme.toolbar-theme', 1);" + announce)
-        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and not d["dark"] and is_ink(d["ink"], light), 10), drawn())
+@unittest.skipUnless(harness.nulavio_engine(), "engine profiles need the Nulavio build (NULAVIO_ENGINE)")
+class SuspendedShellInkTest(unittest.TestCase):
+    """#1378: the toolbar's profile button is drawn in the toolbar's ink and redrawn on nulavioPersonalise.onChanged
+    (test_14). The Shell's background is an event page, which the engine suspends after 30 s idle, and the event's
+    listener went with the page: a light/dark change made while it was suspended reached nothing, and the button kept
+    the other scheme's ink until something else woke the page.
+
+    A profile of its own, with no other profile created: once a group exists, the engine's profile service rewrites
+    the profile's theme colours on every appearance change (SelectableProfileService.lookAndFeelChanged and
+    matchMediaObserver, Firefox 161), and that write wakes the page through nulavioProfiles.onChanged (persistent since
+    #1376), which would redraw the ink without this event. A subscriber of NulavioProfiles stands watch: it hears what
+    that event would, and must hear nothing."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.session = harness.GeckoProfileSession(name="Pessoal")
+        cls.m = cls.session.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.session.cleanup()
+
+    def test_the_buttons_ink_follows_a_scheme_change_while_the_shell_page_is_suspended(self):
+        m = self.m
+        drawn = lambda: drawn_ink(m)  # noqa: E731
+        for pref in ("browser.theme.toolbar-theme", "browser.theme.content-theme"):
+            self.addCleanup(m.chrome, f"Services.prefs.clearUserPref('{pref}');" + ANNOUNCE_LOOK)
+        # Toolbar and pages light, drawn by the live page.
+        m.chrome(
+            "Services.prefs.setIntPref('browser.theme.content-theme', 1);"
+            "Services.prefs.setIntPref('browser.theme.toolbar-theme', 1);" + ANNOUNCE_LOOK
+        )
+        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and is_ink(d["ink"], INK_LIGHT), 10), drawn())
+        # Whatever would fire nulavioProfiles.onChanged while the page is stopped, the only time it could wake the page
+        # (a direct subscriber: no Shell page is involved; the woken page's own reads come after the wake).
+        watch = (
+            f"const P = {MODULE}; const ext = WebExtensionPolicy.getByID('shell@nulavio.net').extension;"
+            " window.__nv1378 = { heard: 0 };"
+            " window.__nv1378.stop = P.subscribe(() => { if (ext.backgroundState === 'stopped') window.__nv1378.heard += 1; });"
+        )
+        m.chrome(watch)
+        self.addCleanup(m.chrome, "window.__nv1378?.stop(); delete window.__nv1378;")
+        heard = lambda: m.chrome("return window.__nv1378.heard;")  # noqa: E731
+        state = "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.backgroundState;"
+        stop = (
+            "const ext = WebExtensionPolicy.getByID('shell@nulavio.net').extension;"
+            " if (ext.backgroundState !== 'stopped') { await ext.terminateBackground(); } return ext.backgroundState;"
+        )
+        # The engine's own idle suspension, called now: it declines while a listener's answer is pending, once.
+        self.assertTrue(harness.wait_until(lambda: chrome_async(m, stop).get("ok") == "stopped", timeout=20))
+        self.assertTrue((d := drawn()) and is_ink(d["ink"], INK_LIGHT), d)
+        # Otherwise something else woke the page, and this test would check nothing.
+        self.assertEqual(m.chrome(state), "stopped", "the Shell's page was woken before the scheme changed")
+        before = heard()
+        m.chrome("Services.prefs.setIntPref('browser.theme.toolbar-theme', 0);" + ANNOUNCE_LOOK)  # toolbar dark
+        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and is_ink(d["ink"], INK_DARK), 10), drawn())
+        # The page was woken by the appearance change, not by a profile change.
+        self.assertEqual(heard(), before, "nulavioProfiles.onChanged fired while the page was stopped: it may have woken it")
 
 
 if __name__ == "__main__":

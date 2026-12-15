@@ -30,7 +30,10 @@ sys.path.insert(0, str(ROOT / "tests" / "lib"))
 from node_tool import requires_node  # noqa: E402
 
 MODULE = ROOT / "browser" / "shell" / "modules" / "NulavioProfiles.sys.mjs"
+ENGINE_LOCK = ROOT / "browser" / "shell" / "modules" / "NulavioEngineLock.sys.mjs"
 CHOOSER = ROOT / "browser" / "shell" / "chooser" / "chooser.mjs"
+# The mount table layouts at a profile's folder that the chooser and the launcher are both checked against (#1513).
+MOUNT_LAYOUTS = ROOT / "tests" / "lib" / "mount_layouts.json"
 AGENT_NETWORK = ROOT / "browser" / "shell" / "modules" / "NulavioAgentNetwork.sys.mjs"
 ROUTER = ROOT / "browser" / "shell" / "modules" / "NulavioRouter.sys.mjs"
 # The flag NulavioRouting.handleCommandLine takes as "sent by routing or by an explicit choice: open here".
@@ -251,11 +254,14 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
         crashed engine's PID went to another process (not an engine, a browser of another profile, a browser's child
         process) or whose engine was not reaped yet (a zombie) was refused ("migrating") until that process exited.
         Read as the launcher reads it (NulavioEngineLock), such a lock is no engine: the profile is settled as one left
-        by a crash and started, and one that reads as locked once settled gets its unlock page."""
+        by a crash and started, and one that reads as locked once settled gets its unlock page. A fork server's child
+        with a whole title is one too: from the executable's name to the next "/" its title is longer than a file's
+        name can be (ENAMETOOLONG), which is no file either (#1448 review)."""
         for name in (
             "staged_plain_reused_pid",
             "staged_plain_other_profile",
             "staged_plain_content_process",
+            "staged_plain_content_whole_title",
             "staged_plain_zombie",
         ):
             with self.subTest(name):
@@ -282,6 +288,192 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
                 self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
                 self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
 
+    def test_another_profile_on_a_mount_that_does_not_answer_is_not_looked_at(self):
+        """#1086: to tell whether a later process is another profile's engine, the Shell looked at the folder its
+        command line names (nsIFile, on the main thread). On a network mount whose server no longer answers, that look
+        does not return, and the window stopped responding while the menus read a staged profile's lock. That folder is
+        looked at now only on local file systems as the mount table shows them, with no link on the way: one on the
+        hung mount, a link that leads there, or a volume whose encrypted folder is there is not looked at, and the
+        process is kept for the engine (nothing started, as for any process that may be it); so it is when the mount
+        table cannot be read. One on a volume whose encrypted folder is local, or in a folder of the root file system,
+        is still another profile's engine, and the staged profile is settled."""
+        for name in (
+            "staged_plain_other_profile_hung_mount",
+            "staged_plain_other_profile_link_to_hung_mount",
+            "staged_plain_other_profile_on_hung_volume",
+            "staged_plain_other_profile_no_table",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case.get("hungLooks", []), [], case)
+                self.assert_nothing_started(case)
+                self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
+                self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
+        for name in ("staged_plain_other_profile_on_volume", "staged_plain_other_profile_on_local_folder"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case["helper"], case["staged"], case["launched"], case["logged"]), (["status"], False, 0, []), case
+                )
+                self.assertEqual(case["started"], [WINDOW_STARTED], case)
+
+    def test_an_unlocked_profile_is_held_from_just_before_its_engine_starts(self):
+        """#1108: the menus read the profile as unlocked and started an engine on it with nothing of the Vault's in
+        between, so an auto-lock watcher that unmounted it meanwhile left that engine the bare, read-only folder. The
+        Vault's tools now hold it (under the state lock the watcher unmounts under) just before the start, after the
+        send that found no engine, and not for an engine reached (delivered) or a plain profile."""
+        moved = ["--profile", "/profiles/other", *EXPLICIT, "-new-tab", "https://example.org/moved"]
+        for name, started in (("unlocked_cold", WINDOW_STARTED), ("moved_unlocked_cold", moved)):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["holds"], [{"path": "/profiles/other", "started": 0}], case)
+                self.assertEqual((case["started"], case["sent"]), ([started], []), case)
+                self.assertEqual((case["unlockPages"], case["logged"]), (0, []), case)
+        self.assertEqual(self.cases["moved_unlocked"]["holds"], [], self.cases["moved_unlocked"])
+        self.assertEqual(self.cases["plain_cold"]["holds"], [], self.cases["plain_cold"])
+        self.assertEqual(self.cases["plain_cold"]["started"], [WINDOW_STARTED], self.cases["plain_cold"])
+
+    def test_an_unlocked_profile_the_watcher_unmounts_before_its_start_gets_the_unlock_page_and_no_engine(self):
+        """#1108: the watcher unmounts the volume after the menus read the profile as unlocked and before the engine is
+        started (here as the send that finds no engine runs). On main the engine was started on the bare folder. The
+        hold reads it as locked: nothing is started, and the launch is an unlock, as for a profile read as locked."""
+        for name, url in (
+            ("unlocked_unmounted_before_start", None),
+            ("moved_unlocked_unmounted_before_start", "https://example.org/moved"),
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["started"], case["sent"], case["launched"]), ([], [], 0), case)
+                self.assertEqual(case["holds"], [{"path": "/profiles/other", "started": 0}], case)
+                self.assertEqual(case["unlockCalls"], [["other", url, "/profiles/other"]], case)
+                self.assertEqual(case["unlockPages"], 1, case)
+                self.assertEqual(case["logged"], ["Nulavio profiles: locked before its start locked"], case)
+
+    def test_a_hold_that_is_refused_starts_nothing_and_one_without_the_tools_starts_as_before(self):
+        """#1108: a hold the Vault's tools refuse (another change to the profile, or the watcher's own unmount, holds
+        its state lock past the hold's wait) starts nothing and opens no unlock page; without the tools (an unlocked
+        profile never needed them to start) it is started unheld, as before."""
+        case = self.cases["unlocked_hold_busy"]
+        self.assertEqual((case["started"], case["sent"], case["unlockPages"]), ([], [], 0), case)
+        self.assertEqual(case["logged"], ["Nulavio profiles: launch hold-busy"], case)
+        case = self.cases["unlocked_no_tools"]
+        self.assertEqual((case["started"], case["unlockPages"], case["logged"]), ([WINDOW_STARTED], 0, []), case)
+        self.assertEqual(len(case["holds"]), 1, case)
+
+    # #1464: a launch from the menus refused for each of these reasons, and the code the profile panel and Settings
+    # (switchTo) fail with for it, whose words (err_<code>) they show.
+    MENU_REFUSALS = (
+        ("unlocked_hold_busy", "hold-busy"),
+        ("unlocked_hold_storage_failed", "storage-failed"),
+        ("unlocked_hold_hold_failed", "hold-failed"),
+        ("unlocked_hold_helper_failed", "helper-failed"),
+        ("unlocked_hold_mounted_inside", "staging-mounted-inside"),  # #1532
+        ("staged_plain_left", "migrating"),
+        ("staged_tools_missing", "migrating"),
+        ("staged_file", "staging-refused"),
+        ("staged_folder_refused", "staging-refused"),
+        ("staged_folder_unproven", "staging-unproven"),
+        ("staged_profile_folder_refused", "profile-folder-refused"),
+        ("staged_mounted_inside", "staging-mounted-inside"),  # #1493
+        ("staged_deleted_refused", "not-found"),
+    )
+
+    def test_a_launch_the_menus_refuse_says_why_in_the_words_of_the_profile_panel(self):
+        """#1464: the app menu's and the menu bar's Profiles lists, "Move tab to profile" and the chooser opened from a
+        running profile go through guardLaunches, which only logged a refusal: nothing started, and the person saw
+        nothing. Each refusal now shows one bar, with no buttons, in the browser window used last, with the message the
+        profile panel and Settings show for the same code (the Shell's err_<code>), and still starts nothing."""
+        messages = json.loads((ROOT / "browser" / "shell" / "_locales" / "en" / "messages.json").read_text(encoding="utf-8"))
+        for name, code in self.MENU_REFUSALS:
+            with self.subTest(name, code=code):
+                case = self.cases[name]
+                self.assert_nothing_started(case)
+                self.assertEqual(case["unlockPages"], 0, case)
+                words = messages[f"err_{code.replace('-', '_')}"]["message"]
+                bar = {"value": "nulavio-launch-refused", "label": words, "priority": "warning-medium", "buttons": 0}
+                self.assertEqual(case.get("bars"), [{**bar, "open": True}], case)
+
+    def test_the_menus_refusals_are_the_codes_the_profile_panel_fails_with(self):
+        """#1464: the same refusal reaches the panel and Settings as that code, so both say the same words."""
+        same = {
+            "unlocked_hold_busy": "switch_unlocked_hold_busy",
+            "unlocked_hold_storage_failed": "switch_unlocked_hold_storage_failed",
+            "unlocked_hold_hold_failed": "switch_unlocked_hold_hold_failed",
+            "unlocked_hold_helper_failed": "switch_unlocked_hold_failed",
+            "unlocked_hold_mounted_inside": "switch_unlocked_hold_mounted_inside",  # #1532
+            "staged_plain_left": "switch_staged_left",
+            "staged_tools_missing": "switch_staged_tools_missing",
+            "staged_file": "switch_staged_file",
+            "staged_folder_refused": "switch_staged_folder_refused",
+            "staged_folder_unproven": "switch_staged_folder_unproven",
+            "staged_profile_folder_refused": "switch_staged_profile_folder_refused",
+            "staged_mounted_inside": "switch_staged_mounted_inside",
+            "staged_deleted_refused": "switch_staged_deleted_refused",
+        }
+        for name, code in self.MENU_REFUSALS:
+            with self.subTest(name):
+                self.assertEqual(self.cases[same[name]].get("error"), code, self.cases[same[name]])
+
+    def test_a_refusal_the_shell_has_no_words_for_is_said_as_unexpected_and_a_launch_shows_no_bar(self):
+        """#1464: a code with no err_ message is said as the panel says it (err_unexpected); with no browser window
+        open nothing is shown and the refusal stays logged; a launch that starts, reaches or unlocks a profile shows no
+        bar."""
+        messages = json.loads((ROOT / "browser" / "shell" / "_locales" / "en" / "messages.json").read_text(encoding="utf-8"))
+        case = self.cases["unlocked_hold_unknown_code"]
+        self.assertEqual([bar["label"] for bar in case["bars"]], [messages["err_unexpected"]["message"]], case)
+        case = self.cases["unlocked_hold_busy_no_window"]
+        self.assertNotIn("bars", case)
+        self.assertEqual((case["started"], case["logged"]), ([], ["Nulavio profiles: launch hold-busy"]), case)
+        for name in ("plain", "plain_cold", "moved_cold", "unlocked_cold", "unlocked_no_tools", "locked", "unreadable"):
+            with self.subTest(name):
+                self.assertNotIn("bars", self.cases[name])
+
+    def test_two_refusals_at_once_leave_one_bar(self):
+        """#1464: the engine puts a window's bar in place only after a wait; the second refusal waits for the first's
+        bar and replaces it, rather than standing beside it."""
+        case = self.cases["refused_twice"]
+        self.assertEqual([bar["open"] for bar in case["bars"]], [False, True], case)
+        self.assert_nothing_started(case)
+
+    def test_a_refusal_shows_in_the_initiating_window_even_if_another_gains_focus(self):
+        """#1464 review: the refusal bar binds to the browser window where the launch began, so focusing another window
+        while the Vault check is pending still shows the notice in the initiating window, and falls back to the most
+        recent window only if the initiating window closed meanwhile."""
+        messages = json.loads((ROOT / "browser" / "shell" / "_locales" / "en" / "messages.json").read_text(encoding="utf-8"))
+        moved = self.cases["refused_after_focus_change"]
+        self.assertEqual([bar["label"] for bar in moved.get("bars", [])], [messages["err_migrating"]["message"]], moved)
+        self.assertEqual(moved["otherBars"], [], moved)
+        self.assert_nothing_started(moved)
+        closed = self.cases["refused_after_origin_closed"]
+        self.assertNotIn("bars", closed)
+        self.assertEqual([bar["label"] for bar in closed["otherBars"]], [messages["err_migrating"]["message"]], closed)
+        self.assert_nothing_started(closed)
+
+    def test_an_engine_program_on_a_mount_that_does_not_answer_is_not_looked_at(self):
+        """#1448: two more looks went beyond /proc, at the engine program's own file system: nsIFile's `target` on
+        /proc/<pid>/exe also looks at the file it leads to, and a fork server's child's title, which starts with the
+        executable's path, was looked up as a file. For a program installed on a network mount whose server no longer
+        answers, neither returns, on the main thread. The executable's path is read now from the link's text alone,
+        and the title is looked up only as another profile's folder is (#1086): a child of a program on the hung mount,
+        on a network mount that answers, or with a mount table that cannot be read is kept for the engine, with no look
+        at that mount. Another profile's engine run from the hung mount, whose own folder is local, is still told
+        apart, and the staged profile is settled."""
+        for name in (
+            "staged_plain_content_on_hung_mount",
+            "staged_plain_content_on_network_mount",
+            "staged_plain_content_no_table",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case.get("hungLooks", []), [], case)
+                self.assert_nothing_started(case)
+                self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
+                self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
+        case = self.cases["staged_plain_other_profile_engine_on_hung_mount"]
+        self.assertEqual(case["hungLooks"], [], case)
+        self.assertEqual((case["helper"], case["staged"], case["launched"], case["logged"]), (["status"], False, 0, []), case)
+        self.assertEqual(case["started"], [WINDOW_STARTED], case)
+
 
 @requires_node
 class SwitchToTest(unittest.TestCase):
@@ -297,6 +489,23 @@ class SwitchToTest(unittest.TestCase):
         self.assertEqual((case["sent"], case["started"]), (WINDOW_SENT, []), case)
         case = self.cases["switch_locked"]
         self.assertEqual((case.get("error"), case["launched"], case["unlockPages"]), ("locked", 0, 0), case)
+
+    def test_an_unlocked_profile_the_watcher_unmounts_before_its_start_is_said_to_be_locked(self):
+        """#1108, for the profile panel and Settings: the volume unmounted between the look and the start fails with
+        "locked", as a profile read as locked does, with nothing started; a hold refused otherwise fails with its code
+        (the helper's "busy" as "hold-busy", whose words say what it means there, #1464)."""
+        case = self.cases["switch_unlocked_unmounted_before_start"]
+        self.assertEqual((case.get("error"), case["started"], case["unlockPages"]), ("locked", [], 0), case)
+        for name, code in (
+            ("switch_unlocked_hold_busy", "hold-busy"),
+            ("switch_unlocked_hold_failed", "helper-failed"),
+            ("switch_unlocked_hold_storage_failed", "storage-failed"),
+            ("switch_unlocked_hold_hold_failed", "hold-failed"),
+            ("switch_unlocked_hold_mounted_inside", "staging-mounted-inside"),  # #1532
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case.get("error"), case["started"], case["unlockPages"]), (code, [], 0), case)
 
     def test_an_interrupted_protection_is_settled_before_the_lock_state_is_read(self):
         """#1043 review: a protection stopped after its key file was written reads as locked until `status` undoes it.
@@ -372,6 +581,7 @@ class SwitchToTest(unittest.TestCase):
             "switch_staged_folder_refused": "staging-refused",
             "switch_staged_folder_unproven": "staging-unproven",
             "switch_staged_profile_folder_refused": "profile-folder-refused",
+            "switch_staged_mounted_inside": "staging-mounted-inside",  # a mount inside the staged folder (#1493)
             "switch_staged_locked_folder_refused": "staging-refused",
             "switch_staged_other_code": "migrating",
         }
@@ -391,7 +601,7 @@ class SwitchToTest(unittest.TestCase):
             with self.subTest(locale):
                 messages = ROOT / "browser" / "shell" / "_locales" / locale / "messages.json"
                 words = json.loads(messages.read_text(encoding="utf-8"))
-                for code in ("staging-refused", "staging-unproven", "profile-folder-refused"):
+                for code in ("staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside"):
                     self.assertIn(f"err_{code.replace('-', '_')}", words)
 
     def test_the_reading_of_settled_decides_the_refusal_not_a_second_look(self):
@@ -494,6 +704,16 @@ class OneStartInFlightTest(unittest.TestCase):
                 self.assertEqual([s["args"] for s in case["sent"]], [["--profiles-activate"]], case)
                 self.assertEqual((case["started_at"], case["launched"], case["logged"]), ([1, 1], 0, []), case)
         self.assertEqual(self.cases["switch_while_starting"]["answers"][1], {"action": "launched"})
+
+    def test_a_start_begun_while_a_launch_checks_the_profile_is_not_started_again(self):
+        """#1106: routing's launch reads the lock state again after nothing answered and before it starts an engine
+        (sendOrStart's beforeStart). A tab moved to the profile meanwhile starts it: once its check is done, routing's
+        launch waits for that engine and is sent there, rather than start a second one."""
+        case = self.cases["checked_while_moved_starts"]
+        self.assertEqual(case["started"], [["--profile", "/profiles/other", *self.MOVED]], case)
+        self.assertEqual([s["args"] for s in case["sent"]], [["--checked"]], case)
+        self.assertEqual(case["answers"], ["delivered", "launched"], case)
+        self.assertEqual((case["started_at"], case["launched"], case["logged"]), ([1, 1], 0, []), case)
 
     def test_an_engine_that_never_answers_holds_the_next_launch_until_the_deadline_only(self):
         case = self.cases["moved_twice_never_answers"]
@@ -639,6 +859,73 @@ class ChooserLaunchTest(unittest.TestCase):
     def test_an_unlocked_profile_with_nothing_staged_starts_without_the_vault_s_tools(self):
         case = self.cases["unlocked"]
         self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        # #1108: from a running profile's chooser the launch goes to the engine's launchInstance, which the Shell's
+        # menus guard and hold there; a hold here would keep theirs from the lock.
+        self.assertEqual(case["holds"], 0, case)
+        # At start-up the tools hold it; without them it starts unheld, as before.
+        case = self.cases["startup_unlocked_no_tools"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"], case["holds"]), (True, [], [], 1), case)
+
+    def test_at_start_up_an_unlocked_profile_is_held_before_the_engine_starts_it(self):
+        """#1108: at start-up the chooser answers and the engine starts the profile itself, with nothing of the Shell in
+        between. An auto-lock watcher that unmounted the volume in that moment left the engine the bare, read-only
+        folder. The Vault's tools now hold the profile, under the state lock the watcher unmounts under, before the
+        chooser answers; a plain profile is not held."""
+        case = self.cases["startup_unlocked"]
+        self.assertEqual((case["answer"], case["holds"], case["dialogs"], case["logged"]), (True, 1, [], []), case)
+        case = self.cases["startup_plain"]
+        self.assertEqual((case["answer"], case["holds"]), (True, 0), case)
+        case = self.cases["startup_locked_unlocked"]
+        self.assertEqual((case["answer"], case["helper"], case["holds"]), (True, ["status", "unlock"], 1), case)
+
+    def test_at_start_up_a_profile_the_watcher_unmounts_after_the_chooser_s_look_is_asked_for_as_locked(self):
+        """#1108: the watcher unmounts the volume just after the chooser read it as open (here, as its read of the mount
+        table returns). On main the chooser answered true and the engine started on the bare folder. The hold reads it
+        as locked, and the chooser asks for its secret as for a locked profile; once unlocked there it is held, and
+        started."""
+        asked = [{"headline": "nulavio-chooser-headline", "password": True}]
+        case = self.cases["startup_unlocked_unmounted"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"], case["holds"]), (False, ["status"], asked, 1), case)
+        self.assertEqual(case["logged"], ["Nulavio chooser: locked before its start locked"], case)
+        case = self.cases["startup_unlocked_unmounted_unlocked_again"]
+        self.assertEqual((case["answer"], case["helper"], case["holds"]), (True, ["status", "unlock"], 2), case)
+        self.assertEqual(case["dialogs"], asked, case)
+
+    def test_at_start_up_a_hold_that_is_refused_says_why_and_starts_nothing(self):
+        """#1108: another change to the profile (or the watcher's own unmount) holding the state lock past the hold's
+        wait gets words of its own; so do tools that did not answer, which were said to be missing before (#1464); any
+        other refusal is said as an unexpected error. A profile unlocked here whose volume is gone again by its hold is
+        said to have locked again."""
+        for name, headline in (
+            ("startup_unlocked_busy", "busy-headline"),
+            ("startup_unlocked_helper_failed", "helper-failed-headline"),
+            ("startup_unlocked_failed", "unread-headline"),
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                notice = [{"headline": f"nulavio-chooser-{headline}", "password": False}]
+                self.assertEqual((case["answer"], case["dialogs"], case["holds"]), (False, notice, 1), case)
+        case = self.cases["startup_unlocked_busy"]
+        self.assertEqual(case["described"][0]["description"], "nulavio-chooser-busy", case)
+        case = self.cases["startup_unlocked_helper_failed"]
+        self.assertEqual(case["described"][0]["description"], "nulavio-chooser-helper-failed", case)
+        case = self.cases["startup_locked_unlocked_gone_again"]
+        said = {"headline": "nulavio-chooser-headline", "password": False}
+        self.assertEqual((case["answer"], case["dialogs"][-1], case["holds"]), (False, said, 1), case)
+        self.assertEqual(case["described"][-1]["description"], "nulavio-chooser-locked-again", case)
+
+    def test_at_start_up_a_hold_refused_for_a_mount_inside_the_staged_folder_gets_the_notice_that_names_it(self):
+        """#1532: the hold before the engine starts (#1108) settles the profile too, and meets a file system mounted at
+        a folder inside the staged folder there when it came after the chooser's look. Its "storage-failed" was said as
+        an unexpected error; the helper says the entry and what it is beside it now, NulavioVault's helper says it as
+        "staging-mounted-inside", and the chooser shows the notice that names the staged folder and says to move
+        nothing, as for the same refusal met by its `status` (#1493). Nothing is started."""
+        case = self.cases["startup_unlocked_mounted_inside"]
+        headline = "nulavio-chooser-staging-mounted-inside-headline"
+        self.assertEqual((case["answer"], case["holds"]), (False, 1), case)
+        self.assertEqual(case["dialogs"], [{"headline": headline, "password": False}], case)
+        args = [f["args"] for f in case["formatted"] if f["id"] == "nulavio-chooser-staging-mounted-inside"]
+        self.assertEqual(args, [{"entry": "/profiles/other.plaintext-migrating", "folder": "/profiles/other"}], case)
 
     def test_the_mount_table_is_read_with_a_bound_and_one_past_it_is_not_taken_as_read(self):
         """#1080: /proc's files stat as empty, and without maxBytes the engine reads no more than that, so the chooser
@@ -672,12 +959,112 @@ class ChooserLaunchTest(unittest.TestCase):
                 self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
                 self.assertEqual(case["reads"], 1, case)  # the files are read once: the card is from one look
 
-    def test_two_volumes_at_the_folder_read_as_open_as_the_launcher_has_it(self):
-        """#1096 review, round 3: one gocryptfs volume over another at P is open for the launcher's mount_kinds, so for
-        `status` and `nulavio run`; the chooser reads it so too. Only the undo of an interrupted protection asks for
-        one volume alone, and the helper enforces that itself."""
-        case = self.cases["unlocked_two_volumes"]
-        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+    def test_the_launcher_s_rule_for_the_volume_seen_at_the_folder_is_the_chooser_s(self):
+        """#1495, after #992: the launcher takes a volume at P for the open profile only when it is the mount a handle on
+        P reaches (its mnt_id in /proc/self/fdinfo), serves the whole volume (mount root "/") and has no other row of
+        the whole volume under it at P; `status` reads anything else as covered or another file system there, and
+        `nulavio run`, the Bridge and an unlock refuse it. The chooser read the table's last uncovered row at P alone,
+        so a bind mount of one of the volume's folders (alone or over the volume), the whole volume bind-mounted over
+        itself (#1096 review, round 3, had it open, as the launcher did then) and a volume hidden by a file system
+        mounted over the parent folder read as open, and without the Vault's tools (whose hold refuses them) the
+        profile was started on them. Now each is not started and not handed to the helper, as
+        another file system at P, and its card shows a protected profile without a lock. So is a handle that reached a
+        row covered since, one whose mount cannot be read, and one that cannot be taken."""
+        unread = [{"headline": "nulavio-chooser-unread-headline", "password": False}]
+        for name in (
+            "unlocked_folder_bind",
+            "unlocked_folder_bind_over_volume",
+            "unlocked_volume_over_itself",
+            "unlocked_hidden_above",
+            "unlocked_reached_covered",
+            "unlocked_reach_unread",
+            "unlocked_no_handle",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, [], unread), case)
+                self.assertEqual(case["logged"], ["Nulavio chooser: lock state Error: its folder could not be checked"], case)
+                self.assertEqual(case["leaked"], 0, case)
+        case = self.cases["cards_volume_over_itself"]
+        self.assertEqual(case["states"], {"other": {"protected": True, "locked": None, "label": None}}, case)
+        self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
+        # The volume alone at P, the one reached: open. The handle is taken on P (its links followed, as the table names
+        # it) with O_PATH | O_CLOEXEC before the table is read, as the launcher's _look_at_mountpoint() takes it: a mount
+        # made after the handle was taken is in the table and is not what it reached. It is let go only once the table is
+        # read (the launcher lets its own go before), so the id it reached cannot be freed and reused meanwhile.
+        case = self.cases["unlocked"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"], case["logged"]), (True, [], [], []), case)
+        self.assertEqual(case["handles"], [{"path": "/profiles/other", "flags": 0o12000000, "mode": 0}], case)
+        self.assertEqual(case["events"], ["open", "fdinfo", "table", "close"], case)
+        self.assertEqual(case["leaked"], 0, case)
+        case = self.cases["unlocked_linked_parent_resolved"]
+        self.assertEqual(case["handles"][0]["path"], "/data/profiles/other", case)
+        # Two peers of the volume at P (a folder above P bind-mounted over itself on a shared mount tree): neither is
+        # under the other, and the one a lookup of P reaches is open, though it is not the table's last row.
+        case = self.cases["unlocked_volume_peers"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"], case["logged"]), (True, [], [], []), case)
+        for name, case in self.cases.items():
+            if "leaked" in case:
+                with self.subTest(name):
+                    self.assertEqual(case["leaked"], 0, case)  # every handle on P is let go
+
+    def test_another_encrypted_folder_s_volume_at_the_folder_is_never_taken_for_the_open_profile(self):
+        """#1455: the chooser took any gocryptfs volume alone at P for the profile's open volume, by the mount table's
+        type field alone, so a volume of another encrypted folder there (another profile's, any other gocryptfs
+        folder) with a copy of the volume's record in it was started, and the engine wrote into it. As the launcher's
+        own_volume_refusal (#801) and mount_kinds (#1438): only the volume seen at P, served from this profile's own
+        P.vault/cipher, is open. Another one alone there, or over the profile's own, is not started and not handed to
+        the helper, as another file system at P; under the profile's own it is hidden, and the profile is open. The
+        card still counts the profile as a protected one, without a lock."""
+        unread = [{"headline": "nulavio-chooser-unread-headline", "password": False}]
+        for name in (
+            "unlocked_foreign_volume",
+            "unlocked_foreign_volume_over_own",
+            "unlocked_sibling_volume",
+            "unlocked_linked_parent_foreign",
+            "unlocked_spaced_foreign_volume",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, [], unread), case)
+                self.assertEqual(case["logged"], ["Nulavio chooser: lock state Error: its folder could not be checked"], case)
+        case = self.cases["cards_foreign_volume"]
+        self.assertEqual(case["states"], {"other": {"protected": True, "locked": None, "label": None}}, case)
+        self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
+        # The profile's own volume seen at P, whatever is under it, and named with its parent folder as given or
+        # resolved (gocryptfs keeps the path it was given): open, as the launcher's _own_source() reads it.
+        for name in ("unlocked_foreign_volume_under_own", "unlocked_linked_parent_as_given", "unlocked_linked_parent_resolved"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"], case["logged"]), (True, [], [], []), case)
+
+    def test_the_chooser_reads_every_shared_mount_layout_as_the_launcher_does(self):
+        """#1513: the chooser's mounted() is a port of the launcher's #992 rule (#1495), and each side had fixtures of
+        its own, so a change to one could pass its own tests while the other kept the old reading. Every layout of
+        tests/lib/mount_layouts.json, which test_vault_storage.py checks own_volume_refusal() against too, is read here
+        as the cards read it for a profile whose files read as unlocked: open is unlocked, "not open" locked, and
+        refused (mounted() threw) a protected profile without a lock."""
+        layouts = json.loads(MOUNT_LAYOUTS.read_text(encoding="utf-8"))["layouts"]
+        self.assertGreater(len(layouts), 0)
+        self.assertEqual(sorted(self.cases["layouts"]), sorted(layout["name"] for layout in layouts))  # none dropped
+        cards = {
+            "open": {"protected": True, "locked": False, "label": None},
+            "not open": {"protected": True, "locked": True, "label": "nulavio-chooser-locked"},
+            "refused": {"protected": True, "locked": None, "label": None},
+        }
+        for layout in layouts:
+            verdict = layout.get("differs", {}).get("chooser", layout["verdict"])
+            with self.subTest(layout["name"], verdict=verdict):
+                self.assertIn(verdict, cards)
+                case = self.cases["layouts"][layout["name"]]
+                self.assertEqual(case["states"], {"other": cards[verdict]}, case)
+                self.assertEqual(case["reads"], 1, case)
+                self.assertEqual(case["leaked"], 0, case)
+                if verdict == "refused":
+                    self.assertIsNotNone(case["reason"], case)  # mounted() itself refused it
+                    self.assertEqual(case["logged"], ["Nulavio chooser: lock state Error: its folder could not be checked"], case)
+                else:
+                    self.assertEqual((case["reason"], case["logged"]), (None, []), case)
 
     def test_a_folder_whose_name_has_a_space_is_found_and_settled_where_it_is(self):
         """#1096 review, round 3: the mount table escapes a space in a mount point (\\040); the driver wrote it raw, and
@@ -862,8 +1249,14 @@ class ChooserLaunchTest(unittest.TestCase):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, [], True, []), case)
-        case = self.cases["staged_plain_fork_child"]
-        self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case)
+        # A fork server's child, with a short title and with a whole one (#1448 review: an entry of it is longer than a
+        # file's name can be, which is no file either), the engine program's folders there.
+        for name in ("staged_plain_fork_child", "staged_plain_fork_child_whole_title"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case
+                )
 
     def test_another_executable_is_dropped_only_when_it_names_no_profile_and_reads_whole(self):
         """#1074 review, round 4. On main the Shell took any live process for the engine. Another executable (a renamed
@@ -956,6 +1349,19 @@ class ChooserLaunchTest(unittest.TestCase):
         written = "/home/me/data\\u202eatad/other"
         self.assertEqual(args, [{"entry": f"{written}.plaintext-migrating", "folder": written}], case)
 
+    def test_a_folder_with_a_file_system_mounted_inside_it_gets_the_notice_that_names_it(self):
+        """#1493: the helper refuses a staged folder with a file system mounted at a folder inside it as
+        "storage-failed" (#991), which the chooser said as "migrating" (try again in a moment), naming neither that
+        folder nor what to do; NulavioVault's helper says it as "staging-mounted-inside" now, from what the helper says
+        beside it. Its notice names the entry, and nothing is unlocked or started. Any other "storage-failed" there
+        stays "migrating" (staged_plain_refused)."""
+        case = self.cases["staged_folder_mounted_inside"]
+        self.assertEqual((case["answer"], case["helper"], case["reads"], case["staged"]), (False, ["status"], 0, True), case)
+        headline = "nulavio-chooser-staging-mounted-inside-headline"
+        self.assertEqual(case["dialogs"], [{"headline": headline, "password": False}], case)
+        args = [f["args"] for f in case["formatted"] if f["id"] == "nulavio-chooser-staging-mounted-inside"]
+        self.assertEqual(args, [{"entry": "/profiles/other.plaintext-migrating", "folder": "/profiles/other"}], case)
+
     def test_a_staging_refusal_met_by_the_locked_profile_s_status_gets_its_notice(self):
         """#1132: an entry at the staging path that came after the chooser's own look (a restore writing it meanwhile)
         is refused by the helper's `status` for the locked profile. That handler said "unexpected"; it shows the notice
@@ -964,6 +1370,7 @@ class ChooserLaunchTest(unittest.TestCase):
             "locked_staging_refused": "staging-refused",
             "locked_staging_unproven": "staging-unproven",
             "locked_profile_folder_refused": "profile-folder-refused",
+            "locked_staging_mounted_inside": "staging-mounted-inside",
         }
         for name, kind in kinds.items():
             with self.subTest(name):
@@ -982,6 +1389,7 @@ class ChooserLaunchTest(unittest.TestCase):
             "unlock_staging_refused": "staging-refused",
             "unlock_staging_unproven": "staging-unproven",
             "unlock_profile_folder_refused": "profile-folder-refused",
+            "unlock_staging_mounted_inside": "staging-mounted-inside",
         }
         for name, kind in kinds.items():
             with self.subTest(name):
@@ -1002,25 +1410,35 @@ class ChooserLaunchTest(unittest.TestCase):
         secret a second time, for a profile not known to be locked (a mount table that cannot be read, fills its bound,
         or has another file system at the folder). That is an error now, said as one: "could not be read" in the step,
         no field to type a secret in, only "Back", and nothing is started; so is a profile whose files read as plain by
-        then. Still unlocked, it opens; locked again meanwhile, the step is offered again, as before."""
+        then. Still unlocked, it opens; locked again meanwhile, the step is offered again, with the note after its
+        words (#1398): it dropped the note, the one place that says which recovery code opens the profile now, and its
+        step to record the change, and the next unlock does not repeat them once the replacement is finished or
+        undone."""
         note = {"headline": "nulavio-chooser-headline", "password": True}
         case = self.cases["note_open"]
         self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, ["status", "unlock"], [note]), case)
         self.assertEqual((case["reopened"], case["leftOpen"]), ([], []), case)  # opened at once, nothing left up
-        case = self.cases["note_locked_again"]
-        self.assertEqual((case["answer"], case["helper"]), (False, ["status", "unlock"]), case)
         again = {
             "headline": "nulavio-chooser-headline",
-            "status": "nulavio-chooser-locked-again",
             "level": "warn",
             "password": True,
             "recovery": False,
             "submit": True,
             "back": True,
         }
-        self.assertEqual(case["reopened"], [again], case)
-        # The error comes first in the step's status line and the note stays after it (#1099 review): the replacement
-        # was settled all the same, so never "unexpected", whose "Nothing was changed" would say it was not.
+        locked_again = {
+            "note_locked_again": "nulavio-chooser-locked-again nulavio-chooser-recovery-finished",
+            "note_undone_unrecorded_locked_again": (
+                "nulavio-chooser-locked-again nulavio-chooser-recovery-undone nulavio-chooser-not-recorded"
+            ),
+        }
+        for name, status in locked_again.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, ["status", "unlock"], [note]), case)
+                self.assertEqual(case["reopened"], [{**again, "status": status}], case)
+        # The error comes first in the step's status line and the note stays after it (#1099 review): what the note
+        # says of the replacement still holds, so never "unexpected", whose "Nothing was changed" would not say it.
         unread = {
             "headline": "nulavio-chooser-unread-headline",
             "status": "nulavio-chooser-open-unread nulavio-chooser-recovery-finished",
@@ -1030,7 +1448,7 @@ class ChooserLaunchTest(unittest.TestCase):
             "submit": False,
             "back": True,
         }
-        for name in ("note_table_unreadable", "note_table_past_bound", "note_foreign"):
+        for name in ("note_table_unreadable", "note_table_past_bound", "note_foreign", "note_foreign_volume"):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, ["status", "unlock"], [note]), case)
@@ -1159,7 +1577,11 @@ class ChooserLaunchTest(unittest.TestCase):
             "staging-refused-headline": "staging-refused",
             "staging-unproven-headline": "staging-unproven",
             "profile-folder-refused-headline": "profile-folder-refused",
+            "staging-mounted-inside-headline": "staging-mounted-inside",  # a mount inside the staged folder (#1493)
             "other-mount-headline": "other-mount",
+            "busy-headline": "busy",  # the hold refused while another change holds the profile (#1108)
+            "helper-failed-headline": "helper-failed",  # the tools did not answer the hold (#1464)
+            "headline": "locked-again",  # a profile unlocked here and gone again by its hold (#1108)
         }
         shown = set()
         for name, case in self.cases.items():
@@ -1372,6 +1794,75 @@ class AgentEngineProfilePagesTest(unittest.TestCase):
         case = self.cases["agent_restore_locked_on"]
         self.assertEqual(case["armed"], "error: browser.backup.restore.enabled is locked to another value")
         self.assertFalse([e for e in case["events"] if e.startswith("write ")])
+
+
+@requires_node
+class EngineLockCommandLineTest(unittest.TestCase):
+    """#1463: bounded /proc/<pid>/cmdline reads in NulavioEngineLock.sys.mjs, off IOUtils' global serial queue."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive("engine_lock_driver.mjs", ENGINE_LOCK)
+
+    def test_a_hung_command_line_keeps_the_process_and_leaves_ioutils_free(self):
+        """A /proc/<pid>/cmdline read that does not finish within 2 s keeps the process for the engine without touching
+        IOUtils' global serial queue, so the fallback IOUtils.exists("/proc/<pid>") and later IOUtils calls still run."""
+        case = self.cases["hung_cmdline_keeps_process_and_leaves_ioutils_free"]
+        self.assertIsNone(case["beforeBound"], case)
+        self.assertIs(case["result"], True, case)
+        self.assertEqual(case["settledAt"], 2000, case)
+        self.assertIs(case["ioAlive"], True, case)
+        self.assertEqual(case["ioCmdlineReads"], [], case)
+        # Initial existence check + catch-block fallback + explicit post-timeout probe.
+        self.assertEqual(case["ioExistsCount"], 3, case)
+        self.assertEqual((case["copiesStarted"], case["canceledCopies"], case["deferOpenChecked"]), (1, 1, 1), case)
+
+    def test_an_abandoned_read_skips_further_reads_until_it_finishes_then_recovers(self):
+        """While a timed-out read has not yet left StreamTrans (no onStopRequest), later checks start no new copy and
+        fail safe immediately; once onStopRequest arrives, normal reading resumes."""
+        case = self.cases["abandoned_read_skips_later_reads_until_it_finishes_then_recovers"]
+        self.assertIs(case["first"], True, case)
+        self.assertEqual(case["copiesAfterFirst"], 1, case)
+        self.assertIs(case["second"], True, case)
+        self.assertEqual(case["secondAt"], 0, case)
+        self.assertEqual(case["copiesAfterSecond"], 1, case)
+        self.assertIs(case["third"], False, case)
+        self.assertEqual(case["copiesAfterThird"], 1, case)
+        self.assertIs(case["recovered"], False, case)
+        self.assertEqual(case["copiesAfterRecovery"], 2, case)
+        self.assertEqual(case["ioCmdlineReads"], [], case)
+
+    def test_concurrent_reads_serialize_and_share_the_bound_on_a_hang(self):
+        """Concurrent callers do not queue parallel copies: fast reads finish in turn, and when the first hangs the
+        waiting caller keeps the process at the same 2 s deadline without starting a second copy."""
+        fast = self.cases["concurrent_fast_reads_serialize_and_both_resolve"]
+        self.assertEqual(fast["answers"], [False, False], fast)
+        self.assertEqual((fast["copiesStarted"], fast["maxConcurrentCopies"]), (2, 1), fast)
+        self.assertLess(fast["doneAt"], 2000, fast)
+
+        hung = self.cases["concurrent_reads_when_first_hangs_share_bound_and_skip_second_copy"]
+        self.assertEqual(hung["answers"], [True, True], hung)
+        self.assertEqual((hung["doneAt"], hung["copiesStarted"], hung["maxConcurrentCopies"]), (2000, 1, 1), hung)
+
+    def test_slow_within_bound_long_command_line_and_error_fallbacks(self):
+        """A slow read that finishes within 2 s still resolves; a command line over 64 KiB keeps the process and frees
+        the slot; reaped, unreadable and exists-error fallbacks keep or drop as before and free the slot."""
+        slow = self.cases["slow_cmdline_within_bound_still_resolves"]
+        self.assertEqual((slow["settled"], slow["value"], slow["error"]), (True, False, None), slow)
+        self.assertEqual((slow["copiesStarted"], slow["ioCmdlineReads"]), (1, []), slow)
+
+        big = self.cases["long_cmdline_over_bound_keeps_process_and_frees_slot"]
+        self.assertEqual((big["longAnswer"], big["nextAnswer"], big["copiesStarted"]), (True, False, 2), big)
+        self.assertEqual(big["canceledCopies"], 1, big)
+        self.assertEqual(big["bytesCopied"], 65536, big)
+
+        errs = self.cases["errors_and_exists_fallback"]
+        self.assertEqual(
+            (errs["reaped"], errs["unreadable"], errs["existsFailed"], errs["afterErrors"]),
+            (False, True, True, False),
+            errs,
+        )
+        self.assertEqual(errs["copiesStarted"], 4, errs)
 
 
 if __name__ == "__main__":

@@ -128,11 +128,12 @@ if (browser.nulavioProfiles && browser.action) {
 
 // -- "Open link in profile": the user's explicit choice from a link's menu --
 // Only web links; never offered in private windows (private browsing never
-// switches profile). The link goes with the routed flag, so no rule moves it again.
+// switches profile). window-band.css hides the item per window before the first paint.
+// The link goes with the routed flag, so no rule moves it again.
 
 const LINK_MENU = "nulavio-open-link-in";
 let menuBuild = null;
-let linkMenu = false; // the item exists (there are other profiles)
+let linkHidden = false; // hidden for the private window whose menu is open, until that menu closes
 
 // Each item names its profile by id and directory in its own id (`<menu>:<id>:<encoded directory>`), and a click sends
 // to that id only with that directory: a new profile that got a listed one's id since is not sent the link, nor offered
@@ -153,7 +154,6 @@ function linkItemProfile(id) {
 }
 
 async function buildLinkMenu() {
-  linkMenu = false;
   await browser.menus.remove(LINK_MENU).catch(() => {}); // only this menu: others (send link) stay
   const state = await browser.nulavioProfiles.list();
   // Every listed profile has a directory; one without could not be named by it, so it is not offered.
@@ -166,7 +166,6 @@ async function buildLinkMenu() {
   for (const profile of others) {
     browser.menus.create({ id: linkItemId(profile), parentId: LINK_MENU, title: profile.name, ...scope });
   }
-  linkMenu = true;
 }
 
 // One build at a time, in order, as the web-services menu draws (#443): a build that waited in list() while the
@@ -194,12 +193,24 @@ if (browser.nulavioProfiles && browser.nulavioRouting && browser.menus) {
     // in this tab's window (#1067).
     openFromLinkMenu(chosen.id, info.linkUrl, tab?.id, chosen.path).catch(console.error);
   });
-  // A hidden item is left out of onShown's menuIds, so the link context decides here:
-  // checking menuIds kept the item hidden everywhere after one private window.
+  // The sheet only hides the item: the engine still builds it, so it still puts the Shell's items under a "Nulavio"
+  // submenu when another of them applies (a link inside a selection) and keeps a separator for it (#1487 review). In
+  // a private window the menu is built again without it. Visibility is the same in every window, so it comes back as
+  // that menu closes, before any other window's menu is built: never on another window's onShown, which would be
+  // after that menu's first frame (#1488).
   browser.menus.onShown.addListener(async (info, tab) => {
-    if (linkMenu && info.contexts.includes("link")) {
-      await browser.menus.update(LINK_MENU, { visible: !tab?.incognito }).catch(() => {});
+    if (!tab?.incognito || !info.contexts.includes("link")) {
+      return;
+    }
+    linkHidden = true;
+    if (await browser.menus.update(LINK_MENU, { visible: false }).then(() => true, () => false)) {
       browser.menus.refresh();
+    }
+  });
+  browser.menus.onHidden.addListener(() => {
+    if (linkHidden) {
+      linkHidden = false;
+      browser.menus.update(LINK_MENU, { visible: true }).catch(() => {});
     }
   });
   browser.nulavioProfiles.onChanged.addListener(rebuildLinkMenu);

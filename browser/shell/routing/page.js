@@ -197,6 +197,10 @@ async function render() {
     document.getElementById("edit-rules").hidden = true;
   }
 
+  // #1389: a blocked page held because its profile was refused at the staging path says that refusal's own words
+  // (err_*: what is there and what to do), not only that the profile could not be opened.
+  const refused = mode === "blocked" && held.why === "launch" && typeof held.code === "string";
+  const refusal = refused ? errorText({ message: held.code }) : null;
   const actions = [];
   const remember = () => document.getElementById("remember").checked;
   const here = current ? t(mode === "ask" ? "routingOpenIn" : "routingOpenInAnyway", [current.name]) : null;
@@ -237,9 +241,11 @@ async function render() {
     const launch = held.why === "launch" && chosen;
     missing.explain = t("routingBlockedMissingDefault", [host]);
     missing.why = state.fallback?.profileId === held.p; // "Links from other apps open in <the profile that is gone>"
-    document.getElementById("explain").textContent = launch
-      ? t("routingBlockedLaunchDefault", [host, chosen.name])
-      : missing.explain;
+    document.getElementById("explain").textContent = !launch
+      ? missing.explain
+      : refusal
+        ? `${t("routingBlockedRefusedDefault", [host, chosen.name])} ${refusal}`
+        : t("routingBlockedLaunchDefault", [host, chosen.name]);
     if (state.fallback?.profileName) {
       document.getElementById("why").hidden = false;
       document.getElementById("why-text").textContent = t("routingWhyDefault", [state.fallback.profileName]);
@@ -267,7 +273,9 @@ async function render() {
       why === "missing" || !name
         ? missing.explain
         : why === "launch"
-          ? t("routingBlockedLaunch", [host, name])
+          ? refusal
+            ? `${t("routingBlockedRefused", [host, name])} ${refusal}`
+            : t("routingBlockedLaunch", [host, name])
           : why === "locked"
             ? t("routingBlockedLocked", [host, name])
             : t("routingBlockedError", [host]);

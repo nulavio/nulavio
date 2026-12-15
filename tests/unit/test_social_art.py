@@ -5,8 +5,10 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import io
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -183,6 +185,78 @@ class SocialArtTest(unittest.TestCase):
             build_social.write_all()
         self.assertFalse((Path(tmp) / "social").exists(), "nothing written")
 
+    def fc_match(self, answers: dict[int, str]):
+        """fc-match as a host with these answers would give them: fontconfig weight -> "family\\nweight"."""
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append(command)
+            weight = int(command[-1].rpartition("weight=")[2])
+            return mock.Mock(stdout=answers[weight])
+
+        return calls, run
+
+    def test_the_text_font_is_required_in_every_weight_that_is_measured(self):
+        # #870: without Noto Sans librsvg draws another font, which the measured widths do not describe.
+        noto = {80: "Noto Sans\n80", 180: "Noto Sans,Noto Sans SemiBold\n180", 200: "Noto Sans\n200"}
+        cases = (
+            (noto, None),
+            ({w: "Noto Sans\n[0 210]" for w in noto}, None),  # a variable face, fontconfig weights 0 to 210
+            ({**noto, 200: "DejaVu Sans\n200"}, "at weight 700 resolves to 'DejaVu Sans'"),
+            ({w: "DejaVu Sans\n80" for w in noto}, "at weight 400 resolves to 'DejaVu Sans'"),
+            ({**noto, 200: "Noto Sans\n80"}, "weight 700 resolves to fontconfig weight '80', not 200"),
+            ({**noto, 180: "Noto Sans\n[100 150]"}, "weight 600 resolves to fontconfig weight"),
+            ({**noto, 80: "\n"}, "resolves to nothing"),
+        )
+        for answers, refused in cases:
+            calls, run = self.fc_match(answers)
+            with (
+                self.subTest(answers=answers),
+                mock.patch.object(build_social.shutil, "which", return_value="/usr/bin/fc-match"),
+                mock.patch.object(build_social.subprocess, "run", run),
+            ):
+                if refused is None:
+                    build_social.require_font()
+                    self.assertEqual(
+                        [c[-1] for c in calls], ["Noto Sans:weight=80", "Noto Sans:weight=180", "Noto Sans:weight=200"]
+                    )
+                else:
+                    with self.assertRaisesRegex(ValueError, re.escape(refused)):
+                        build_social.require_font()
+        self.assertEqual(sorted(build_social.FC_WEIGHTS), sorted(build_social._ADVANCE))  # every measured weight is asked for
+        with (
+            mock.patch.object(build_social.shutil, "which", return_value=None),
+            self.assertRaisesRegex(ValueError, "no fc-match on this host"),
+        ):
+            build_social.require_font()
+
+    def test_a_missing_font_is_refused_before_anything_is_written(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(build_social, "OUT", Path(tmp) / "social"),
+            mock.patch.object(build_social, "card_rasteriser", lambda: None),
+            mock.patch.object(build_social, "require_font", side_effect=ValueError("no Noto Sans")),
+            self.assertRaisesRegex(ValueError, "no Noto Sans"),
+        ):
+            build_social.write_all()
+        self.assertFalse((Path(tmp) / "social").exists(), "nothing written")
+        with tempfile.TemporaryDirectory() as tmp:
+            post = Path(tmp) / "post.json"
+            post.write_text(json.dumps(build_social.SAMPLES["en"]), encoding="utf-8")
+            out = Path(tmp) / "out"
+            argv = ["build_social.py", "post", "--text", str(post), "--out", str(out)]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(build_social.shutil, "which", return_value="/usr/bin/magick"),
+                mock.patch.object(build_social, "require_font", side_effect=ValueError("no Noto Sans")),
+                mock.patch.object(build_social, "rasterise") as rasterise,
+                contextlib.redirect_stderr(io.StringIO()) as said,
+            ):
+                self.assertEqual(build_social.main(), 1)
+            self.assertIn("no Noto Sans", said.getvalue())
+            self.assertEqual(rasterise.call_count, 0)
+            self.assertFalse(out.exists())
+
     def test_a_card_over_githubs_limit_leaves_the_one_before_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             png = Path(tmp) / "social-preview.png"
@@ -197,6 +271,67 @@ class SocialArtTest(unittest.TestCase):
                 build_social.write_card(Path(tmp) / "card.svg", png)
             self.assertEqual(png.read_bytes(), b"a new card")
             self.assertEqual([p.name for p in Path(tmp).iterdir()], [png.name])
+
+    def test_a_card_whose_render_fails_leaves_the_one_before_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "social-preview.png"
+            png.write_bytes(b"the card before")
+
+            def fails(source, out):
+                out.write_bytes(b"half a card")
+                raise subprocess.CalledProcessError(1, ["magick"])
+
+            with mock.patch.object(build_social, "rasterise_card", fails), self.assertRaises(subprocess.CalledProcessError):
+                build_social.write_card(Path(tmp) / "card.svg", png)
+            self.assertEqual(png.read_bytes(), b"the card before")
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], [png.name])
+
+    def test_two_runs_drawing_the_card_at_once_do_not_share_where_they_draw_it(self):
+        """Run B draws and moves its card while run A is drawing its own: neither moves or deletes the
+        other's, and A's is checked and moved in whole (#870)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "social-preview.png"
+            png.write_bytes(b"the card before")
+            drawn = []
+
+            def draws(source, out):
+                drawn.append(out)
+                if len(drawn) == 1:  # A, with B run to the end in between
+                    out.write_bytes(b"A's card")
+                    build_social.write_card(source, png)
+                    self.assertEqual(out.read_bytes(), b"A's card")
+                else:
+                    out.write_bytes(b"B's card")
+
+            with mock.patch.object(build_social, "rasterise_card", draws):
+                build_social.write_card(Path(tmp) / "card.svg", png)
+            self.assertEqual(png.read_bytes(), b"A's card")
+            self.assertNotEqual(drawn[0].parent, drawn[1].parent)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], [png.name])
+
+    def test_a_full_run_is_refused_while_another_run_writes_into_its_directories(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_social, "OUT", Path(tmp) / "social"):
+            out = build_social.OUT
+            (out / "posts").mkdir(parents=True)
+            (out / "posts" / "16x9-en.svg").write_text("the post before", encoding="utf-8")
+            for held in (out, out / "posts"):  # another full run, or a post run into posts/
+                other_run = os.open(held, os.O_RDONLY)
+                try:
+                    fcntl.flock(other_run, fcntl.LOCK_EX)
+                    with self.subTest(held=held.name), self.assertRaisesRegex(build_social.Busy, "another run is writing"):
+                        build_social.write_all(svg_only=True)
+                finally:
+                    os.close(other_run)
+                self.assertEqual((out / "posts" / "16x9-en.svg").read_text(encoding="utf-8"), "the post before")
+                self.assertFalse((out / "profile" / "avatar.svg").exists(), "nothing written")
+            build_social.write_all(svg_only=True)
+            self.assertNotEqual((out / "posts" / "16x9-en.svg").read_text(encoding="utf-8"), "the post before")
+            self.assertEqual(sorted(p.name for p in out.rglob(".*")), [])  # no lock file, nothing left behind
+            other_run = os.open(out, os.O_RDONLY)
+            try:
+                fcntl.flock(other_run, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released once done
+            finally:
+                os.close(other_run)
 
     def test_both_languages_for_every_post_format(self):
         self.assertEqual(sorted(build_social.SAMPLES), ["en", "pt-BR"])

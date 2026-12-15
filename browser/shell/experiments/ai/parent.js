@@ -20,6 +20,11 @@ this.nulavioAI = class extends ExtensionAPI {
     ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioAgentNetwork.sys.mjs")
       .NulavioAgentNetwork.arm()
       .catch(e => console.error("Nulavio: the agent's check of local addresses did not start", e));
+    // In an engine no bridge started: what a bridge killed while it drove this profile left in it goes (R36, #827).
+    // The Shell's readers do not wait for it; they never take that mark for an agent's.
+    this.module()
+      .clearStaleMarks()
+      .catch(e => console.error("Nulavio: an agent's marks left in this profile were not cleared", e));
   }
 
   getAPI(context) {

@@ -51,8 +51,13 @@ HEIR = "/profiles/new"  # the new profile that got profile 2's id after it was d
 
 
 def drive() -> dict:
+    from nulavio_launcher.vault import storage
+
+    # storage.MOUNTED_INSIDE as the helper writes it beside "storage-failed" (#1532), so that the Shell's copy cannot
+    # drift from it.
+    driver = ROOT / "tests" / "lib" / "routing_open_in_driver.mjs"
     done = subprocess.run(
-        ["node", str(ROOT / "tests" / "lib" / "routing_open_in_driver.mjs"), str(MODULE), str(ROUTER), str(PROFILES), str(VAULT)],
+        ["node", str(driver), str(MODULE), str(ROUTER), str(PROFILES), str(VAULT), storage.MOUNTED_INSIDE],
         capture_output=True,
         text=True,
         timeout=60,
@@ -92,6 +97,61 @@ class OpenInTest(unittest.TestCase):
         for name in ("current", "locked", "agent", "not_web"):
             with self.subTest(name):
                 self.assertEqual((self.cases[name]["sent"], self.cases[name]["started"]), ([], []), self.cases[name])
+
+    def test_a_profile_that_locks_as_the_link_is_sent_gets_no_engine_started(self):
+        """#1106: read as unlocked, its engine exits as the link is sent and its Vault locks the profile. Its lock state
+        is read again before an engine is started: openIn answers "locked" (its callers open the unlock page), and no
+        engine is started on the locked folder."""
+        case = self.cases["locks_on_send"]
+        self.assertEqual(case["error"], "locked", case)
+        self.assertEqual((case["sent"], case["started"], case["helper"]), ([], [], []), case)
+
+    def test_an_unlocked_profile_is_held_and_one_the_watcher_unmounts_before_its_start_gets_no_engine(self):
+        """#1108: read as unlocked, with nothing answering, an engine was started on the profile with nothing of the
+        Vault's in between: an auto-lock watcher that unmounted the volume meanwhile left it the bare, read-only folder.
+        The Vault's tools hold it now before the start (`hold-for-engine`), and a volume gone by then is "locked": no
+        engine, and its callers open the unlock page."""
+        case = self.cases["unlocked_cold"]
+        self.assertEqual((case["answer"], case["tool"]), ({"action": "started"}, ["hold-for-engine"]), case)
+        self.assertEqual(case["started"], [["--profile", "/profiles/other", *EXPLICIT, *LINK]], case)
+        case = self.cases["unmounted_before_start"]
+        self.assertEqual((case["error"], case["tool"]), ("locked", ["hold-for-engine"]), case)
+        self.assertEqual((case["sent"], case["started"], case["helper"]), ([], [], []), case)
+
+    def test_a_hold_the_helper_refuses_as_busy_is_hold_busy_and_starts_nothing(self):
+        """#1464: the helper's "busy" for the hold means that another change holds the profile's state lock, which
+        err_busy's words (files still in use) do not say: the real holdForStart answers "hold-busy" for it, the code
+        the menus, the panel, Settings and the chooser show in words of its own. Any other refusal is passed on as the
+        helper said it. Either way, no engine is started."""
+        for name, code in (
+            ("hold_busy", "hold-busy"),
+            ("hold_storage_failed", "storage-failed"),
+            ("hold_other_what", "storage-failed"),
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["tool"]), (code, ["hold-for-engine"]), case)
+                self.assertEqual((case["sent"], case["started"], case["helper"]), ([], [], []), case)
+
+    def test_a_hold_refused_for_a_mount_inside_the_staged_folder_is_staging_mounted_inside_and_starts_nothing(self):
+        """#1532: the hold meets a file system mounted at a folder inside the staged folder when it settles the profile,
+        and the helper says the entry and what it is beside "storage-failed" now. The real holdForStart, through the
+        real NulavioVault helper, says it as "staging-mounted-inside", whose words name that folder and say to move
+        nothing, as for the same refusal met by `status` (#1493); the link menu's bar and the pages show them. Nothing
+        is started, and no unlock page is offered."""
+        case = self.cases["hold_mounted_inside"]
+        self.assertEqual((case["error"], case["tool"]), ("staging-mounted-inside", ["hold-for-engine"]), case)
+        self.assertEqual((case["sent"], case["started"], case["helper"]), ([], [], []), case)
+
+    def test_a_profile_deleted_as_its_lock_is_read_again_gets_no_engine_started(self):
+        """#1106 review: nothing answered, and the profile is deleted in Settings (or its id given to a new profile)
+        while its lock state is read again before the start. That read still says "plain", so the profile is looked up
+        again too, as #reachable does: "invalid-profile", and no engine is started on the deleted profile's path."""
+        for name in ("deleted_before_start", "id_reused_before_start"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["error"], "invalid-profile", case)
+                self.assertEqual((case["sent"], case["started"], case["helper"]), ([], [], []), case)
 
     def test_with_nothing_staged_the_vault_helper_is_never_asked(self):
         for name in ("running", "cold", "unlocked", "current", "locked", "agent", "not_web"):
@@ -316,6 +376,7 @@ class OpenInInterruptedProtectionTest(unittest.TestCase):
             "staged_folder_refused": "staging-refused",
             "staged_folder_unproven": "staging-unproven",
             "staged_profile_folder_refused": "profile-folder-refused",
+            "staged_mounted_inside": "staging-mounted-inside",  # a mount inside the staged folder (#1493)
             "staged_folder_refused_locked": "staging-refused",
             "staged_folder_refused_deleted": "invalid-profile",
         }
@@ -403,6 +464,47 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
         self.assertEqual((case["started"], case["sent"], case["helper"]), ([], [], []), case)
         self.assertEqual(case["pages"], ["vault/unlock.html"], case)
 
+    def test_a_profile_that_locks_as_the_link_is_sent_offers_the_unlock_page(self):
+        """#1106: the rule's launch reads the lock state again before it starts an engine, and the profile locked
+        since: no engine on its locked folder, the unlock page as for a profile that read as locked."""
+        case = self.cases["locks_on_send"]
+        self.assertEqual((case["started"], case["sent"], case["helper"]), ([], [], []), case)
+        self.assertEqual(case["pages"], ["vault/unlock.html"], case)
+
+    def test_an_unlocked_profile_the_watcher_unmounts_before_its_start_offers_the_unlock_page(self):
+        """#1108: the rule's launch holds an unlocked profile through the Vault's tools before it starts an engine; the
+        watcher unmounted it before that start: no engine on the bare folder, the unlock page instead."""
+        case = self.cases["unlocked_cold"]
+        self.assertEqual((case["started"], case["pages"], case["tool"]), ([STARTED_BY_RULE], [], ["hold-for-engine"]), case)
+        case = self.cases["unmounted_before_start"]
+        self.assertEqual((case["started"], case["sent"], case["tool"]), ([], [], ["hold-for-engine"]), case)
+        self.assertEqual(case["pages"], ["vault/unlock.html"], case)
+
+    def test_a_hold_refused_for_a_mount_inside_the_staged_folder_holds_the_link_with_its_code(self):
+        """#1532: the rule's hold refused for a file system mounted inside the staged folder is "staging-mounted-inside"
+        (the real holdForStart and NulavioVault helper), which the blocked page says in that refusal's words, as for the
+        same refusal met by `status` (#1389, #1493); any other refusal of the hold stays "could not be opened"."""
+        case = self.cases["hold_mounted_inside"]
+        self.assertEqual((case["helper"], case["tool"], case["why"]), ([], ["hold-for-engine"], ["launch"]), case)
+        self.assert_held(case)
+        self.assertEqual(case["codes"], ["staging-mounted-inside"], case)
+        for name in ("hold_storage_failed", "hold_other_what"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["tool"], case["why"]), ([], ["hold-for-engine"], ["launch"]), case)
+                self.assert_held(case)
+                self.assertEqual(case["codes"], [None], case)
+
+    def test_a_profile_deleted_as_its_lock_is_read_again_holds_the_link_as_missing(self):
+        """#1106 review: deleted, or its id given to a new profile, while the lock state is read again before the
+        start: held on the blocked page as for a destination that is gone, with no engine on its path."""
+        for name in ("deleted_before_start", "id_reused_before_start"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["helper"], [], case)
+                self.assert_held(case)
+                self.assertEqual(case["why"], ["missing"], case)
+
     def test_the_helper_settles_it_first(self):
         case = self.cases["staged_plain_undone"]
         self.assertEqual((case["helper"], case["staged"], case["pages"]), (["status"], False, []), case)
@@ -422,6 +524,7 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
                 case = self.cases[name]
                 self.assertEqual((case["helper"], case["staged"]), (["status"], True), case)
                 self.assert_held(case)
+                self.assertEqual(case["codes"], [None], "no refusal at the staging path: none is held (#1389)")
         for name in (
             "staged_file",
             "staged_link",
@@ -434,12 +537,20 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
                 case = self.cases[name]
                 self.assertEqual((case["helper"], case["staged"]), ([], True), case)
                 self.assert_held(case)
-        # #1186: a folder the helper refuses there, locked or not: held too, never the unlock page.
-        for name in ("staged_folder_refused", "staged_folder_refused_locked"):
+        # #1186: a folder the helper refuses there, locked or not: held too, never the unlock page. #1389: with the
+        # helper's code, which the blocked page says.
+        for name, code in (
+            ("staged_folder_refused", "staging-refused"),
+            ("staged_folder_refused_locked", "staging-refused"),
+            ("staged_folder_unproven", "staging-unproven"),
+            ("staged_profile_folder_refused", "profile-folder-refused"),
+            ("staged_mounted_inside", "staging-mounted-inside"),  # #1493
+        ):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["helper"], case["staged"], case["why"]), (["status"], True, ["launch"]), case)
                 self.assert_held(case)
+                self.assertEqual(case["codes"], [code], case)
 
     def test_a_profile_that_is_open_already_gets_the_link_without_the_helper(self):
         case = self.cases["staged_open"]
@@ -625,11 +736,84 @@ class UnlockPageIdentityTest(unittest.TestCase):
         case = self.cases["unlock_checked"]
         self.assertEqual((case["tool"], case["error"], case["started"]), (["unlock"], None, [STARTED_EXPLICIT]), case)
         self.assertEqual(case["answer"], {"opened": "started"}, case)
+        # The unlock worked; the link's send is refused, and that refusal is answered, not a failed unlock (#1389).
         for name in ("unlock_replaced_meanwhile", "unlock_unchecked_replaced_meanwhile", "phone_open_reused"):
             with self.subTest(name):
                 case = self.cases[name]
-                self.assertEqual(case["error"], "invalid-profile", case)
+                self.assertEqual((case["error"], case["answer"]), (None, {"opened": None, "refused": "invalid-profile"}), case)
                 self.assertEqual((case["sent"], case["started"]), ([], []), case)
+
+
+@requires_node
+class RefusedAfterUnlockTest(unittest.TestCase):
+    """#1389: NulavioVault.unlock ran the helper's unlock and then, in the same call, the window (routing's openIn with
+    a held link, switchTo() without one); the phone's unlock does the same in two steps (phoneOpen). A refusal of that
+    window failed the call as a failed unlock does, so the unlock page could not say the profile was unlocked. The
+    window's refusal is answered now (`refused`, with no `opened`), and the helper's own refusal fails as before."""
+
+    STAGING = ("staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive()["after_unlock"]
+
+    def assert_refused(self, name: str, code: str, unlocked: bool) -> None:
+        case = self.cases[name]
+        self.assertEqual((case["error"], case["answer"]), (None, {"opened": None, "refused": code}), case)
+        self.assertEqual(case["tool"], ["unlock"] if unlocked else [], case)  # phoneOpen: the phone unlocked it
+        self.assertEqual((case["sent"], case["started"], case["pages"]), ([], [], []), case)
+
+    def test_a_refusal_at_the_staging_path_after_the_unlock_is_answered(self):
+        for code in self.STAGING:
+            name = code.replace("-", "_")
+            for call, unlocked in (("unlock", True), ("phone", False)):
+                for link in ("_link", ""):
+                    with self.subTest(f"{call}{link}_{name}"):
+                        self.assert_refused(f"{call}{link}_{name}", code, unlocked)
+
+    def test_the_other_refusals_of_the_window_are_answered_too(self):
+        for call, unlocked in (("unlock", True), ("phone", False)):
+            for name, code in (
+                ("link_migrating", "migrating"),
+                ("migrating", "migrating"),
+                ("agent_window", "agent-window"),
+                ("locked", "locked"),
+                ("not_found", "not-found"),
+            ):
+                with self.subTest(f"{call}_{name}"):
+                    self.assert_refused(f"{call}_{name}", code, unlocked)
+        self.assert_refused("unlock_link_agent", "agent-route", True)
+        # A failure with no code of the Shell's (here the engine's start) is "unexpected", as the experiment passes it.
+        self.assert_refused("unlock_uncoded", "unexpected", True)
+
+    def test_an_opened_window_is_answered_as_before(self):
+        for name in ("unlock_launched", "phone_launched"):
+            with self.subTest(name):
+                self.assertEqual((self.cases[name]["error"], self.cases[name]["answer"]), (None, {"opened": "launched"}))
+
+    def test_what_the_unlock_settled_is_answered_with_the_refusal(self):
+        case = self.cases["unlock_settled_then_refused"]
+        expected = {"opened": None, "refused": "staging-refused", "settled": "undone", "warning": "not-recorded"}
+        self.assertEqual((case["error"], case["answer"]), (None, expected), case)
+
+    def test_the_helpers_own_refusal_still_fails_the_unlock(self):
+        case = self.cases["unlock_wrong_secret"]
+        self.assertEqual((case["error"], case["answer"], case["tool"]), ("wrong-secret", None, ["unlock"]), case)
+        self.assertEqual((case["helper"], case["sent"], case["started"], case["pages"]), ([], [], [], []), case)
+
+
+@requires_node
+class HeldRefusalCodeTest(unittest.TestCase):
+    """#1389: a rule's held link keeps the code of a refusal at the staging path for its blocked page, and hold() drops
+    any other code, so the page says only words for a refusal that waits for the person."""
+
+    def test_only_a_refusal_at_the_staging_path_is_kept(self):
+        codes = drive()["held_codes"]
+        kept = ("staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside")
+        self.assertEqual({code: codes[code] for code in kept}, {code: code for code in kept})
+        for code in ("migrating", "locked", "launch-failed", "<b>", "7", "null"):
+            with self.subTest(code):
+                self.assertIsNone(codes[code])
 
 
 @requires_node
@@ -659,6 +843,85 @@ class ListedProfileIdentityTest(unittest.TestCase):
         self.assertEqual(self.cases["status_listed"]["answer"]["color"], "sky")
         case = self.cases["status_replaced_meanwhile"]
         self.assertEqual((case["error"], case["answer"]["color"]), (None, None), case)
+
+
+@requires_node
+class BoundSwitchTest(unittest.TestCase):
+    """#1169: the unlock page's window with no link went by the id alone at the end: the Vault's unlock checked the
+    directory before its helper and then called switchTo(id), phoneOpen() switched by id, and so did the page's "Open"
+    (tests/unit/test_shell.py, VaultUnlockOpenButtonTest). A profile deleted, and its id given to a new one, while the
+    helper unlocked, the phone was asked or before the click had the new profile started or brought forward. switchTo()
+    takes the directory its caller checked now and refuses another profile with the id as "not-found"; the Vault passes
+    it. The Vault's `status` read the profile only before the list and the helper, which reads a missing vault directory
+    as not protected, so the page could offer "Open" for a profile that was gone: it reads the profile again after them.
+    The real NulavioProfiles and NulavioVault run here."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive()["bound_switch"]
+        # The profile's window alone, brought forward on the profile at the directory checked.
+        cls.ACTIVATE = [{"path": "/profiles/other", "args": ["--profiles-activate"], "activate": True}]
+
+    def assert_nothing_opened(self, case: dict) -> None:
+        self.assertEqual((case["sent"], case["started"], case["pages"]), ([], [], []), case)
+
+    def test_switch_to_with_a_directory_opens_only_the_profile_there(self):
+        case = self.cases["switch_checked"]
+        self.assertEqual((case["error"], case["answer"], case["sent"]), (None, {"action": "launched"}, self.ACTIVATE), case)
+        for name in ("switch_reused", "switch_current_reused", "switch_deleted"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["answer"]), ("not-found", None), case)
+                self.assert_nothing_opened(case)
+        case = self.cases["switch_bad_path"]
+        self.assertEqual(case["error"], "bad-request", case)
+        self.assert_nothing_opened(case)
+
+    def test_switch_to_without_a_directory_goes_by_the_id_as_before(self):
+        """The profile panel and Settings name a profile from the list they just read: no directory, as before."""
+        case = self.cases["switch_unchecked_reused"]
+        self.assertEqual((case["error"], case["answer"]), (None, {"action": "launched"}), case)
+        self.assertEqual([sent["path"] for sent in case["sent"]], [HEIR], case)
+
+    def test_the_window_after_an_unlock_with_no_link_is_only_the_profile_unlocked(self):
+        for name in ("unlock_no_link", "phone_open_no_link"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["answer"]), (None, {"opened": "launched"}), case)
+                self.assertEqual(case["sent"], self.ACTIVATE, case)
+        # Replaced while the helper unlocked (Argon2id, mounting), or before the phone's approval was read: the unlock is
+        # answered, its window is refused as gone (#1389), and the new profile is neither started nor brought forward.
+        for name, tool in (
+            ("unlock_no_link_replaced_meanwhile", ["unlock"]),
+            ("unlock_no_link_unchecked_replaced_meanwhile", ["unlock"]),
+            ("phone_open_no_link_reused", []),
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["answer"]), (None, {"opened": None, "refused": "not-found"}), case)
+                self.assertEqual(case["tool"], tool, case)
+                self.assert_nothing_opened(case)
+        # The phone's window asked with no directory: by id, as before. The unlock page no longer asks so: one opened
+        # with a bare `p` binds itself to the directory its first `status` read (#1169 review; test_shell.py).
+        case = self.cases["phone_open_no_link_unchecked_reused"]
+        self.assertEqual([sent["path"] for sent in case["sent"]], [HEIR], case)
+
+    def test_status_reads_the_profile_again_after_its_waits(self):
+        case = self.cases["status_checked"]
+        self.assertEqual((case["error"], case["answer"]["id"], case["answer"]["color"]), (None, 2, "sky"), case)
+        # The directory read and checked: a page opened with a bare id binds itself to it (#1169 review).
+        self.assertEqual(case["answer"]["path"], "/profiles/other", case)
+        for name in (
+            "status_replaced_during_helper",
+            "status_deleted_during_helper",
+            "status_unchecked_deleted_during_helper",
+            "status_replaced_during_list",
+            "status_deleted_during_list",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["answer"]), ("not-found", None), case)
+                self.assert_nothing_opened(case)
 
 
 @requires_node
@@ -1299,6 +1562,43 @@ class HeldLinkPageDestinationGoneTest(unittest.TestCase):
                 self.assertIn("$HOST$", messages["routingAskMissing"]["message"])
 
 
+@requires_node
+class HeldRefusalPageTest(unittest.TestCase):
+    """#1389: a rule's or the default destination's link held because its profile was refused at the staging path
+    (`why=launch`) said only that the profile could not be opened; the refusal's own words (what is there, what to
+    do) came only from "Try again", which fails the same way. The page says them now, after its own lead."""
+
+    def test_the_blocked_page_says_the_held_refusal(self):
+        shown = drive_page("blocked_staging_refused")["drawn"]
+        self.assertEqual(shown["explain"], "routingBlockedRefused bank.example Bancos err_staging_refused", shown)
+        before = drive_page("blocked_launch")["drawn"]
+        self.assertEqual(before["explain"], "routingBlockedLaunch bank.example Bancos", before)
+        # "Try again" stays: the words say what to do, and then the profile can be tried again from here.
+        self.assertEqual(shown["buttons"], before["buttons"], shown)
+
+    def test_the_default_destinations_page_says_it_too(self):
+        shown = drive_page("default_staging_unproven")["drawn"]
+        self.assertEqual(shown["explain"], "routingBlockedRefusedDefault bank.example Bancos err_staging_unproven", shown)
+        before = drive_page("default_launch")["drawn"]
+        self.assertEqual(before["explain"], "routingBlockedLaunchDefault bank.example Bancos", before)
+        self.assertEqual(shown["buttons"], before["buttons"], shown)
+
+    def test_a_code_is_said_only_for_a_link_held_as_launch_on_the_blocked_page(self):
+        self.assertEqual(drive_page("blocked_locked_with_code")["drawn"]["explain"], "routingBlockedLocked bank.example Bancos")
+        self.assertNotIn("err_", drive_page("ask_with_code")["drawn"]["explain"])
+
+    def test_its_words_exist_in_both_locales(self):
+        for locale in ("en", "pt_BR"):
+            messages = json.loads(
+                (ROOT / "browser" / "shell" / "_locales" / locale / "messages.json").read_text(encoding="utf-8")
+            )
+            for key in ("routingBlockedRefused", "routingBlockedRefusedDefault"):
+                with self.subTest(locale=locale, key=key):
+                    self.assertEqual(set(messages[key]["placeholders"]), {"host", "profile"})
+                    self.assertIn("$HOST$", messages[key]["message"])
+                    self.assertIn("$PROFILE$", messages[key]["message"])
+
+
 class LinkMenuSourceTest(unittest.TestCase):
     """background.js runs in the engine (test_routing's link menu tests); its link-menu section also runs under Node
     (LinkMenuDriverTest). #1130 review: the menu's items were named by profile id only, so a click on an item of a
@@ -1358,7 +1658,7 @@ function life(answers, group) {
         }
         for (const each of gone) { menus.delete(each); }
       },
-      onClicked: clicked, onShown: listener,
+      onClicked: clicked, onShown: listener, onHidden: listener,
     },
     nulavioProfiles: { list: () => new Promise(resolve => lists.push(resolve)), onChanged: listener },
     nulavioRouting: {

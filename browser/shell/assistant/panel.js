@@ -37,6 +37,11 @@ let restoring = Promise.resolve(); // the panel reading and checking the items i
 let drawn = false; // a ready render read the conversation and the items since the panel was last in another state
 let notReady = 0; // moves each time the panel goes to another state: a ready render begun before it draws nothing (#799)
 let tabCheck = null; // the last check of the selected tab (refreshPage) that has not bound the items yet (#816)
+// The reads of the selected tab that bind the items (checkedChips, refreshPage), numbered in the order they were made,
+// and the newest one whose reply bound them: an older reply, read before it, never binds them again (#835). A reply
+// that changed nothing counts too, so an older one cannot drop an item that newer check kept.
+let tabReads = 0;
+let boundRead = 0;
 let waiting = null; // a Send that waits for that check (#816): `cancel()` ends the wait, and nothing goes
 let drops = 0; // items that left the message with a notice (drop): a Send keeps the notice of one its wait dropped
 let rows = []; // the items drawn now, in their order: {chipId, row, remove}, `remove` its Remove button (#760)
@@ -375,8 +380,15 @@ async function includeCurrent() {
   }
   if (version !== contextVersion || document.body.dataset.state !== "ready") {
     // A Send or a change came first: it is not for that one. A list read after the browser stored it is read again.
-    ++revision;
     ai.assistantRemove(chip.chipId).catch(() => {});
+    // Storing it took the page item out of the browser's list (one page per message): the one drawn leaves here too, at
+    // once, so a Send never names an item the browser no longer has, and the list is read again, so the panel draws
+    // what the browser keeps (#835).
+    setChips(chips.filter(c => c.kind !== "page"));
+    if (document.body.dataset.state === "ready") {
+      showContext();
+      checkedChips(() => chips).catch(() => {});
+    }
     return false;
   }
   setChips([...chips.filter(c => c.kind !== "page"), chip]); // a list read before the browser stored it is read again
@@ -404,6 +416,7 @@ function bindToPage(page, changedTab = null) {
     Send. */
 function refreshPage(changedTab = null) {
   const version = newContext();
+  const read = ++tabReads;
   const check = ai
     .assistantPage()
     .catch(() => null)
@@ -414,6 +427,10 @@ function refreshPage(changedTab = null) {
       if (tabCheck === check) {
         tabCheck = null;
       }
+      if (read < boundRead) {
+        return; // a read of the tab made after this one bound the items already, to the tab selected then (#835)
+      }
+      boundRead = read;
       bindToPage(page, changedTab);
       showContext();
     });
@@ -444,11 +461,14 @@ async function tabChecked() {
 async function checkedChips(fallback) {
   for (;;) {
     const read = revision;
+    const tabRead = ++tabReads;
     const [list, page] = await Promise.all([ai.assistantChips().catch(fallback), ai.assistantPage().catch(() => null)]);
     if (document.body.dataset.state !== "ready") {
       return false; // paused, private: no items there
     }
-    if (read === revision) {
+    // A read of the tab made after this one already bound the items, even with no change: this one is read again (#835).
+    if (read === revision && tabRead > boundRead) {
+      boundRead = tabRead;
       // Another list on its way, read before this one was drawn, is read again; a list and a tab as already drawn
       // change nothing, so it is drawn as it is (#813).
       if (!sameItems(list) || page?.tabId !== current?.tabId || page?.url !== current?.url || page?.title !== current?.title) {

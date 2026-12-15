@@ -12,6 +12,9 @@ public final class Nv1 {
     public static final long CLOCK_SKEW = 120;
     /** A request may not claim to stay valid longer than one request lifetime (60 s) plus clock skew. */
     public static final long MAX_REQUEST_AHEAD = 60 + CLOCK_SKEW;
+    /** A pairing invite may not claim to stay valid longer than one invite lifetime (300 s) plus clock skew (#797). */
+    public static final long PAIRING_TTL = 300;
+    public static final long MAX_PAIRING_AHEAD = PAIRING_TTL + CLOCK_SKEW;
     /**
      * Pairing version 2: the QR commits to a nonce the desktop reveals in its accept, and the 6 digits cover it
      * (ADR 0005, amendment of 2026-11-24). The phone refuses a QR of any other version, and the desktop a hello of
@@ -19,8 +22,36 @@ public final class Nv1 {
      */
     public static final long PAIRING_VERSION = 2;
     public static final int NONCE_BYTES = 32;
+    /**
+     * The last line of a pairing ("paired") and of an unlock ("ok"), version 1 (#649): sealed under a key of that
+     * session, over the outcome. A bare line (desktops before this version) or one of another version is refused as
+     * unsupported-version, with no fallback; one that does not open as bad-status.
+     */
+    public static final long STATUS_VERSION = 1;
 
     private Nv1() {}
+
+    /** Convert Unix epoch seconds to milliseconds without long overflow (#797). */
+    public static long deadlineMillis(long epochSeconds) {
+        if (epochSeconds > Long.MAX_VALUE / 1000L) {
+            return Long.MAX_VALUE;
+        }
+        if (epochSeconds < Long.MIN_VALUE / 1000L) {
+            return Long.MIN_VALUE;
+        }
+        return epochSeconds * 1000L;
+    }
+
+    /** Remaining positive socket timeout in milliseconds, clamped to [1, Integer.MAX_VALUE] without overflow (#797). */
+    public static int remainingMillis(long deadlineMillis, long nowMillis) {
+        if (deadlineMillis <= nowMillis) {
+            return 1;
+        }
+        if (nowMillis <= Long.MAX_VALUE - Integer.MAX_VALUE && deadlineMillis >= nowMillis + Integer.MAX_VALUE) {
+            return Integer.MAX_VALUE;
+        }
+        return (int) (deadlineMillis - nowMillis);
+    }
 
     static byte[] bytesOf(Object part) {
         if (part instanceof byte[]) {
@@ -131,6 +162,51 @@ public final class Nv1 {
 
     public static byte[] responseKey(byte[] shared, byte[] requestHash) {
         return kdf(shared, "unlock/response", requestHash);
+    }
+
+    /** The key of a pairing's last line: from the QR secret, the exchange and the transcript, like k2 and k3. */
+    public static byte[] pairingStatusKey(byte[] secret, byte[] shared, byte[] t) {
+        return kdf(secret, "pair/status", shared, t);
+    }
+
+    /** The key of an unlock's last line: the response's exchange under a label of its own. */
+    public static byte[] unlockStatusKey(byte[] shared, byte[] requestHash) {
+        return kdf(shared, "unlock/status", requestHash);
+    }
+
+    static Map<String, Object> statusBody(String kind) {
+        Map<String, Object> body = new java.util.TreeMap<>();
+        body.put("t", kind);
+        body.put("v", STATUS_VERSION);
+        return body;
+    }
+
+    /**
+     * Check a last line (as launcher/nulavio_launcher/vault/phone.py open_status): an error line throws its code, a
+     * bare line or another version unsupported-version, anything else that is not this session's sealed {@code kind}
+     * bad-status.
+     */
+    public static void openStatus(byte[] key, Map<String, Object> message, String kind, byte[] ad) {
+        Object t = message.get("t");
+        if ("error".equals(t)) {
+            Object code = message.get("code");
+            throw new PhoneRejected(code instanceof String && !((String) code).isEmpty() ? (String) code : "bad-message");
+        }
+        if (kind.equals(t) && !Long.valueOf(STATUS_VERSION).equals(message.get("v"))) {
+            throw new PhoneRejected("unsupported-version"); // no fallback to the bare line
+        }
+        if (!kind.equals(t) || !(message.get("box") instanceof Map)) {
+            throw new PhoneRejected("bad-status");
+        }
+        Map<String, Object> body;
+        try {
+            body = unsealJson(key, message.get("box"), ad);
+        } catch (PhoneRejected e) {
+            throw new PhoneRejected("bad-status");
+        }
+        if (!statusBody(kind).equals(body)) {
+            throw new PhoneRejected("bad-status");
+        }
     }
 
     public static byte[] concat(byte[]... parts) {

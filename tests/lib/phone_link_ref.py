@@ -27,7 +27,8 @@ class LinkedPhone:
         self.registry = registry  # tests/lib/fake_avahi.py reads it
         self.names: dict[str, tuple[str, int]] = {}
         self.sas: str | None = None
-        self.result: dict | None = None
+        self.result: dict | None = None  # the desktop's last line, as it came
+        self.outcome: str | None = None  # "paired" or "unlocked", only once that line opened (#649)
         self.error: str | None = None
         self.threads: list[threading.Thread] = []
         self._publishers: list[subprocess.Popen] = []
@@ -58,6 +59,7 @@ class LinkedPhone:
 
     def pair(self, qr_text: str, digits_match: bool = True, timeout: float = 60) -> threading.Thread:
         qr = json.loads(qr_text)
+        self.result = self.outcome = self.error = None
         server = self._listen(link.instance_name("p", qr["i"]))
 
         def serve() -> None:
@@ -77,6 +79,9 @@ class LinkedPhone:
                 self.sas = self.phone.on_accept(accept)
                 channel.send({"t": "confirm", **self.phone.confirm()} if digits_match else {"t": "cancel"})
                 self.result = channel.recv(deadline)
+                if digits_match:
+                    self.phone.on_paired(self.result)
+                    self.outcome = "paired"
             except (PhoneRejected, link.LinkError) as exc:
                 self.error = exc.code
             finally:
@@ -86,6 +91,7 @@ class LinkedPhone:
 
     def unlock(self, qr_text: str, approve: bool = True, timeout: float = 60) -> threading.Thread:
         signed = json.loads(qr_text)
+        self.result = self.outcome = self.error = None
         server = self._listen(link.instance_name("u", signed["r"]["req_id"]))
 
         def serve() -> None:
@@ -99,6 +105,8 @@ class LinkedPhone:
                 response = self.phone.handle(signed, approve)
                 channel.send({"t": "response", **response})
                 self.result = channel.recv(_deadline(timeout))
+                if approve and self.phone.on_unlocked(self.result):
+                    self.outcome = "unlocked"
             except (PhoneRejected, link.LinkError) as exc:
                 self.error = exc.code
             finally:

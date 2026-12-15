@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import os
+import secrets
 import stat
 from pathlib import Path
 
@@ -20,6 +21,10 @@ PRIVATE_FILE_MODE = 0o600
 
 class UnsafePathError(RuntimeError):
     """A path we are about to trust is a symlink or belongs to someone else."""
+
+
+class FileTooLargeError(ValueError):
+    """A file read with a limit (read_private_file) is longer than it: never read whole, and taken as damaged."""
 
 
 def repo_root() -> Path:
@@ -159,12 +164,13 @@ def is_text(value: object) -> bool:
     return True
 
 
-def read_private_file(path: Path) -> bytes:
+def read_private_file(path: Path, limit: int | None = None) -> bytes:
     """Read a file the launcher trusts, such as one in a profile the browser can write.
 
     The last component is opened without following a symlink and without blocking on a FIFO, and the open file
     must be a regular file owned by the current user; otherwise ``UnsafePathError``. A missing file raises
-    ``FileNotFoundError`` as ``open`` does.
+    ``FileNotFoundError`` as ``open`` does. With `limit`, at most that many bytes and one more are read, and a longer
+    file raises ``FileTooLargeError``: one put there by hand is never read whole, into memory (#841).
     """
     path = Path(path)
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
@@ -180,14 +186,23 @@ def read_private_file(path: Path) -> bytes:
             raise UnsafePathError(f"not a regular file: {path}")
         if st.st_uid != os.getuid():
             raise UnsafePathError(f"not owned by the current user: {path}")
-        return handle.read()
+        if limit is None:
+            return handle.read()
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise FileTooLargeError(f"larger than {limit} bytes: {path}")
+    return data
 
 
 def write_private_file(path: Path, data: str | bytes, *, via: Path | None = None) -> None:
     """Atomically replace path with a 0600 file. For a journaled write, consume the caller's empty
-    staging marker in the final rename. Leave it empty on failure, even on a full filesystem."""
+    staging marker in the final rename. Leave it empty on failure, even on a full filesystem.
+
+    The temporary file's name is random, not the PID: a writer killed before its rename leaves its file, and a later
+    process that got the same PID could not write here at all (#844). It is still opened with O_EXCL and O_NOFOLLOW,
+    so nothing already at that name, a link included, is written through."""
     path = Path(path)
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    tmp = path.with_name(f".{path.name}.tmp-{secrets.token_hex(8)}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(tmp, flags, PRIVATE_FILE_MODE)
     try:

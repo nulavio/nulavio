@@ -48,6 +48,11 @@ from nulavio_launcher.ai.websocket import GUID, WebSocket, WebSocketError
 from nulavio_launcher.engine import EngineError
 from nulavio_launcher.ai.workspace import GUARD_READY, OLD_RAW_MARKER, TEMPORARY, WORKSPACE_PREFS, ProfileTarget, Workspace
 
+import lookup_guard
+
+# A test that looks a name up on this computer without pinning the lookup fails, naming the test and the name (#1530).
+load_tests = lookup_guard.load_tests
+
 
 def wait_for(predicate, timeout: float = 5.0) -> bool:
     """True once `predicate` is (work on another thread), False after `timeout` seconds."""
@@ -305,9 +310,12 @@ class AddressTest(unittest.TestCase):
 
     def test_the_shells_own_pages_are_internal_pages(self):
         # Audit A2: Settings, Vault and profile pages were reachable with local_resources alone.
-        for url in ("moz-extension://0e3a/settings/settings.html#profiles", "moz-extension://0e3a/vault/unlock.html",
-                    "view-source:https://example.org/"):  # fmt: skip
-            self.assertEqual(policy.classify_url(url).needs, ("local_resources", "debugging"), url)
+        # The wrapped host is public and not looked up on this computer (#1523): the source viewer needs the same
+        # either way, and the test no longer waits on this computer's resolver.
+        with mock.patch.object(policy, "_resolves_locally", return_value=False):
+            for url in ("moz-extension://0e3a/settings/settings.html#profiles", "moz-extension://0e3a/vault/unlock.html",
+                        "view-source:https://example.org/"):  # fmt: skip
+                self.assertEqual(policy.classify_url(url).needs, ("local_resources", "debugging"), url)
 
     def test_an_address_wrapped_by_an_internal_page_goes_by_what_it_shows(self):
         # LESIS afa509d1: view-source:https://… has no host of its own, so the site list let it through.
@@ -384,6 +392,59 @@ class AddressTest(unittest.TestCase):
         self.assertEqual(policy.origin("http://example.org:80/"), "http://example.org")
         self.assertEqual(policy.origin("http://example.org:443/"), "http://example.org:443")
         self.assertEqual(policy.origin("http://example.org:0/"), "http://example.org:0")  # not a default port
+
+
+class LookupGuardTest(Home):
+    """#1530: a test of this module that looks a name up on this computer without pinning the lookup fails, naming
+    itself and the name (lookup_guard, set as this module's load_tests). One that sets its lookup up runs as before."""
+
+    def run_guarded(self, case: type[unittest.TestCase]) -> tuple[unittest.TestResult, list[str]]:
+        """Runs `case`'s tests as this module's own are run, each into the same result; its result and their ids."""
+        loader = unittest.TestLoader()
+        tests = list(load_tests(loader, loader.loadTestsFromTestCase(case), None))
+        result = unittest.TestResult()
+        for test in tests:
+            test(result)
+        return result, [test.id() for test in tests]
+
+    def test_an_unpinned_lookup_of_example_org_fails_the_test_that_made_it(self):
+        # The guard answers in place of this computer's resolver: had it let the name through, this test's own guard
+        # would have seen it, and this test would fail.
+        class Unpinned(Home):
+            def test_classify_url(self):
+                # The name the guard does not look up counts as local, as one that does not resolve (fail closed).
+                self.assertIn("local_resources", policy.classify_url("https://example.org/").needs)
+
+            def test_bridge_lookup(self):
+                agent, _ = registry.add("unpinned", "other", "full_control", accept_full_control=True)
+                bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+                self.assertTrue(bridge._lookup("example.org"))  # looked up in the Bridge's own thread (#761)
+
+        result, ids = self.run_guarded(Unpinned)
+        self.assertEqual((result.testsRun, result.errors, result.skipped), (2, [], []))
+        failures = {test.id(): text for test, text in result.failures}
+        self.assertEqual(sorted(failures), sorted(ids))
+        for test_id, text in failures.items():
+            self.assertIn(f"{test_id} looked up 'example.org' on this computer", text)
+
+    def test_a_lookup_set_up_on_purpose_or_of_loopback_runs_as_before(self):
+        class OnPurpose(unittest.TestCase):
+            def test_pinned(self):
+                with mock.patch.object(policy.socket, "getaddrinfo", side_effect=OSError("no answer")):
+                    self.assertIn("local_resources", policy.classify_url("https://nas.example/").needs)
+                with mock.patch.object(policy, "_resolves_locally", return_value=False):
+                    self.assertEqual(policy.classify_url("https://example.org/").needs, ())
+
+            def test_loopback(self):
+                for host in (None, "127.0.0.1", "::1"):
+                    self.assertTrue(socket.getaddrinfo(host, 80, proto=socket.IPPROTO_TCP))
+
+        result, _ = self.run_guarded(OnPurpose)
+        self.assertEqual((result.testsRun, result.failures, result.errors, result.skipped), (2, [], [], []))
+        for host in (None, "", "localhost", "LOCALHOST.", "a.localhost", b"localhost", "127.0.0.1", "::1", "[::1]"):
+            self.assertTrue(lookup_guard.stays_here(host), host)
+        for host in ("example.org", b"example.org", "nas.example", "localhost.example", "127.0.0.1.example"):
+            self.assertFalse(lookup_guard.stays_here(host), host)
 
 
 class Approve(registry.Approver):
@@ -466,6 +527,61 @@ class PolicyTest(Home):
         self.assertTrue(self.decide(agent["id"], "interact", Approve("session"), session="s-3").allowed)
         registry.set_autonomy(agent["id"], "restricted")
         self.assertEqual(self.decide(agent["id"], "interact", session="s-3").reason, "no-approver")
+
+    def test_two_sessions_of_one_agent_keep_their_own_answers_until_they_disconnect(self):
+        # #705: an answer "until the agent disconnects" in one session never replaces another session's for the same
+        # capability, and the end of a session takes its own answers only.
+        agent, _ = registry.add("two", "other", "restricted")
+        self.assertTrue(self.decide(agent["id"], "interact", Approve("session"), session="s-1").allowed)
+        self.assertTrue(self.decide(agent["id"], "interact", Approve("session"), session="s-2").allowed)
+        self.assertEqual(self.decide(agent["id"], "interact", session="s-1").reason, "session-grant")
+        self.assertEqual(self.decide(agent["id"], "interact", session="s-2").reason, "session-grant")
+        self.assertEqual(self.decide(agent["id"], "interact", session="s-3").reason, "no-approver")
+        registry.end_session(agent["id"], "s-2")
+        self.assertEqual(self.decide(agent["id"], "interact", session="s-1").reason, "session-grant")
+        self.assertEqual(self.decide(agent["id"], "interact", session="s-2").reason, "no-approver")
+        self.assertEqual(set(registry.get(agent["id"])["session_grants"]["interact"]), {"s-1"})
+        # What the UI sees: the sessions that hold an answer, for the capability.
+        listed = ai_cli.api_request({"op": "overview"})["agents"][0]
+        self.assertEqual(set(listed["session_grants"]["interact"]), {"s-1"})
+        registry.end_session(agent["id"], "s-1")
+        self.assertEqual(registry.get(agent["id"])["session_grants"], {})
+        # The user's own choice for the capability takes every session's answer for it.
+        for session in ("s-4", "s-5"):
+            self.assertTrue(self.decide(agent["id"], "interact", Approve("session"), session=session).allowed)
+        registry.clear_grant(agent["id"], "interact")
+        self.assertEqual(registry.get(agent["id"])["session_grants"], {})
+
+    def test_answers_kept_as_before_705_count_for_nothing_and_go(self):
+        # A record of one session's answer in place of the sessions (before #705) holds no session's answer: it is not
+        # read as one, the UI does not see it, and the next answer or the end of a session drops it.
+        agent, _ = registry.add("old-shape", "other", "restricted")
+        old = {"session": "s-1", "set": "2026-11-01T10:00:00+00:00", "scopes": [[None, ""]]}
+        registry._change(agent["id"], lambda a: a.setdefault("session_grants", {}).update(interact=dict(old), navigate=dict(old)))
+        stored = registry.get(agent["id"])
+        for session in ("s-1", "session", "set", "scopes"):
+            self.assertIsNone(policy.session_answer(stored, "interact", session))
+            self.assertEqual(policy.effective_mode(stored, "interact", session, scope=(None, ""))[1], "preset:restricted")
+        self.assertEqual(ai_cli.api_request({"op": "overview"})["agents"][0]["session_grants"], {})
+        self.assertTrue(self.decide(agent["id"], "interact", Approve("session"), session="s-2").allowed)
+        self.assertEqual(registry.get(agent["id"])["session_grants"]["interact"].keys(), {"s-2"})
+        registry.end_session(agent["id"], "s-9")
+        self.assertEqual(set(registry.get(agent["id"])["session_grants"]), {"interact"})  # navigate's old record went
+
+    def test_answers_of_sessions_that_never_ended_are_bounded(self):
+        # #705: a bridge that is killed does not end its session; its answers stay until the user changes the
+        # capability. At most SESSION_ANSWERS_KEPT sessions are kept for one capability, the oldest going first.
+        agent, _ = registry.add("many", "other", "restricted")
+        kept = registry.SESSION_ANSWERS_KEPT
+        start = _dt.datetime(2026, 12, 1, tzinfo=_dt.UTC)
+        moments = (start + _dt.timedelta(minutes=n) for n in itertools.count())
+        with mock.patch.object(registry, "now", side_effect=lambda: next(moments)):
+            for n in range(kept + 3):
+                registry.grant_session(agent["id"], "interact", f"s-{n}")
+            registry.grant_session(agent["id"], "interact", "s-0")  # answered again: now the newest
+        held = registry.get(agent["id"])["session_grants"]["interact"]
+        self.assertEqual(len(held), kept)
+        self.assertEqual(set(held), {"s-0", *(f"s-{n}" for n in range(4, kept + 3))})  # s-1 to s-3 went, oldest first
 
     def test_an_answer_until_the_agent_disconnects_is_for_what_the_request_showed(self):
         # A request names a site and a place; "Allow until the agent disconnects" is for that site in that place, not
@@ -737,9 +853,12 @@ class PolicyTest(Home):
         bridge.owner = {"t1": "Trabalho", "t2": ""}
         for tab in ("t1", "t2"):
             bridge.elements[tab] = {"e1": "shared-1"}
+        # The host is not looked up on this computer (#1518): one that failed or timed out counted as local, and
+        # local_resources, blocked for a Restricted agent, refused both clicks before anything was asked.
         with (
             mock.patch.object(tools.Bridge, "_url_of", return_value="https://example.org/"),
             mock.patch.object(tools.Bridge, "_call_fn", return_value={"connected": True}),  # the look before asking
+            mock.patch.object(tools.Bridge, "_lookup", return_value=False),
         ):
             self.assertTrue(bridge.call("click", {"tab": "t1", "element": "e1"})["isError"])
             self.assertTrue(bridge.call("click", {"tab": "t2", "element": "e1"})["isError"])
@@ -1303,6 +1422,7 @@ class AuditTest(Home):
         agent, _ = registry.add(f"forms-{level}-{len(registry.load()['agents'])}", "other", level)
         bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
         bridge.elements["t1"] = {"e1": "shared-1"}
+        bridge.owner["t1"] = ""  # what the tab's lookup (bidi(tab), _owner) records: the stand-in for bidi does not
         bridge._forms_ever = level != "autonomous"  # its documents got the guard when the engine started
         steps, answers = [], list(held)
         engine = mock.Mock()
@@ -1408,6 +1528,21 @@ class AuditTest(Home):
         self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
         self.assertLess(steps.index("inspect"), steps.index(self.INPUT))
         self.assertEqual(steps.count("send"), 1)
+
+    def test_a_permission_blocked_while_a_forms_question_is_open_sends_nothing(self):
+        # #743: the click was done and its form held; interact, allowed for the click, was blocked in Settings while
+        # submit_forms was asked. The form is not sent but dropped, and the refusal says the click was done.
+        approver = Approve("once")
+        bridge, steps = self.acting("assisted", approver, held=[0, 1])
+        approver.meanwhile = lambda: registry.grant(bridge.agent_id, "interact", "block")
+        result = bridge.call(*self.CLICK)
+        self.assertTrue(result["isError"], result)
+        self.assertIn(f"'{policy.CAPABILITIES['interact']}' is blocked", result["content"][0]["text"])
+        self.assertIn("The click was done; the form the page then tried to send was not sent.", result["content"][0]["text"])
+        self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+        self.assertEqual((steps.count(self.INPUT), steps[-1], "send" in steps), (1, "drop", False))
+        entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+        self.assertEqual((entry["decision"], entry["reason"]), ("deny", "grant"))
 
     def test_a_form_the_page_sent_later_is_settled_before_the_next_action(self):
         # A timer, or the answer to a dialog, sent it after the call returned: it is still held.
@@ -1537,6 +1672,7 @@ class AuditTest(Home):
         agent, _ = registry.add(f"page-{len(registry.load()['agents'])}", "other", "assisted", domains=domains)
         bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
         bridge.elements["t1"] = {"e1": "shared-1"}
+        bridge.owner["t1"] = ""  # what the tab's lookup (bidi(tab), _owner) records: the stand-in for bidi does not
         bridge._forms_ever = True
         page = mock.Mock(url="https://example.org/cart", realm="realm-1", held=0, sent=[], dropped=[], fails=None)
         page.click = page.landed = lambda: None
@@ -1975,6 +2111,7 @@ class AuditTest(Home):
             registry.grant(agent["id"], name, mode)
         bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
         bridge.elements["t1"] = {"e1": "shared-1"}
+        bridge.owner["t1"] = ""  # what the tab's lookup (bidi(tab), _owner) records: the stand-in for bidi does not
         bridge._forms_ever = level != "autonomous"
         done, page = [], {"held": held}
         engine = mock.Mock()
@@ -2107,6 +2244,125 @@ class AuditTest(Home):
                     self.assertFalse(bridge.call(tool, arguments)["isError"])
                     own = tools.BY_NAME[tool].capability
                     self.assertEqual(again.asked, [(own, "https://example.org")])
+
+    def test_a_held_forms_drop_that_finds_no_tab_keeps_the_refusal(self):
+        # #1385, left by #1367: _act_here drops a form held from an earlier action once submit_forms is refused before
+        # asking, and that drop looks the tab up again (bidi(tab)). A tab its owner no longer holds (close() after a stop
+        # turned off again before the drop) got _owner's "no tab t1; call tabs_list", which took the place of the
+        # person's refusal: the agent read no refusal, and the activity recorded a tool error for a call that was
+        # refused. A tab that is gone took its forms with it: the refusal is said, with its detail, and recorded.
+        cases = (
+            ("click", "restricted", {}),
+            ("type", "restricted", {"text": "abc"}),  # no submit: Enter's own submit_forms leaves the form held
+            ("upload", "assisted", {"file": "report.txt"}),
+        )
+        folder = self.home / "uploads"
+        folder.mkdir()
+        (folder / "report.txt").write_text("artificial")
+        owner_lookup = tools.Bridge._owner  # the real one: upload's harness stands in for it
+        # How the tab is gone at the drop: _in_realms' own error for it (_GoneMidway, #1367), or the real lookup with
+        # the tab's owner forgotten, which makes a new AI Workspace whose engine does not hold the tab.
+        for (tool, level, extra), how in itertools.product(cases, ("gone midway", "owner lost")):
+            with self.subTest(tool=tool, how=how):
+                approver = Approve("session")
+                bridge, done, page = self.element_page(level, approver, self.FIELD, held=1,
+                                                       grants=(("submit_forms", "block"),))  # fmt: skip
+                bridge.workspace = mock.Mock(uploads=True, bidi=None)
+                fresh = mock.Mock(uploads=True)
+                fresh.start.return_value.command.return_value = {"contexts": []}
+                bridge.workspace_factory = lambda _agent, fresh=fresh: fresh
+                in_realms = tools.Bridge._in_realms  # element_page's stand-in
+
+                def drop_finds_no_tab(bridge_, tab, realms, fn, cancel_, until=None, real=in_realms, how=how, done=done):
+                    if fn != tools.FORMS_DROP_FN:
+                        return real(bridge_, tab, realms, fn, cancel_, until=until)
+                    done.append("drop")
+                    if how == "gone midway":
+                        raise tools._GoneMidway(tools.ToolError(f"no tab {tab}; call tabs_list"), [])
+                    bridge_.owner.clear()
+                    bridge_.profiles.clear()
+                    bridge_.workspace = None
+                    try:
+                        owner_lookup(bridge_, tab)
+                    except tools.ToolError as gone:
+                        raise tools._GoneMidway(gone, []) from None
+                    self.fail("the tab was found")
+
+                with (
+                    mock.patch.object(tools, "_uploads", return_value=folder),
+                    mock.patch.object(tools.Bridge, "_owner", return_value=""),
+                    mock.patch.object(tools.Bridge, "_in_realms", drop_finds_no_tab),
+                ):
+                    result = bridge.call(tool, {"tab": "t1", "element": "e1", **extra})
+                self.assert_refused_before_asking(result, approver, bridge, done, "submit_forms", "grant",
+                                                  "https://example.org")  # fmt: skip
+                text = result["content"][0]["text"]
+                self.assertTrue(text.startswith("Denied by Nulavio: '"), text)
+                self.assertTrue(text.endswith(
+                    " An earlier action was done; the form the page then tried to send was not sent."
+                ), text)  # fmt: skip
+                self.assertNotIn("no tab", text)
+                self.assertEqual((done.count("drop"), page["held"]), (1, 1))  # tried once; the stand-in kept it
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["outcome"], "denied")
+
+    def test_a_held_forms_drop_starts_no_engine_for_a_tab_its_owner_no_longer_holds(self):
+        # #1414, left by #1385: the drop of a held form after submit_forms was refused looked the tab up again
+        # (bidi(tab), _owner). With the tab no longer in the owner's list and no engine running (the AI Workspace's
+        # engine ended, _stop_workspace_engine), that lookup started an AI Workspace engine, only to find no tab in it.
+        # The drop is skipped then: no engine starts, and the refusal is the same.
+        cases = (
+            ("click", "restricted", {}),
+            ("type", "restricted", {"text": "abc"}),
+            ("upload", "assisted", {"file": "report.txt"}),
+        )
+        folder = self.home / "uploads"
+        folder.mkdir()
+        (folder / "report.txt").write_text("artificial")
+        owner_lookup = tools.Bridge._owner  # the real one, which bidi(tab) begins with: upload's harness stands in for it
+        for tool, level, extra in cases:
+            with self.subTest(tool=tool):
+                approver = Approve("session")
+                bridge, done, page = self.element_page(level, approver, self.FIELD, held=1,
+                                                       grants=(("submit_forms", "block"),))  # fmt: skip
+                del bridge.owner["t1"]  # the owner no longer holds the tab
+                # Its engine is not running (upload reads the workspace's own setting): a lookup would start it. With no
+                # workspace kept, it would make one first (workspace_factory) and start that one's engine.
+                bridge.workspace = workspace = mock.Mock(uploads=True, bidi=None)
+                workspace.start.return_value.command.return_value = {"contexts": []}
+                bridge.workspace_factory = factory = mock.Mock()
+                factory.return_value.start.return_value.command.return_value = {"contexts": []}
+                in_realms = tools.Bridge._in_realms  # element_page's stand-in
+
+                def drop_looks_the_tab_up(bridge_, tab, realms, fn, cancel_, until=None, real=in_realms, done=done):
+                    if fn != tools.FORMS_DROP_FN:
+                        return real(bridge_, tab, realms, fn, cancel_, until=until)
+                    done.append("drop")
+                    try:
+                        owner_lookup(bridge_, tab)  # what bidi(tab) does first, as _in_sandbox calls it
+                    except tools.ToolError as gone:
+                        raise tools._GoneMidway(gone, []) from None
+                    self.fail("the tab was found")
+
+                with (
+                    mock.patch.object(tools, "_uploads", return_value=folder),
+                    mock.patch.object(tools.Bridge, "_owner", return_value=""),
+                    mock.patch.object(tools.Bridge, "_in_realms", drop_looks_the_tab_up),
+                ):
+                    result = bridge.call(tool, {"tab": "t1", "element": "e1", **extra})
+                workspace.start.assert_not_called()
+                factory.assert_not_called()
+                self.assert_refused_before_asking(result, approver, bridge, done, "submit_forms", "grant",
+                                                  "https://example.org")  # fmt: skip
+                text = result["content"][0]["text"]
+                self.assertTrue(text.startswith("Denied by Nulavio: '"), text)
+                self.assertTrue(text.endswith(
+                    " An earlier action was done; the form the page then tried to send was not sent."
+                ), text)  # fmt: skip
+                self.assertNotIn("no tab", text)
+                self.assertEqual((done.count("drop"), page["held"]), (0, 1))
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["outcome"], "denied")
 
     def test_a_form_held_from_an_earlier_action_is_still_asked_about_when_an_answer_can_allow_it(self):
         # I7: with submit_forms on ask, the held form is asked about after interact, and sent; nothing else is done.
@@ -4353,6 +4609,9 @@ class PageResultsTest(Home):
         stack.enter_context(mock.patch.object(tools.Bridge, "_url_of", return_value="https://example.org/"))
         stack.enter_context(mock.patch.object(tools.Bridge, "_open_dialog", return_value=None))
         stack.enter_context(mock.patch.object(tools.Bridge, "_title", return_value="t"))
+        # The tab's host is not looked up on this computer (#1523): each call made a real lookup of example.org, which
+        # a slow resolver could hold for up to LOCAL_LOOKUP_TIMEOUT. It is public here, as it would be on the web.
+        stack.enter_context(mock.patch.object(tools.Bridge, "_lookup", return_value=False))
         return bridge
 
     def assert_tool_error(self, result: dict) -> None:
@@ -5558,6 +5817,252 @@ class OpenProfileTest(Home):
         entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
         self.assertEqual((entry["capability"], entry["reason"]), ("navigate", "denied"))
 
+    # #743 (OpenCodeReview's fourth round on #737): what a call already answered, and where its tab is, between two of
+    # its questions.
+    def test_a_permission_blocked_while_a_later_question_is_open_refuses_the_call(self):
+        # The person allowed a permission, and blocked it in Settings while the call's next question was open: the call
+        # went ahead with it. After every question, what the call already allowed is looked at again.
+        link = {"connected": True, "submits": True, "href": "https://mail.example/sent"}
+        cases = (
+            # A script: execute_js answered, cookies_storage open.
+            ("evaluate", {"execute_js": "ask", "cookies_storage": "ask"}, "cookies_storage", "execute_js", False),
+            # A submit button with a link: submit_forms answered, the link's navigate open.
+            ("click", {"submit_forms": "ask", "navigate": "ask"}, "navigate", "submit_forms", False),
+            # A script at a host that turns local while cookies_storage is open: local_resources is asked after it,
+            # and cookies_storage, answered, is blocked while that question is open.
+            ("evaluate", {"execute_js": "allow", "cookies_storage": "ask", "local_resources": "ask"},
+             "local_resources", "cookies_storage", True),
+        )  # fmt: skip
+        # Blocked in Settings, or the grant taken away (cookies_storage goes back to Autonomous's block); after an
+        # answer "once" or "until the agent disconnects", which the block replaces (registry.grant).
+        changes = (("block", "grant"), ("withdrawn", "preset:autonomous"))
+        for (tool, grants, open_, blocked, turns_local), (change, reason), answer in itertools.product(
+            cases, changes, ("once", "session")
+        ):
+            if change == "withdrawn" and blocked != "cookies_storage":
+                continue  # the other presets ask: taking their grant away does not block them
+            with self.subTest(tool=tool, blocked=blocked, change=change, answer=answer):
+                agent, bridge, approver, _target, commands = self.opened(level="autonomous", answer=answer)
+                for capability, mode in grants.items():
+                    registry.grant(agent["id"], capability, mode)
+                state = {"local": False}
+
+                def meanwhile(agent_id=agent["id"], open_=open_, blocked=blocked, state=state, approver=approver,
+                              turns_local=turns_local, change=change):  # fmt: skip
+                    if approver.asked[-1][0] == "cookies_storage":
+                        state["local"] = turns_local
+                    if approver.asked[-1][0] == open_:
+                        if change == "block":
+                            registry.grant(agent_id, blocked, "block")
+                        else:
+                            registry.clear_grant(agent_id, blocked)
+
+                approver.meanwhile = meanwhile
+                with (
+                    mock.patch.object(policy, "_resolves_locally", side_effect=lambda host, s=state: s["local"]),
+                    mock.patch.object(tools.Bridge, "_earlier_forms", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_prepare"),
+                    mock.patch.object(tools.Bridge, "_call_fn", return_value=link),
+                ):
+                    result = bridge.call(tool, self.here_arguments(tool))
+                self.assertTrue(result["isError"], result)
+                self.assertEqual(approver.asked[-1][0], open_)  # the question was asked, and nothing after it
+                self.assertFalse(self.ACTS & set(commands), commands)
+                self.read.assert_not_called()
+                self.assertIn(f"'{policy.CAPABILITIES[blocked]}' is blocked", result["content"][0]["text"])
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["reason"], reason)
+                self.assertIn(blocked, entry["capability"].split(","))
+        # The page's site taken off the agent's list while the link's navigate question, for another of its sites, is
+        # open: submit_forms was allowed at a site the agent may no longer use, and navigate's own answer, for the
+        # link's site, does not see it.
+        for answer in ("once", "session"):
+            with self.subTest(tool="click", change="site removed", answer=answer):
+                agent, bridge, approver, _target, commands = self.opened(level="autonomous", answer=answer)
+                registry.set_domains(agent["id"], ["mail.example", "docs.example"])
+                for capability in ("submit_forms", "navigate"):
+                    registry.grant(agent["id"], capability, "ask")
+
+                def removed(agent_id=agent["id"], approver=approver):
+                    if approver.asked[-1][0] == "navigate":
+                        registry.set_domains(agent_id, ["docs.example"])
+
+                approver.meanwhile = removed
+                info = {"connected": True, "submits": True, "href": "https://docs.example/sent"}
+                with (
+                    mock.patch.object(tools.Bridge, "_earlier_forms", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_prepare"),
+                    mock.patch.object(tools.Bridge, "_call_fn", return_value=info),
+                ):
+                    result = bridge.call("click", {"tab": "w1", "element": "e1"})
+                self.assertTrue(result["isError"], result)
+                self.assertEqual([c for c, _ in approver.asked], ["submit_forms", "navigate"])
+                self.assertEqual(approver.asked[-1], ("navigate", "https://docs.example"))
+                self.assertFalse(self.ACTS & set(commands), commands)
+                self.assertIn("outside the sites this agent may use", result["content"][0]["text"])
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["reason"], "out-of-scope")
+                self.assertIn("submit_forms", entry["capability"].split(","))
+
+    def test_a_yes_given_earlier_in_the_call_is_reused_after_a_later_question(self):
+        # I7: the look after a question refuses only what is blocked now. A yes given earlier in the call is not asked
+        # again, and a permission that turned to ask meanwhile does not stop the call.
+        # (execute_js as it starts, what it is set to while cookies_storage is asked, the questions asked)
+        for start, change, asked in (("ask", None, ["execute_js", "cookies_storage"]),
+                                     ("allow", "ask", ["cookies_storage"])):  # fmt: skip
+            with self.subTest(start=start, change=change):
+                agent, bridge, approver, _target, _commands = self.opened(level="autonomous", answer="once")
+                registry.grant(agent["id"], "execute_js", start)
+                registry.grant(agent["id"], "cookies_storage", "ask")
+
+                def meanwhile(agent_id=agent["id"], change=change, approver=approver):
+                    if change and approver.asked[-1][0] == "cookies_storage":
+                        registry.grant(agent_id, "execute_js", change)
+
+                approver.meanwhile = meanwhile
+                result = bridge.call("evaluate", {"tab": "w1", "expression": "1"})
+                self.assertFalse(result["isError"], result)
+                self.assertEqual([c for c, _ in approver.asked], asked)
+                self.read.assert_called_once()
+
+    def test_a_tabs_second_question_is_not_asked_after_it_moved(self):
+        # require_needs asked about the local network and then the signed-in session in a row. The tab went to a local
+        # address while the profile's question was open, and then to another site while local_resources was open: the
+        # session question named the page it had left, and its answer stayed. The tab is looked at between the two.
+        agent, bridge, approver, _target, commands = self.opened(level="assisted", answer="once")
+        registry.grant(agent["id"], "local_resources", "ask")
+        registry.grant(agent["id"], "read_pages", "allow")
+
+        def meanwhile():
+            if len(approver.asked) == 1:
+                self.tabs["w1"] = "http://192.168.1.5/"
+            elif approver.asked[-1][0] == "local_resources":
+                self.tabs["w1"] = "https://news.example/"
+
+        approver.meanwhile = meanwhile
+        result = bridge.call("page_read", {"tab": "w1"})
+        self.assertTrue(result["isError"], result)
+        self.assertIn("moved", result["content"][0]["text"])
+        self.assertEqual(approver.asked, [("authenticated_sessions", "https://mail.example"),
+                                          ("local_resources", "http://192.168.1.5")])  # fmt: skip
+        self.read.assert_not_called()
+        self.assertFalse(self.ACTS & set(commands), commands)
+
+    def test_a_links_next_question_is_not_asked_after_the_tab_moved(self):
+        # require_url asked a link's questions in a row (navigate, what its address needs, the signed-in session in a
+        # profile), and only then looked at the tab the link is in. The tab moved while navigate was open.
+        for href, then in (("https://docs.example/x", "authenticated_sessions"), ("http://192.168.1.9/x", "local_resources")):
+            with self.subTest(then=then):
+                agent, bridge, approver, _target, commands = self.opened(level="autonomous", answer="once")
+                for capability in ("navigate", "authenticated_sessions", "local_resources"):
+                    registry.grant(agent["id"], capability, "ask")
+                self.move_on(approver, "navigate", "https://news.example/")
+                info = {"connected": True, "href": href}
+                with (
+                    mock.patch.object(tools.Bridge, "_earlier_forms", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_prepare"),
+                    mock.patch.object(tools.Bridge, "_call_fn", return_value=info),
+                ):
+                    result = bridge.call("click", {"tab": "w1", "element": "e1"})
+                self.assertTrue(result["isError"], result)
+                self.assertIn("the tab moved to another site while waiting for approval", result["content"][0]["text"])
+                self.assertEqual([c for c, _ in approver.asked], ["authenticated_sessions", "navigate"])
+                self.assertNotIn("input.performActions", commands)
+
+    def test_where_a_navigation_ended_is_not_asked_about_after_the_tab_left_it(self):
+        # _arrived asked what the address a redirect ended at needs in a row: the local network and then the signed-in
+        # session in a profile's tab. The tab moved on while local_resources was open, and the session question named
+        # the page it had left; an answer "until the agent disconnects" was stored for it. The tab is now read again
+        # after each question: nothing more is asked about the page it left, and the result does not describe it, nor
+        # the page it came back to (it was not asked about in full).
+        # (tab_new enters its new tab where the navigation ended, so the session there is asked before the rest.)
+        local = "http://192.168.1.5/"
+        real_url_of = tools.Bridge._url_of
+        for answer, back in itertools.product(("once", "session"), (False, True)):
+            with self.subTest(answer=answer, comes_back=back):
+                agent, bridge, approver, _target, _commands = self.opened(answer=answer)
+                registry.grant(agent["id"], "local_resources", "ask")
+                self.redirects["https://mail.example/x"] = local
+                self.move_on(approver, "local_resources", "https://news.example/")
+
+                def url_of(bridge, tab, cancel, back=back, **kwargs):
+                    url = real_url_of(bridge, tab, cancel, **kwargs)
+                    if back and url == "https://news.example/":
+                        self.tabs[tab] = local  # read once there, and then it is back where it was asked about
+                    return url
+
+                with (
+                    mock.patch.object(tools.Bridge, "_url_of", url_of),
+                    mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_settle", return_value=False) as settle,
+                ):
+                    result = bridge.call("navigate", {"tab": "w1", "url": "https://mail.example/x"})
+                self.assertFalse(result["isError"], result)
+                self.assertEqual(approver.asked[-1], ("local_resources", "http://192.168.1.5"))
+                self.assertNotIn(("authenticated_sessions", "http://192.168.1.5"), approver.asked)
+                settle.assert_not_called()  # the forms of a page it left are not settled there
+                where = result["structuredContent"]
+                self.assertEqual((where["url"], where["title"]), (None, None))
+                self.assertIn("authenticated_sessions", where.get("needs_permission", []))
+                self.assertNotIn("192.168.1.5", json.dumps(result))
+                self.assertNotIn("news.example", json.dumps(result))
+                self.assertNotIn("Inbox", json.dumps(result))
+        # tab_new, which asks the session question entering its tab first: local_resources is still the last question,
+        # and where the tab went meanwhile is not described.
+        with self.subTest(tool="tab_new"):
+            agent, bridge, approver, _target, _commands = self.opened(answer="once")
+            registry.grant(agent["id"], "local_resources", "ask")
+            self.redirects["https://mail.example/x"] = local
+
+            def moves(approver=approver):
+                if approver.asked[-1][0] == "local_resources":
+                    self.tabs["w2"] = "https://news.example/"  # the new tab (move_on moves w1)
+
+            approver.meanwhile = moves
+            with (
+                mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                mock.patch.object(tools.Bridge, "_forms_settle", return_value=False) as settle,
+            ):
+                result = bridge.call("tab_new", {"profile": "Trabalho", "url": "https://mail.example/x"})
+            self.assertFalse(result["isError"], result)
+            self.assertEqual(approver.asked[-1], ("local_resources", "http://192.168.1.5"))
+            settle.assert_not_called()
+            where = result["structuredContent"]
+            self.assertEqual((where["tab"], where["url"], where["title"]), ("w2", None, None))
+            self.assertIn("authenticated_sessions", where.get("needs_permission", []))
+            self.assertNotIn("192.168.1.5", json.dumps(result))
+            self.assertNotIn("news.example", json.dumps(result))
+
+    def test_where_a_click_took_the_tab_is_not_asked_about_after_it_left(self):
+        # _forms_settle asked what the address a click took the tab to needs, before its form, in a row: the local
+        # network and then the signed-in session in a profile's tab. The tab moved on while local_resources was open:
+        # the session question named the page it had left, and its form was then asked about too. Now nothing more is
+        # asked about the page it left, and nothing of it is sent.
+        for answer in ("once", "session"):
+            with self.subTest(answer=answer):
+                agent, bridge, approver, _target, _commands = self.opened(answer=answer)
+                registry.grant(agent["id"], "local_resources", "ask")
+                self.click_goes = "http://192.168.1.5/"
+                self.move_on(approver, "local_resources", "https://news.example/")
+                with (
+                    mock.patch.object(tools.Bridge, "_call_fn", return_value={"connected": True}),
+                    mock.patch.object(tools.Bridge, "_settle", return_value=True),
+                    mock.patch.object(tools.Bridge, "_earlier_forms", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_prepare"),
+                    mock.patch.object(tools.Bridge, "_forms_where", return_value=["realm-1"]),
+                    mock.patch.object(tools.Bridge, "_in_realms") as in_realms,
+                    mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                ):
+                    result = bridge.call("click", {"tab": "w1", "element": "e1"})
+                self.assertFalse(result["isError"], result)
+                self.assertEqual(approver.asked, [("authenticated_sessions", "https://mail.example"),
+                                                  ("local_resources", "http://192.168.1.5")])  # fmt: skip
+                in_realms.assert_not_called()  # nothing of that page is sent or dropped: its forms stay held
+                where = result["structuredContent"]
+                self.assertEqual((where["url"], where.get("needs_permission")), (None, ["authenticated_sessions"]))
+                self.assertNotIn("192.168.1.5", json.dumps(result))
+                self.assertNotIn("news.example", json.dumps(result))
+
 
 class LocalRequestsTest(Home):
     """R29 (LESIS 83a648d8): an agent without local_resources has every request of its engines held, and one
@@ -6273,6 +6778,7 @@ class WorkspaceTest(Home):
         """storage.mountinfo_lines reading `table` as it is at each call, so a test can change what is mounted while the
         target starts. An OSError in it is a mount table that cannot be read (ENOMEM): a strict read raises it, a
         lenient one reads nothing mounted, as paths.mountinfo_lines does."""
+        from mount_reach import faked_reach
         from nulavio_launcher.vault import storage
 
         def lines(*, strict: bool = False) -> list[bytes]:
@@ -6283,7 +6789,13 @@ class WorkspaceTest(Home):
                 raise failure
             return []
 
-        return mock.patch.object(storage, "mountinfo_lines", side_effect=lines)
+        @contextlib.contextmanager
+        def faked():
+            # A faked table's visible row is what a handle on the folder reaches (#992, tests/lib/mount_reach.py).
+            with mock.patch.object(storage, "mountinfo_lines", side_effect=lines), faked_reach(storage):
+                yield
+
+        return faked()
 
     def test_a_protected_profile_is_not_locked_before_its_prefs_are_gone(self):
         """The auto-lock watcher sees the agent's engine exit and unmounts the volume under the profile's state lock.
@@ -6475,6 +6987,79 @@ class WorkspaceTest(Home):
         self.assertEqual(len(outcome), 1)
         self.assertIn("try again", outcome[0])
         self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
+
+    ENGINE_CHANGE = 'user_pref("browser.engine.saved", true);'
+
+    def test_an_engine_started_during_the_clean_up_opens_the_profile_only_after_it(self):
+        """#842: an engine started from outside the Bridge (the browser run directly, its profile menu) between the
+        clean-up's look at the profile and its replace of prefs.js fails to take the engine's own lock, which the
+        clean-up holds, and tries again (for up to 5 s); once the clean-up is done it opens it and saves over the clean
+        file."""
+        from nulavio_launcher import paths
+        from test_profile_and_paths import engine_saves, engine_stand_in
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        (folder / ".parentlock").touch(0o600)  # as the session's engine left it
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+        real_write = paths.write_private_file
+        said = []
+
+        def write(path, data, **kw):
+            if Path(path).name == "prefs.js" and not said:
+                said.append(engine_stand_in(self, folder)[1])
+            return real_write(path, data, **kw)
+
+        with mock.patch.object(paths, "write_private_file", write):
+            ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")._remove_saved()
+        self.assertEqual(said, ["refused"])
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
+        engine, said_now = engine_stand_in(self, folder)
+        self.assertEqual(said_now, "open")
+        engine_saves(engine, self.ENGINE_CHANGE)
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS + self.ENGINE_CHANGE + "\n")
+
+    def test_an_engine_that_opened_the_profile_after_the_look_is_left_its_prefs_js(self):
+        """#842: an engine that took the profile right after the clean-up's look (found by the engine's own lock, held
+        before its `+` link is made) is left prefs.js: the clean-up writes nothing, and the engine's save stays. The
+        values stay with it until the next agent session or `nulavio run` there (R36)."""
+        from nulavio_launcher import profile
+        from test_profile_and_paths import engine_saves, engine_stand_in
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        (folder / ".parentlock").touch(0o600)
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+        real_running_pid = profile.Profile.running_pid
+        engines = []
+
+        def running_pid(prof, **kw):
+            pid = real_running_pid(prof, **kw)
+            if pid is None and not engines:
+                engines.append(engine_stand_in(self, folder))
+            return pid
+
+        with mock.patch.object(profile.Profile, "running_pid", running_pid):
+            ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")._remove_saved()
+        engine, said = engines[0]
+        self.assertEqual(said, "open")
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.ENGINE_PREFS, "written while open")
+        engine_saves(engine, self.ENGINE_CHANGE)
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.ENGINE_PREFS + self.ENGINE_CHANGE + "\n")
+
+    def test_without_the_engines_lock_the_clean_up_looks_again_before_the_replace(self):
+        """#842: no `.parentlock` to lock (none is made) or a file system that does not lock: the profile is looked
+        at again right before the replace, and one opened by then is left as it is."""
+        from nulavio_launcher import profile
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+        calls = iter([None])
+        with mock.patch.object(profile.Profile, "running_pid", lambda _self, **_: next(calls, 4242)):
+            ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")._remove_saved()
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.ENGINE_PREFS)
+        self.assertFalse((folder / ".parentlock").exists())
 
     def test_a_linked_profile_folder_shares_the_prefs_js_lock(self):
         """A profile given by a link to its folder takes the same lock as `nulavio run` on the folder itself, so the
@@ -7240,6 +7825,83 @@ class WorkspaceTest(Home):
             # the user's choice, as for `nulavio run`.
             ProfileTarget("ag-1", "Plain", plain, downloads_dir=self.home / "dl").check()
 
+    def foreign_volume_rows(self, folder: Path) -> dict[str, list[bytes]]:
+        """A gocryptfs volume at the profile's folder that is not served from its own `<name>.vault/cipher`: another
+        encrypted folder's alone, another profile's, a folder beside the cipher, and another folder's over the
+        profile's own (as test_vault_storage's _foreign_volumes for #801)."""
+        root = folder.with_name(folder.name + ".vault")
+
+        def row(source: Path, mount_id: bytes = b"40", parent: bytes = b"35") -> bytes:
+            return self.mount_row(folder, mount_id, parent, b"fuse.gocryptfs", os.fsencode(str(source)).replace(b" ", b"\\040"))
+
+        elsewhere = self.home / "else where" / "cipher"
+        return {
+            "another encrypted folder": [row(elsewhere)],
+            "another profile's": [row(root.with_name("other.vault") / "cipher")],
+            "a folder beside the cipher": [row(root / "cipher-copy")],
+            "another folder's over the profile's own": [self.volume_row(folder), row(elsewhere, b"41", b"40")],
+        }
+
+    def test_a_protected_profile_with_another_folders_volume_at_its_folder_is_not_open(self):
+        """#1438, after #801: check() and the last look before the engine starts went by the mount table's type alone,
+        so a gocryptfs volume of another encrypted folder alone at the profile's folder read as the open profile and
+        the agent's engine wrote into that folder's volume. By the rule an unlock goes by, only the profile's own
+        volume (served from its `<name>.vault/cipher`) is the open profile; anything else is refused as another mount
+        (`profile-other-mount`), and nothing is written into the folder."""
+        from nulavio_launcher.ai.workspace import TargetError
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        self.protected(folder)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        for case, table in self.foreign_volume_rows(folder).items():
+            with self.subTest(case), self.faked_mounts(table), self.assertRaises(TargetError) as refused:
+                target.check()
+            self.assertEqual(refused.exception.code, "profile-other-mount", case)
+            self.assertEqual(list(folder.iterdir()), [], case)
+        # The last look too: the profile's own volume when check() looked, another folder's in its place right before
+        # the engine would start.
+        table = [self.volume_row(folder)]
+        with self.faked_mounts(table):
+            target.check()
+            for case, rows in self.foreign_volume_rows(folder).items():
+                table[:] = rows
+                with self.subTest(f"last look: {case}"), self.assertRaises(TargetError) as refused:
+                    target._before_launch()
+                self.assertEqual(refused.exception.code, "profile-other-mount", case)
+        under = self.foreign_volume_rows(folder)["another encrypted folder"][0]
+        with self.faked_mounts([under, self.volume_row(folder, b"41", b"40")]):
+            target.check()  # the profile's own volume visible over another folder's: open, as for an unlock
+            target._before_launch()
+
+    def test_an_agent_is_refused_a_protected_profile_with_another_folders_volume_at_its_folder(self):
+        """#1438: the agent's call says why in the Bridge's words, naming the profile and no path, and no engine starts."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        self.protected(folder)
+        bridge = self.protected_bridge(folder)
+        nulavio = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+        for case, table in self.foreign_volume_rows(folder).items():
+            with (
+                self.subTest(case),
+                self.faked_mounts(table),
+                mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                mock.patch.object(workspace.engine_mod, "check_supported"),
+                mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+            ):
+                result = bridge.call("tab_new", {"profile": "Trabalho"})
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertIn(self.BRIDGE_REFUSALS["profile-other-mount"], text)
+                self.assertNotIn(str(self.home), text)
+                popen.assert_not_called()
+                self.assertNotIn("Trabalho", bridge.profiles)
+                self.assertEqual(list(folder.iterdir()), [])
+
     def protected_bridge(self, folder: Path):
         """A Bridge whose agent may use the protected profile "Trabalho" at `folder` without asking."""
         agent, _ = registry.add("profiles", "other", "autonomous")
@@ -7252,6 +7914,7 @@ class WorkspaceTest(Home):
 
     BRIDGE_REFUSALS: ClassVar[dict[str, str]] = {
         "profile-locked": "the profile Trabalho is locked: only the user can unlock it; agents never get keys",
+        "profile-migrating": "the profile Trabalho is being protected or has an unfinished protection; nothing was started",
         "profile-other-mount": "another file system is mounted at the folder of the profile Trabalho; nothing was started",
         "profile-unchecked": "the folder of the profile Trabalho could not be checked; nothing was started",
         "profile-unsafe-file": (
@@ -7293,6 +7956,104 @@ class WorkspaceTest(Home):
                 popen.assert_not_called()
                 self.assertNotIn("Trabalho", bridge.profiles)
                 self.assertEqual(list(folder.iterdir()), [])
+
+    def test_an_agent_is_refused_a_profile_with_a_staging_entry_beside_it(self):
+        """#1471: while a protection is copying (volume mounted at P, P.plaintext-migrating beside it) or stopped
+        mid-copy, an agent session must refuse the profile (profile-migrating) without writing prefs or starting an
+        engine — both at check() (protected or plain, folder or symlink) and if staging appears before _before_launch()."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        nulavio = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+
+        for kind in ("protected-folder", "plain-folder", "protected-symlink"):
+            with self.subTest(kind):
+                folder = self.home / "profiles" / f"work-{kind}"
+                folder.mkdir(parents=True)
+                if kind.startswith("protected"):
+                    self.protected(folder)
+                staging = folder.with_name(f"{folder.name}.plaintext-migrating")
+                if kind.endswith("symlink"):
+                    staging.symlink_to(self.home / "nowhere")
+                else:
+                    staging.mkdir()
+                bridge = self.protected_bridge(folder)
+                table = [self.volume_row(folder)] if kind.startswith("protected") else []
+                with (
+                    self.faked_mounts(table),
+                    mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                    mock.patch.object(workspace.engine_mod, "check_supported"),
+                    mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                    mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+                ):
+                    result = bridge.call("tab_new", {"profile": "Trabalho"})
+                    self.assertTrue(result["isError"], result)
+                    text = result["content"][0]["text"]
+                    self.assertIn(self.BRIDGE_REFUSALS["profile-migrating"], text)
+                    self.assertNotIn(str(self.home), text)
+                    popen.assert_not_called()
+                    self.assertNotIn("Trabalho", bridge.profiles)
+                    self.assertEqual(list(folder.iterdir()), [])
+
+        with self.subTest("migration-lock-held"):
+            from nulavio_launcher.vault import storage
+
+            folder = self.home / "profiles" / "work-locked-migration"
+            folder.mkdir(parents=True)
+            bridge = self.protected_bridge(folder)
+            fd = storage._migration_lock(folder, wait=False)
+            self.assertIsNotNone(fd)
+            try:
+                with (
+                    self.faked_mounts([]),
+                    mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                    mock.patch.object(workspace.engine_mod, "check_supported"),
+                    mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                    mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+                ):
+                    result = bridge.call("tab_new", {"profile": "Trabalho"})
+                    self.assertTrue(result["isError"], result)
+                    self.assertIn(self.BRIDGE_REFUSALS["profile-migrating"], result["content"][0]["text"])
+                    popen.assert_not_called()
+                    self.assertNotIn("Trabalho", bridge.profiles)
+                    self.assertEqual(list(folder.iterdir()), [])
+            finally:
+                storage._release(folder, fd)
+
+        with self.subTest("migration-lock-held-across-write-prefs-and-rollback"):
+            from nulavio_launcher.vault import storage
+
+            folder = self.home / "profiles" / "work-mid-start"
+            folder.mkdir(parents=True)
+            staging = folder.with_name(f"{folder.name}.plaintext-migrating")
+            bridge = self.protected_bridge(folder)
+            write_prefs = ProfileTarget._write_prefs
+            observed_lock = []
+
+            def written(this):
+                write_prefs(this)
+                # While _write_prefs -> _before_launch runs, encrypt_existing cannot acquire the migration lock to rename P.
+                observed_lock.append(storage._migration_lock(folder, wait=False))
+                staging.mkdir()  # even if a staging entry appeared, _before_launch refuses and stop() cleans user.js
+
+            with (
+                self.faked_mounts([]),
+                mock.patch.object(ProfileTarget, "_write_prefs", written),
+                mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                mock.patch.object(workspace.engine_mod, "check_supported"),
+                mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+            ):
+                result = bridge.call("tab_new", {"profile": "Trabalho"})
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertIn(self.BRIDGE_REFUSALS["profile-migrating"], text)
+                popen.assert_not_called()
+                self.assertNotIn("Trabalho", bridge.profiles)
+                self.assertEqual(observed_lock, [None])
+                # Temporary user.js lines were rolled back and the migration lock file was released.
+                self.assertFalse((folder / "user.js").exists())
+                self.assertFalse(folder.with_name(f"{folder.name}.migrating.lock").exists())
 
     def test_a_protected_profile_is_looked_at_again_right_before_its_engine_starts(self):
         """#1041, as #1013 for `nulavio run`: check() looks at P before the temporary prefs are written, and the engine
@@ -7989,6 +8750,232 @@ class WorkspaceTest(Home):
         ws.stop()
         self.assertFalse(ws.dir.exists())
 
+    def _engine_popen(self, started: list):
+        """A Popen that stands for the engine: it writes the port file and the Shell's check into the profile its
+        command names, as the engine does, and records each launch."""
+        from nulavio_launcher.ai import workspace
+
+        def popen(command, **_kwargs):
+            folder = Path(command[command.index("--profile") + 1])
+            (folder / "WebDriverBiDiServer.json").write_text(json.dumps({"ws_port": 1000 + len(started)}))
+            (folder / workspace.GUARD_READY).write_text("1")
+            started.append(folder)
+            return mock.Mock(**{"poll.return_value": None, "wait.return_value": 0, "pid": 0})
+
+        return popen
+
+    def test_a_second_session_of_the_agent_is_refused_its_ai_workspace_and_leaves_the_first_ones_alone(self):
+        # #705: two clients with one agent's key are two Bridge sessions, each with its own Workspace of the same
+        # folder. The second is refused before it writes or removes anything there: the first session's user.js, port
+        # file and Shell's check stay, and no second engine is started on the profile the first one's engine uses.
+        from nulavio_launcher.ai import workspace
+
+        engine = mock.Mock(path=Path("/opt/engine/nulavio"), vendor="Nulavio")
+        started: list = []
+        first = Workspace("ag-1", engine=engine, headless=True)
+        second = Workspace("ag-1", engine=engine, headless=True)
+        second.CLAIM_WAIT = 0.1
+        with mock.patch.object(workspace.subprocess, "Popen", side_effect=self._engine_popen(started)), \
+                mock.patch.object(workspace, "Bidi"):  # fmt: skip
+            first.start()
+            files = {name: (first.profile_dir / name).read_bytes()
+                     for name in ("user.js", "WebDriverBiDiServer.json", workspace.GUARD_READY)}  # fmt: skip
+            (first.profile_dir / workspace.OLD_RAW_MARKER).write_text("{}")  # a start removes it: this one must not
+            with self.assertRaises(workspace.WorkspaceError) as refused:
+                second.start()
+            self.assertEqual(len(started), 1)
+            self.assertIsNone(second.process)
+            for name, data in files.items():
+                self.assertEqual((first.profile_dir / name).read_bytes(), data, name)
+            self.assertTrue((first.profile_dir / workspace.OLD_RAW_MARKER).exists())
+            self.assertIsInstance(refused.exception, workspace.WorkspaceInUse)
+            self.assertNotIn(str(self.home), str(refused.exception))
+            self.assertTrue(first.claimed)
+            self.assertFalse(second.claimed)
+            self.assertFalse(os.get_inheritable(first._session_fd))  # the engine and other children never get it
+            self.assertTrue(workspace.held_elsewhere("ag-1"))
+            # The hold lasts the Workspace's life: an engine that ended and is started again (#640) keeps it.
+            first.stop_engine()
+            self.assertTrue(first.claimed)
+            with self.assertRaises(workspace.WorkspaceInUse):
+                second.start()
+            self.assertEqual(len(started), 1)
+            # Once the first session's workspace stops (its engine exited), the next session may use it.
+            first.stop()
+            self.assertFalse(first.claimed)
+            self.assertFalse(workspace.held_elsewhere("ag-1"))
+            second.start()
+            self.assertEqual(len(started), 2)
+            self.assertTrue(second.claimed)
+            second.stop()
+        lock = first.dir / workspace.SESSION_LOCK
+        self.assertTrue(lock.exists())  # never removed: a session that waited would hold a lock nobody else opens
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+
+    def test_the_ai_workspace_hold_is_let_go_when_its_process_dies(self):
+        # #705: the kernel lets the flock go with the process that held it (a bridge killed, SIGKILL): the next session
+        # is not refused by a session that is gone.
+        from nulavio_launcher.ai import workspace
+
+        ws = Workspace("ag-1", engine=mock.Mock(path=Path("/x")), headless=True)
+        lock = ws.dir / workspace.SESSION_LOCK
+        script = (
+            "import fcntl, os, sys, time\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "print('held', flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        holder = subprocess.Popen([sys.executable, "-I", "-c", script, str(lock)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        ws.CLAIM_WAIT = 0.1
+        with self.assertRaises(workspace.WorkspaceInUse):
+            ws.claim()
+        holder.kill()
+        holder.wait()
+        holder.stdout.close()
+        ws.claim()
+        self.assertTrue(ws.claimed)
+        ws.stop()
+
+    def test_the_ai_workspace_lock_file_is_refused_when_it_is_not_a_private_file(self):
+        # #705, I9: a link or a FIFO at the lock's name is not followed, opened for long or used.
+        from nulavio_launcher.ai import workspace
+
+        for kind in ("link", "fifo"):
+            with self.subTest(kind=kind):
+                ws = Workspace(f"ag-{kind}", engine=mock.Mock(path=Path("/x")), headless=True)
+                lock = ws.dir / workspace.SESSION_LOCK
+                if kind == "link":
+                    elsewhere = self.home / "elsewhere"
+                    elsewhere.write_text("")
+                    lock.symlink_to(elsewhere)
+                else:
+                    os.mkfifo(lock, 0o600)
+                with mock.patch.object(workspace.subprocess, "Popen") as popen, self.assertRaises(workspace.WorkspaceError):
+                    ws.start()
+                popen.assert_not_called()
+                self.assertFalse(ws.claimed)
+                self.assertFalse((ws.profile_dir / "user.js").exists())  # refused before anything is written
+                self.assertFalse(workspace.held_elsewhere(f"ag-{kind}"))  # the look neither waits nor follows it
+
+    def test_disposable_workspaces_and_the_users_profiles_take_no_ai_workspace_lock(self):
+        # #705: a disposable workspace is a folder of its own; one of the user's profiles is kept by its engine's own
+        # lock, and no file of the Bridge's goes into it.
+        from nulavio_launcher.ai import workspace
+
+        disposable = [Workspace("ag-1", disposable=True, engine=mock.Mock()) for _ in range(2)]
+        for ws in disposable:
+            ws.claim()
+            self.assertFalse(ws.claimed)
+            self.assertFalse((ws.dir / workspace.SESSION_LOCK).exists())
+            ws.stop()
+        (self.home / "p").mkdir()
+        target = workspace.ProfileTarget("ag-1", "Trabalho", self.home / "p", downloads_dir=self.home)
+        target.claim()
+        self.assertFalse(target.claimed)
+        self.assertEqual(list((self.home / "p").iterdir()), [])
+
+    def test_a_second_session_is_told_in_the_agents_words_before_any_question(self):
+        # #705: the second session's call that would use the AI Workspace is refused at once, naming the agent and no
+        # path, before its question (a question would only end in that refusal), and starts nothing.
+        from nulavio_launcher.ai import workspace
+
+        agent, _ = registry.add("Pesquisa", "other", "restricted")
+        registry.grant(agent["id"], "read_pages", "ask")
+        engine = mock.Mock(path=Path("/opt/engine/nulavio"), vendor="Nulavio")
+        holder = Workspace(agent["id"], engine=engine, headless=True)  # the first session's, its engine running
+        first: list = []
+        with mock.patch.object(workspace.subprocess, "Popen", side_effect=self._engine_popen(first)), \
+                mock.patch.object(workspace, "Bidi"):  # fmt: skip
+            holder.start()
+        self.addCleanup(holder.stop)
+        user_js = (holder.profile_dir / "user.js").read_bytes()
+
+        def factory(_agent):
+            ws = Workspace(agent["id"], engine=engine, headless=True)
+            ws.CLAIM_WAIT = 0.1
+            return ws
+
+        approver = Approve("once")
+        bridge = tools.Bridge(agent["id"], "s-2", approver=approver, workspace_factory=factory)
+        self.addCleanup(bridge.close)
+        with mock.patch.object(workspace.subprocess, "Popen") as popen:
+            result = bridge.call("tabs_list", {})
+            self.assertTrue(result["isError"])
+            text = result["content"][0]["text"]
+            self.assertIn("Pesquisa", text)
+            self.assertIn("in use by another session of this agent", text)
+            self.assertNotIn(str(self.home), text)
+            self.assertEqual(approver.asked, [])
+            # A look that missed it (the first session took it just after): the engine's start is refused the same
+            # way, after the question, and still starts nothing.
+            with mock.patch.object(tools, "held_elsewhere", return_value=False):
+                result = bridge.call("tabs_list", {})
+            self.assertTrue(result["isError"])
+            self.assertEqual(result["content"][0]["text"], text)
+            self.assertEqual(approver.asked, [("read_pages", None)])
+            popen.assert_not_called()
+        self.assertEqual((holder.profile_dir / "user.js").read_bytes(), user_js)
+        self.assertTrue((holder.profile_dir / "WebDriverBiDiServer.json").exists())
+        # Tools that never use the AI Workspace still answer, and once the first session ends the second one may use it.
+        self.assertFalse(bridge.call("profiles_list", {})["isError"])
+        holder.stop()
+        started: list = []
+        with mock.patch.object(workspace.subprocess, "Popen", side_effect=self._engine_popen(started)), \
+                mock.patch.object(workspace, "Bidi") as bidi:  # fmt: skip
+            bidi.return_value.command.return_value = {"contexts": []}
+            bidi.return_value.disconnected = False
+            result = bridge.call("tabs_list", {})
+        self.assertFalse(result["isError"], result)
+        self.assertEqual(len(started), 1)
+        self.assertTrue(bridge.workspace.claimed)
+
+    def test_an_idle_session_keeps_the_ai_workspace_after_a_new_key_until_its_next_call(self):
+        # #705: a new key (as the emergency stop and a revocation) applies to the session's next call; nothing watches
+        # an idle one. The session that holds the AI Workspace keeps it until it calls again: that call is refused and
+        # closes its workspace, which lets the hold go, and the client given the new key may then use it.
+        from nulavio_launcher.ai import workspace
+
+        agent, _ = registry.add("Pesquisa", "other", "restricted")
+        registry.grant(agent["id"], "read_pages", "allow")
+        engine = mock.Mock(path=Path("/opt/engine/nulavio"), vendor="Nulavio")
+
+        def factory(_agent):
+            ws = Workspace(agent["id"], engine=engine, headless=True)
+            ws.CLAIM_WAIT = 0.1
+            return ws
+
+        started: list = []
+        with mock.patch.object(workspace.subprocess, "Popen", side_effect=self._engine_popen(started)), \
+                mock.patch.object(workspace, "Bidi") as bidi:  # fmt: skip
+            bidi.return_value.command.return_value = {"contexts": []}
+            bidi.return_value.disconnected = False
+            old = tools.Bridge(agent["id"], "s-1", approver=Approve("once"), workspace_factory=factory,
+                               key_sha256=agent["token_sha256"])  # fmt: skip
+            self.addCleanup(old.close)
+            self.assertFalse(old.call("tabs_list", {})["isError"])
+            self.assertTrue(old.workspace.claimed)
+            registry.rotate_token(agent["id"])
+            new_key = registry.load()["agents"][agent["id"]]["token_sha256"]
+            new = tools.Bridge(agent["id"], "s-2", approver=Approve("once"), workspace_factory=factory,
+                               key_sha256=new_key)  # fmt: skip
+            self.addCleanup(new.close)
+            # The old session made no call since: it still holds the AI Workspace, and the new one is refused it.
+            self.assertTrue(workspace.held_elsewhere(agent["id"]))
+            result = new.call("tabs_list", {})
+            self.assertTrue(result["isError"])
+            self.assertIn("in use by another session of this agent", result["content"][0]["text"])
+            self.assertEqual(len(started), 1)
+            # Its next call is refused for the new key and closes its workspace: the hold goes with it.
+            self.assertTrue(old.call("tabs_list", {})["isError"])
+            self.assertFalse(workspace.held_elsewhere(agent["id"]))
+            self.assertFalse(new.call("tabs_list", {})["isError"])
+            self.assertEqual(len(started), 2)
+            self.assertTrue(new.workspace.claimed)
+
 
 class BidiEventsTest(unittest.TestCase):
     def test_events_with_a_handler_go_to_it_in_order_and_not_to_the_list(self):
@@ -8097,14 +9084,15 @@ class BidiEventsTest(unittest.TestCase):
 
 
 class EngineStateTest(Home):
-    """#679: an open dialog and a download are kept apart from the 500 events an engine keeps for waits, so the events
-    of other tabs (a busy page, a cross-site frame) cannot push them out. A closed tab's dialog goes, and the downloads
-    an engine keeps are capped, so that state stays bounded too."""
+    """#679: an open dialog and a download are kept apart from the 500 events an engine keeps, so the events of other
+    tabs (a busy page, a cross-site frame) cannot push them out. A closed tab's dialog goes, and the downloads an engine
+    keeps are capped, so that state stays bounded too. #1400: so are the waits for an event, which see it however many
+    events came after it before they looked."""
 
     CHURN = 600  # more than the 500 events a connection keeps
 
-    def connection(self) -> bidi_mod.Bidi:
-        socket_class = type("Socket", (BidiEventsTest.Socket,), {"made": []})
+    def connection(self, **attributes) -> bidi_mod.Bidi:
+        socket_class = type("Socket", (BidiEventsTest.Socket,), {"made": [], **attributes})
         with mock.patch.object(bidi_mod, "WebSocket", socket_class):
             connection = bidi_mod.Bidi(9)
         self.addCleanup(connection.ws.close)
@@ -8228,23 +9216,96 @@ class EngineStateTest(Home):
         self.assertIsNotNone(connection.open_dialog(f"t{bidi_mod.Bidi.DIALOGS + 9}"))
 
     def test_an_event_of_another_shape_does_not_stop_the_reader(self):
-        """#1358's class: an event whose params or fields are not what the state expects is left out of it, and the
-        reader goes on (a TypeError there would end it with the connection not marked dropped)."""
+        """#1358's class: an event whose fields are not what the state expects is left out of it, and the reader goes
+        on (a TypeError there would end it with the connection not marked dropped). Params that are not an object are
+        refused by the reader since #1384 (BidiRepliesTest, BidiDropTest)."""
         connection = self.connection()
         self.push(connection, [
-            ("browsingContext.userPromptOpened", ["not", "an", "object"]),
             ("browsingContext.userPromptOpened", {"context": ["t1"], "type": "alert", "message": "m"}),
             ("browsingContext.userPromptOpened", {"context": "t1", "type": "alert", "message": {"x": 1}}),
             ("browsingContext.userPromptClosed", {"context": {"t1": 1}}),
             ("browsingContext.contextDestroyed", {"context": "t9", "children": "none"}),
             ("browsingContext.contextDestroyed", {"context": "t9", "children": [["x"], {"context": ["y"]}]}),
-            ("browsingContext.downloadWillBegin", "x"),
             ("browsingContext.downloadWillBegin", {"context": "t1", "navigation": ["n1"]}),
             ("browsingContext.downloadEnd", {"context": "t1", "navigation": {"n": 1}, "status": "complete"}),
-            ("browsingContext.downloadEnd", 7),
         ])  # fmt: skip
         self.assertEqual(connection.open_dialog("t1"), {"type": "alert", "message": "{'x': 1}"})
         self.assertEqual(len(connection.downloads()), 0)
+
+    def churn(self, n: int = CHURN) -> list[tuple[str, object]]:
+        """`n` events of three other tabs (a busy page): more than the 500 a connection keeps, of few tabs."""
+        return [("browsingContext.load", {"context": f"o{i % 3}"}) for i in range(n)]
+
+    def test_a_wait_sees_its_event_after_more_than_500_others(self):
+        """#1400: the event a wait is for, followed by more than 500 others before the wait looks, is still seen."""
+        connection = self.connection()
+        bridge = self.bridge(connection)
+        mark = connection.mark()
+        self.push(connection, [("browsingContext.navigationStarted", {"context": "t1", "url": "https://a.example/"}),
+                               ("browsingContext.load", {"context": "t1"}), *self.churn()])  # fmt: skip
+        started = connection.wait_event("browsingContext.navigationStarted", "t1", mark, 1.0)
+        self.assertEqual(started, {"type": "event", "method": "browsingContext.navigationStarted",
+                                   "params": {"context": "t1"}})  # only what a wait needs is kept past the 500  # fmt: skip
+        self.assertTrue(bridge._settle("t1", mark, expected=False, cancel=None), "the click's navigation, and its load")
+        # Only an event after the mark counts, as before: none for another tab, nor before a mark taken since.
+        self.assertIsNone(connection.wait_event("browsingContext.navigationStarted", "t2", mark, 0.05))
+        self.assertIsNone(connection.wait_event("browsingContext.navigationStarted", "t1", connection.mark(), 0.05))
+        self.assertFalse(bridge._settle("t1", connection.mark(), expected=False, cancel=None))
+
+    def test_a_call_stopped_by_a_dialog_sees_it_after_more_than_500_others(self):
+        """#1400, `until`: a script that opens a dialog, followed by more than 500 events of other tabs before the call
+        looks, is reported as stopped by that dialog (_in_sandbox, as the forms' sending runs it), not as a timeout."""
+        test = self
+
+        def send_text(socket, text):
+            sent = json.loads(text)
+            if sent["method"] == "session.new":
+                socket.queue.put(json.dumps({**socket.session, "id": sent["id"]}))
+                return
+            # The engine opens the dialog and the other tabs go on, all before the command looks (it waits outside the
+            # lock while it sends): the reader has read them all when the send returns.
+            test.push(socket.connection, [("browsingContext.userPromptOpened", {"context": "t1", "type": "confirm",
+                                                                                "message": "Send?"}), *test.churn()])  # fmt: skip
+
+        connection = self.connection(send_text=send_text)
+        connection.ws.connection = connection
+        bridge = self.bridge(connection)
+        mark = connection.mark()
+        until = ("browsingContext.userPromptOpened", "t1", mark)
+        self.assertEqual(bridge._in_sandbox("t1", {"realm": "r1"}, "() => 1", None, timeout=2.0, until=until),
+                         (tools.DIALOG, ""))  # fmt: skip
+        self.assertEqual(connection._waiting, set())
+
+    def test_the_waits_view_is_bounded(self):
+        """What the waits read past the 500 events is the seq of the newest event per tab and method: a closed tab's
+        goes, with its frames', and at most WAIT_TABS tabs (or frames) with WAIT_METHODS methods each are kept, those
+        whose last event is the oldest going first."""
+        connection = self.connection()
+        mark = connection.mark()
+        self.push(connection, [
+            ("browsingContext.load", {"context": "t1"}),
+            ("browsingContext.load", {"context": "f1"}),
+            ("browsingContext.navigationStarted", {"context": "t2"}),
+            ("browsingContext.contextDestroyed", {"context": "t1", "children": [{"context": "f1", "children": []}]}),
+            *self.churn(),
+        ])  # fmt: skip
+        self.assertNotIn("t1", connection._latest)
+        self.assertNotIn("f1", connection._latest)
+        self.assertIsNone(connection.wait_event("browsingContext.load", "t1", mark, 0.05))  # its tab is closed
+        self.assertIsNotNone(connection.wait_event("browsingContext.navigationStarted", "t2", mark, 0.05))
+        self.assertEqual(connection._latest["o0"], {"browsingContext.load": connection.mark() - 3})  # its newest only
+        cap = bidi_mod.Bidi.WAIT_TABS
+        self.push(connection, [("browsingContext.load", {"context": f"n{i}"}) for i in range(cap + 10)])
+        self.assertEqual(len(connection._latest), cap)
+        self.assertNotIn("t2", connection._latest)  # the oldest dropped
+        self.assertIn(f"n{cap + 9}", connection._latest)
+        methods = bidi_mod.Bidi.WAIT_METHODS
+        self.push(connection, [(f"test.m{i}", {"context": "t4"}) for i in range(methods + 5)])
+        self.assertEqual(list(connection._latest["t4"]), [f"test.m{i}" for i in range(5, methods + 5)])
+        # An event whose context is not a string is left out, and the reader goes on (#1358's class); params that are
+        # not an object are refused by the reader since #1384.
+        self.push(connection, [("browsingContext.load", {"context": ["t3"]})])
+        self.assertFalse(connection.disconnected)
 
 
 class RepliesSocket:
@@ -8350,6 +9411,71 @@ class BidiRepliesTest(unittest.TestCase):
         self.assertEqual(connection.command("input.setFiles", {"context": "t1"}), {})
         self.assertEqual([s["method"] for s in connection.ws.sent], ["input.setFiles"])
 
+    # #1384: a reply or an event of a shape the waits cannot use is refused by the reader, as #1358's are, so the
+    # command waiting on it fails with BidiError("disconnected") and the connection is marked refused (#1350). Before,
+    # it was kept and failed later in the caller's thread, outside BidiError, or was returned as is.
+
+    def assert_refused(self, connection: bidi_mod.Bidi, caught: BaseException) -> None:
+        self.assertIsInstance(caught, bidi_mod.BidiError)
+        self.assertEqual(caught.error, "disconnected")
+        self.assertTrue(connection.disconnected)
+        self.assertIs(connection.refused, True)
+
+    def test_an_event_whose_params_are_not_an_object_is_refused(self):
+        prompt = "browsingContext.userPromptOpened"
+        for params in ([], None, "x"):
+            event = {"type": "event", "method": prompt, "params": params}
+            with self.subTest(params=params, wait="until"):
+                connection = self.connect(on_send=lambda socket, _sent, event=event: socket.queue.put(json.dumps(event)))
+                mark = connection.mark()
+                with self.assertRaises(Exception) as caught:
+                    connection.command("input.performActions", {}, timeout=1, until=(prompt, "t1", mark))
+                self.assert_refused(connection, caught.exception)
+            with self.subTest(params=params, wait="wait_event"):
+                connection = self.connect()
+                mark = connection.mark()
+                connection.ws.queue.put(json.dumps(event))
+                self.assertIsNone(connection.wait_event(prompt, "t1", mark, 1))
+                with self.assertRaises(Exception) as caught:
+                    connection.command("script.evaluate", {}, timeout=1)
+                self.assert_refused(connection, caught.exception)
+
+    def test_an_error_reply_whose_error_or_message_is_not_a_string_is_refused(self):
+        # Before: an int or null message raised TypeError, an object KeyError, and a list became the BidiError's text.
+        for fields in ({"message": 1}, {"message": None}, {"message": {}}, {"message": ["x"]}, {"error": 1}, {"error": None}):
+            reply = {"type": "error", "error": "unknown error", "message": "", **fields}
+
+            def answer(socket, sent, reply=reply):
+                socket.queue.put(json.dumps({**reply, "id": sent["id"]}))
+
+            with self.subTest(fields):
+                connection = self.connect(on_send=answer)
+                with self.assertRaises(Exception) as caught:
+                    connection.command("script.evaluate", {}, timeout=1)
+                self.assert_refused(connection, caught.exception)
+
+    def test_a_success_reply_whose_result_is_not_an_object_is_refused(self):
+        for result in ([], "x", 1, True):
+            with self.subTest(result=result):
+                connection = self.connect(answers={"script.evaluate": result})
+                with self.assertRaises(Exception) as caught:  # before: returned as is, to callers that call .get on it
+                    connection.command("script.evaluate", {}, timeout=1)
+                self.assert_refused(connection, caught.exception)
+
+    def test_a_null_result_is_not_taken_for_the_until_event(self):
+        # Before: `"result": null` came back as None, what `command` returns when the `until` event came first, so a
+        # click with `until` read it as a dialog that opened. No such event comes here.
+        connection = self.connect(answers={"input.performActions": None})
+        mark = connection.mark()
+        with self.assertRaises(Exception) as caught:
+            connection.command("input.performActions", {}, timeout=1, until=("browsingContext.userPromptOpened", "t1", mark))
+        self.assert_refused(connection, caught.exception)
+        # A result that is absent stays an empty one, as before.
+        bare = {"type": "success"}
+        connection = self.connect(on_send=lambda socket, sent: socket.queue.put(json.dumps({**bare, "id": sent["id"]})))
+        self.assertEqual(connection.command("script.evaluate", {}, timeout=1), {})
+        self.assertIs(connection.refused, False)
+
 
 class FormsDropWhenCancelledTest(Home):
     """#831: the drop of the forms a call was refused for still goes out when the refusal came from a cancel (the
@@ -8369,6 +9495,7 @@ class FormsDropWhenCancelledTest(Home):
         bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
         bridge._cancel = cancel
         bridge._forms_ever = True
+        bridge.owner["t1"] = ""  # what the tab's lookup (bidi(tab), _owner) records: the stand-in for bidi does not
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         for name, how in (
@@ -8390,6 +9517,46 @@ class FormsDropWhenCancelledTest(Home):
         with self.assertRaises(bidi_mod.Cancelled):
             bridge._in_realms("t1", ["realm-1"], tools.FORMS_SEND_FN, cancel)
         self.assertEqual(len(connection.ws.sent), 1)
+
+
+class FormsDropOfATabGoneTest(Home):
+    """#1414, left by #1367: a form refused after an action (a navigation, a click) is dropped in the tab, and that drop
+    looked the tab up again (bidi(tab), _owner). When the AI Workspace's engine ended while the person was asked, the
+    tab is no longer in the owner's list, and that lookup started a new engine, only to find no tab in it. The drop
+    is skipped then: no engine starts, and the refusal says what it said."""
+
+    CART = "https://example.org/cart"
+
+    def test_the_drop_starts_no_engine_and_the_refusal_is_the_same(self):
+        for what, let_go in (("The navigation", False), ("The navigation", True), ("The click", False)):
+            with self.subTest(what=what, let_go=let_go):
+                agent, _ = registry.add(f"forms-gone-{len(registry.load()['agents'])}", "other", "assisted")
+                bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+                bridge._forms_ever = True
+                bridge.owner["t1"] = ""  # what the tab's lookup recorded before the question
+                bridge.workspace = mock.Mock()  # its engine runs
+                bridge.workspace_factory = factory = mock.Mock()
+                factory.return_value.start.return_value.command.return_value = {"contexts": []}
+
+                def engine_ends(bridge=bridge):  # while the person is asked (close() after a stop that was turned off again)
+                    bridge.owner.clear()
+                    bridge.elements.clear()
+                    bridge.workspace = None  # a lookup would make another AI Workspace and start its engine
+
+                approver = Approve("deny", meanwhile=engine_ends)
+                bridge.approver = approver
+                with (
+                    mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+                    mock.patch.object(tools.Bridge, "_forms_where", return_value=["realm-1"]),
+                    self.assertRaises(tools.Denied) as caught,
+                ):
+                    bridge._forms_settle("t1", self.CART, what, [], threading.Event(), let_go=let_go)
+                factory.assert_not_called()
+                factory.return_value.start.assert_not_called()
+                self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+                page = "the page it led to" if let_go else "the page"
+                self.assertEqual(caught.exception.detail,
+                                 f"{tools._done(what, let_go)}; the form {page} then tried to send was not sent.")  # fmt: skip
 
 
 class WebSocketTest(unittest.TestCase):
@@ -8475,7 +9642,9 @@ class BidiDropTest(unittest.TestCase):
     64 MiB limit, a masked frame, an unknown opcode, text that is not JSON or not UTF-8) while the engine may still run.
     Only the first is an engine quitting by itself, which the Bridge then gives the time a clean shutdown takes. A text
     that is JSON but not an object, an event whose method is not a string, or JSON nested deeper than the parser goes
-    (RecursionError, not a ValueError) is refused the same way (#1358)."""
+    (RecursionError, not a ValueError) is refused the same way (#1358), and so is an event whose params are not an
+    object, an error reply whose error or message is not a string, and a success reply whose result is not an object
+    (#1384)."""
 
     # Balanced, so only its depth is wrong; a million levels, far past the limit of any Python the tests run on.
     DEEP = b"[" * 1_000_000 + b"]" * 1_000_000
@@ -8546,6 +9715,16 @@ class BidiDropTest(unittest.TestCase):
             ("null", [frame(0x1, b"null")], False, True),
             ("an event whose method is not a string", [frame(0x1, b'{"type": "event", "method": []}')], False, True),
             ("nested past the parser's limit", [frame(0x1, self.DEEP)], False, True),
+            # A reply or an event of a shape the waits cannot use (#1384): before, it was kept, and failed later in the
+            # caller's thread outside BidiError, or was returned as is. Refused whether a command waits for it or not.
+            ("an event whose params are a list", [frame(0x1, b'{"type": "event", "method": "m", "params": []}')], False, True),
+            ("an event whose params are null", [frame(0x1, b'{"type": "event", "method": "m", "params": null}')], False, True),
+            ("an error reply whose error is not a string", [frame(0x1, b'{"type": "error", "id": 2, "error": 1}')], False, True),
+            ("an error reply whose message is a number", [frame(0x1, b'{"type": "error", "id": 2, "message": 1}')], False, True),
+            ("an error reply whose message is null", [frame(0x1, b'{"type": "error", "id": 2, "message": null}')], False, True),
+            ("an error reply whose message is a dict", [frame(0x1, b'{"type": "error", "id": 2, "message": {}}')], False, True),
+            ("a success reply whose result is a list", [frame(0x1, b'{"type": "success", "id": 2, "result": []}')], False, True),
+            ("a success reply whose result is null", [frame(0x1, b'{"type": "success", "id": 2, "result": null}')], False, True),
         ):
             with self.subTest(case):
                 connection = self.connect(frames, close=close)
@@ -8624,22 +9803,47 @@ class AssistantForgetKeyringTest(Home):
             f"#!{sys.executable} -I\nimport sys\nsys.stderr.write({self.NO_SERVICE + chr(10)!r})\nsys.exit(1)\n"
         )
         no_service.chmod(0o700)
-        for tool, code, words in (
-            (no_service, "keyring-clear-failed", "Unlock or start the system keyring, then try again"),
-            (self.home / "no-secret-tool-here", "keyring-unavailable", "then try again"),
+        missing = self.home / "no-secret-tool-here"
+        for locale, refusal, keyring, unlock, install in (
+            (
+                "en_US.UTF-8",
+                "the assistant was not removed",
+                "system keyring",
+                "Unlock or start the system keyring, then try again",
+                "Make sure the system keyring is installed and running",
+            ),
+            (
+                "pt_BR.UTF-8",
+                "O assistente não foi removido",
+                "chaveiro do sistema",
+                "Desbloqueie ou inicie o chaveiro do sistema e tente de novo",
+                "Verifique se o chaveiro do sistema está instalado",
+            ),
         ):
-            with self.subTest(code=code):
-                answer = self.forget(tool)
-                self.assertEqual(answer["error"], code)  # the code the Shell words, unchanged
-                detail = answer["detail"]
-                self.assertTrue(detail.startswith("the assistant was not removed"), detail)
-                self.assertIn("system keyring", detail)
-                self.assertIn(words, detail)
-                self.assertNotIn("\n", detail)
-                self.assertTrue(assistant.state()["configured"])
-                self.assertFalse(registry.get(state["agent"]["id"]).get("revoked"))
-        # What secret-tool wrote goes with the words, so the person can tell which keyring problem it is.
-        self.assertIn(self.NO_SERVICE, self.forget(no_service)["detail"])
+            for tool, code, words in (
+                (no_service, "keyring-clear-failed", unlock),
+                (missing, "keyring-unavailable", install),
+            ):
+                with self.subTest(locale=locale, code=code), mock.patch.dict(os.environ, {"LC_ALL": locale}):
+                    answer = self.forget(tool)
+                    self.assertEqual(answer["error"], code)  # the code the Shell words, unchanged
+                    detail = answer["detail"]
+                    self.assertTrue(detail.startswith(refusal), detail)
+                    self.assertIn(keyring, detail)
+                    self.assertIn(words, detail)
+                    self.assertIn("tente de novo" if locale.startswith("pt") else "then try again", detail)
+                    self.assertNotIn("\n", detail)
+                    pt = locale.startswith("pt")
+                    label = "detalhes" if pt else "details"
+                    if tool == no_service:
+                        self.assertIn("bloqueado" if pt else "locked", detail)
+                        self.assertIn(f"({label}: {self.NO_SERVICE})", detail)
+                    else:
+                        self.assertIn("secret-tool", detail)
+                        self.assertIn("a tempo" if pt else "in time", detail)
+                        self.assertNotIn(f"({label}:", detail)
+                    self.assertTrue(assistant.state()["configured"])
+                    self.assertFalse(registry.get(state["agent"]["id"]).get("revoked"))
 
 
 class AutonomyControlsTest(Home):
@@ -9204,18 +10408,34 @@ class DisconnectTest(Home):
         is told the request is no longer waiting, not that it was answered."""
         agent, _ = registry.add("c", "other", "restricted")
         cancel = threading.Event()
-        real_write = registry.paths.write_private_file
+        real_write, real_sleep = registry.paths.write_private_file, time.sleep
+        # Together for the approver (#1404): it looks only while it holds `looking`, which it lets go of only while it
+        # sleeps between two looks, and the cancel and the answer arrive within one hold of it. A look sees neither or
+        # both, so it never takes an answer whose cancel is not set yet, nor sees a cancel with no answer.
+        looking, approver_thread = threading.Lock(), threading.current_thread()
 
         def write(path, *args, **kwargs):
-            real_write(path, *args, **kwargs)
-            if Path(path).suffix == ".answer":
+            if Path(path).suffix != ".answer":
+                return real_write(path, *args, **kwargs)
+            with looking:
                 cancel.set()  # the agent's client goes away as the answer lands
+                return real_write(path, *args, **kwargs)
+
+        def sleep(seconds):
+            if threading.current_thread() is not approver_thread:
+                return real_sleep(seconds)
+            looking.release()
+            try:
+                real_sleep(seconds)
+            finally:
+                looking.acquire()
 
         said: list[str] = []
         approver = registry.BrowserApprover(fallback=Approve("once"), notice=5, timeout=30, poll=0.05)
         with mock.patch.object(registry.paths, "write_private_file", write):
             thread = AutonomyControlsTest.answer_when_seen("once", said=said)
-            self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None, cancel=cancel), "deny")
+            with looking, mock.patch.object(registry.time, "sleep", sleep):
+                self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None, cancel=cancel), "deny")
             thread.join(10)
         self.assertEqual(said, ["no such request (expired?)"])
         self.assertEqual(list(registry.requests_dir().iterdir()), [])

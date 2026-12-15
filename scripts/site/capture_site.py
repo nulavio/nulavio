@@ -16,7 +16,8 @@ recordings are made and whose fonts are fixed, has no Pillow and only a copy of 
 2. compose (needs Pillow and git, no engine): ``python3 -I scripts/site/capture_site.py compose <run dir>``
    refuses a capture that did not finish, and one whose Shell is not the one this checkout assembles; it
    cuts and encodes the rest into the tree and writes the manifest, staging every file before it replaces
-   any. It stamps the commit the package's Shell was synced from, not this checkout's.
+   any, one run at a time (scripts/site/publish_set.py). It stamps the commit the package's Shell was synced
+   from, not this checkout's.
    ``python3 -I scripts/site/capture_site.py cut`` makes the landing's cuts (CUTS) again from the composed
    pictures, without a capture.
 
@@ -92,6 +93,7 @@ sys.path[:0] = [
 import harness  # noqa: E402
 import shell_provenance  # noqa: E402
 from capture_manifest import personal_values, transcript_fields  # noqa: E402
+from publish_set import exclusive, publish  # noqa: E402
 
 SHOTS = ROOT / "site" / "assets" / "shots"
 MASTERS = ROOT / "docs" / "design" / "screenshots" / "site"
@@ -317,19 +319,16 @@ class Fixtures:
     reserved .example name (RFC 2606) reaches this server only in the capture profile that loads `pac_url`, a
     proxy script sending that one host to this server, which answers CONNECT for it with a certificate of a
     throwaway test CA that only that profile trusts. No loopback address appears in that window's address bar.
-    Only the hero window needs that CA: with `tls` false (a run of the bands or the Guard review alone) none is
-    made, openssl is not needed, and a CONNECT is refused. What a failed start made is removed before it raises."""
+    Only the hero window needs that CA, and its scene makes it (`secure`) once the Vault is known to be there: until
+    then openssl is not needed and a CONNECT is refused, so a machine without openssl still captures the bands and
+    the Guard review (#908). What a failed start made is removed before it raises."""
 
-    def __init__(self, locale: str, tls: bool = True):
+    def __init__(self, locale: str):
         outer = self
         self.locale = locale
         self.host = TEXT[locale]["host"]
         self.tmp = Path(tempfile.mkdtemp(prefix="nulavio-capture-tls-"))
-        try:
-            self.tls, self.ca_b64 = test_tls(self.host, self.tmp) if tls else (None, None)
-        except BaseException:
-            shutil.rmtree(self.tmp, ignore_errors=True)  # the test CA's files, its key among them if not yet deleted
-            raise
+        self.tls, self.ca_b64 = None, None
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def answer(self, body: bytes | None, kind: str = "text/html; charset=utf-8"):
@@ -382,7 +381,23 @@ class Fixtures:
             shutil.rmtree(self.tmp, ignore_errors=True)
             raise
         self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        try:
+            threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        except BaseException:  # no thread (a process at its limit): the bound socket and the folder go too
+            self.server.server_close()
+            shutil.rmtree(self.tmp, ignore_errors=True)
+            raise
+
+    def secure(self) -> None:
+        """Make the run's test CA and the certificate of the reserved name, for the hero window's profile. If that
+        fails, its files go (the CA's key among them, if not yet deleted) and the error goes on to the scene."""
+        if self.tls is not None:
+            return
+        try:
+            self.tls, self.ca_b64 = test_tls(self.host, self.tmp)
+        except BaseException:
+            shutil.rmtree(self.tmp, ignore_errors=True)
+            raise
 
     def url(self, path: str) -> str:
         return f"http://127.0.0.1:{self.port}{path}"
@@ -644,14 +659,16 @@ def capture_band(out: Output, m, state_key: str, locale: str, meta: dict, width:
                 "viewport_css": [width, height], "transcript": transcript, "band_data": state["data"]}  # fmt: skip
         out.save(png, f"band-{state_key}-{locale}-{theme}", state["band"], base)
         # Narrow variants (<48rem) are crops of the same shot: the identity and protection cues, and, where
-        # the state has a seal at the row's far end, that seal as a second crop (never composited).
-        out.save(png, f"band-{state_key}-crop-{locale}-{theme}", union(state["identity"], state["protection"]), base)
+        # the state has a seal at the row's far end, that seal as a second crop (never composited). Their
+        # transcript is the whole band's, which they show only part of.
+        part = {**base, "transcript_of": "the whole band"}
+        out.save(png, f"band-{state_key}-crop-{locale}-{theme}", union(state["identity"], state["protection"]), part)
         seal = SEALS.get(state_key)
         if seal:
             rect = next((c["rect"] for c in state["cues"] if seal in c["kind"].split()), None)
             if rect is None:
                 raise RuntimeError(f"no visible {seal} in the band")
-            out.save(png, f"band-{state_key}-seal-{locale}-{theme}", union(rect), base)
+            out.save(png, f"band-{state_key}-seal-{locale}-{theme}", union(rect), part)
     # The landing's strip, from a narrower window: there the band has a row to itself in every state, so the
     # states share its height. Compose gives the states of one language and theme one width; `cues` is what
     # must be inside the cut and `align` the side of the band they are on.
@@ -668,7 +685,8 @@ def capture_band(out: Output, m, state_key: str, locale: str, meta: dict, width:
         if not cues or not all(cues):
             raise RuntimeError("the band does not show what its strip is cut around")
         base = {**meta, "figure": "fig-2", "state": state_key, "locale": locale, "theme": theme,
-                "viewport_css": size, "transcript": transcript_of(state), "band_data": state["data"]}  # fmt: skip
+                "viewport_css": size, "transcript": transcript_of(state), "transcript_of": "the whole band",
+                "band_data": state["data"]}  # fmt: skip
         out.save(window_png(m), f"band-{state_key}-strip-{locale}-{theme}", None, base,
                  strip={"cues": cues, "band": state["band"], "align": "end" if seal else "start"})  # fmt: skip
     set_theme(m, "light")
@@ -716,6 +734,7 @@ def scene_protected(out: Output, locale: str, fixtures: Fixtures, meta: dict) ->
         if not (caps.get("storage") and caps.get("sodium")):
             print(f"  Vault unavailable here: {caps}", flush=True)
             return False
+        fixtures.secure()  # only now: without openssl this scene fails alone, and the others still run
         body = f"""
           const V = {VAULT};
           const SPS = ChromeUtils.importESModule('resource:///modules/profiles/SelectableProfileService.sys.mjs').SelectableProfileService;
@@ -773,7 +792,8 @@ def scene_protected(out: Output, locale: str, fixtures: Fixtures, meta: dict) ->
                 # toolbar buttons and the tab list, ending CORNER_GAP css px left of the address bar.
                 corner = {"x": 0, "y": 0, "w": min(CORNER[0], int(window["urlbar"]["x"]) - CORNER_GAP), "h": CORNER[1]}
                 out.save(png, f"window-corner-{locale}-{theme}", corner,
-                         {**base, "crop_note": f"top-left corner, ends {CORNER_GAP} css px left of the address bar"})  # fmt: skip
+                         {**base, "crop_note": f"top-left corner, ends {CORNER_GAP} css px left of the address bar",
+                          "transcript_of": "the whole window"})  # fmt: skip
             # The narrow variant (<48rem) is a crop of a smaller window, so the sample page sits next to the
             # tab list: band, address bar, tabs and the page's title all fit in the crop the alt text describes.
             child.send("WebDriver:SetWindowRect", {"width": 900, "height": 640})
@@ -782,7 +802,8 @@ def scene_protected(out: Output, locale: str, fixtures: Fixtures, meta: dict) ->
                 set_theme(child, theme)
                 size = child.chrome("return [innerWidth, innerHeight];")
                 base = {**base, "theme": theme, "viewport_css": size}
-                out.save(window_png(child), f"window-crop-{locale}-{theme}", WINDOW_CROP, base)
+                part = {**base, "transcript_of": "the whole window"}
+                out.save(window_png(child), f"window-crop-{locale}-{theme}", WINDOW_CROP, part)
             set_theme(child, "light")
             out.figure("fig-1", locale, transcript=transcript, port=fixtures.port, state="protected-unlocked")
             capture_band(out, child, "protected", locale, {**meta, "port": fixtures.port, "profile": "protected, unlocked"})
@@ -923,14 +944,15 @@ def build_info(engine_path: Path) -> dict:
     return {"buildid": ini["App"]["BuildID"], "version": ini["App"]["Version"], "vendor": ini["App"]["Vendor"]}
 
 
-PATH = re.compile(r"(?<![\w.~])(?:~|/)[^\s'\"]*")  # an absolute or home-relative path in an error's message
+LEFT_OUT = "failed; the message is in the capture's log"
 
 
 def left_out_reason(label: str, error: BaseException) -> str:
-    """What the record says of a scene that failed. The record goes into the served manifest, possibly composed on
-    another machine than the capture's, so a path in the message (a home folder, a user or host name) is left
-    out; the whole message is in the capture's log."""
-    return f"{label}: {type(error).__name__}: {PATH.sub('<path>', str(error))}"
+    """What the record says of a scene that failed: the scene, the exception's type and a fixed reason. The record
+    goes into the served manifest, possibly composed on another machine than the capture's, and a message can hold
+    a path (a home folder, a user or host name, with spaces in it or not) or the browser's words; the whole
+    message is in the capture's log only (#908)."""
+    return f"{label}: {type(error).__name__}: {LEFT_OUT}"
 
 
 def run_dir(artifacts: Path) -> Path:
@@ -984,7 +1006,7 @@ def capture(raw: Path, locales: list[str], only: set[str]) -> int:
 
     for locale in locales:
         print(f"[{locale}]", flush=True)
-        fixtures = Fixtures(locale, tls="window" in only)
+        fixtures = Fixtures(locale)
         try:
             if "bands" in only:
                 run(f"bands {locale}", scene_first_profile, out, locale, fixtures, meta)
@@ -1049,23 +1071,6 @@ def strip_boxes(entries: list[dict]) -> dict[str, dict]:
     return boxes
 
 
-def publish(files: dict[Path, bytes]) -> None:
-    """Write every file beside its place first, then rename each into place, the manifest last. A write that
-    fails (a full disk) removes what it staged and leaves the set as it was; the renames need no space."""
-    staged: list[tuple[Path, Path]] = []
-    try:
-        for path, data in files.items():
-            part = path.with_name(f".{path.name}.part")
-            staged.append((part, path))
-            part.write_bytes(data)
-    except BaseException:
-        for part, _ in staged:
-            part.unlink(missing_ok=True)
-        raise
-    for part, path in staged:
-        os.replace(part, path)
-
-
 def encode(image) -> tuple[bytes, bytes]:
     """The PNG master and the lossless WebP of one picture."""
     master, webp = io.BytesIO(), io.BytesIO()
@@ -1078,7 +1083,9 @@ def cut_entries(files: list[dict], picture) -> tuple[list[dict], dict[str, tuple
     """The landing's cuts (CUTS) of the composed pictures in `files`: their manifest entries and their bytes.
 
     `picture(entry)` gives a composed picture as a Pillow image. A cut keeps what its picture's entry says (the
-    commit, the build, the date, what was read from the window) and adds which picture it is a rectangle of."""
+    commit, the build, the date, what was read from the window) and adds which picture it is a rectangle of. Its
+    transcript is the whole picture's, which can name what the cut leaves out (the other findings of the Guard
+    review): `transcript_of` says whose it is, as the capture says it of a crop of the band or the window."""
     by_name = {f["file"]: f for f in files}
     entries, staged = [], {}
     for pattern, (source, boxes) in CUTS.items():
@@ -1087,14 +1094,14 @@ def cut_entries(files: list[dict], picture) -> tuple[list[dict], dict[str, tuple
                 parent = by_name.get(source.format(locale=locale, theme=theme) + ".webp")
                 if parent is None:
                     continue
-                name, scale = pattern.format(locale=locale, theme=theme), parent["scale"]
-                if box["w"] is None:  # to the picture's right edge, in CSS px (a whole number stays one)
-                    width = parent["width"] / scale - box["x"]
-                    box = {**box, "w": int(width) if float(width).is_integer() else width}
-                left, top = round(box["x"] * scale), round(box["y"] * scale)
-                rect = (left, top, left + round(box["w"] * scale), top + round(box["h"] * scale))
+                name, scale, rule = pattern.format(locale=locale, theme=theme), parent["scale"], box
+                if rule["w"] is None:  # to this picture's right edge, in CSS px (a whole number stays one)
+                    width = parent["width"] / scale - rule["x"]
+                    rule = {**rule, "w": int(width) if float(width).is_integer() else width}
+                left, top = round(rule["x"] * scale), round(rule["y"] * scale)
+                rect = (left, top, left + round(rule["w"] * scale), top + round(rule["h"] * scale))
                 if rect[0] < 0 or rect[1] < 0 or rect[2] > parent["width"] or rect[3] > parent["height"]:
-                    raise SystemExit(f"{name}: the cut {box} leaves {parent['file']} ({parent['width']}x{parent['height']} px)")
+                    raise SystemExit(f"{name}: the cut {rule} leaves {parent['file']} ({parent['width']}x{parent['height']} px)")
                 image = picture(parent).convert("RGB").crop(rect)
                 master, data = encode(image)
                 staged[name] = (master, data)
@@ -1104,7 +1111,8 @@ def cut_entries(files: list[dict], picture) -> tuple[list[dict], dict[str, tuple
                     "file": f"{name}.webp",
                     "master": f"docs/design/screenshots/site/{name}.png",
                     "cut_of": parent["file"],
-                    "crop_css": {"x": origin["x"] + box["x"], "y": origin["y"] + box["y"], "w": box["w"], "h": box["h"]},
+                    **({"transcript_of": parent["file"]} if "transcript" in parent else {}),
+                    "crop_css": {"x": origin["x"] + rule["x"], "y": origin["y"] + rule["y"], "w": rule["w"], "h": rule["h"]},
                     "width": image.width,
                     "height": image.height,
                     "sha256": hashlib.sha256(data).hexdigest(),
@@ -1135,6 +1143,11 @@ def manifest_text(manifest: dict) -> str:
 def cut() -> int:
     """Cut the landing's cuts again from the composed pictures in the tree, without a capture: the pictures are
     lossless, so a rectangle of one is the same pixels as that rectangle of its screenshot."""
+    with exclusive(SHOTS):  # one run at a time, from reading the manifest to writing it
+        return cut_locked()
+
+
+def cut_locked() -> int:
     from PIL import Image
 
     manifest_path = SHOTS / "manifest.json"
@@ -1172,7 +1185,13 @@ def compose(raw: Path) -> int:
     """Step 2: cut and encode what the capture left, into the tree, and write the manifest.
 
     Nothing in the tree changes until every cut is made: a capture that cannot be composed whole leaves the
-    set as it was."""
+    set as it was. One run at a time: a second one, which would merge against the same manifest, stops."""
+    SHOTS.mkdir(parents=True, exist_ok=True)
+    with exclusive(SHOTS):
+        return compose_locked(raw)
+
+
+def compose_locked(raw: Path) -> int:
     from PIL import Image  # here, not at the top: the capture step runs where Pillow is not installed
 
     record = json.loads((raw / "captures.json").read_text(encoding="utf-8"))
@@ -1256,7 +1275,6 @@ def compose(raw: Path) -> int:
         "files": sorted(kept + files, key=lambda f: f["file"]),
     }
     text = manifest_text(manifest)
-    SHOTS.mkdir(parents=True, exist_ok=True)
     MASTERS.mkdir(parents=True, exist_ok=True)
     publishing: dict[Path, bytes] = {}
     for name, (master, data) in staged.items():

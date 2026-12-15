@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import secrets
 import time
 import uuid
@@ -158,6 +159,13 @@ def new_id() -> str:
     return uuid.uuid4().hex
 
 
+def _names_a_profile(value: Any) -> bool:
+    """Whether a key file's `profile_id` can be a profile's: the 32 lowercase hex digits of the uuid Vault.create()
+    makes, which a new key keeps. Asked only of a damaged vault.json, whose copy is checked against the profile it
+    names: an empty id, or any other no profile has, names none, and its copy is unchecked (#1079)."""
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -225,6 +233,22 @@ def _shown(value: Any) -> str:
     return type(value).__name__
 
 
+# Far more than any key file Nulavio writes, as storage.KEY_FILE_LIMIT: vault.json and its copy are read up to this
+# many bytes, never whole (#841). A 200 MiB file of spaces put there by hand grew the reading process by 400 MiB.
+KEY_FILE_READ_LIMIT = 4 * 1024 * 1024
+
+
+def read_key_file(path: Path) -> str:
+    """vault.json or its copy as text, read up to KEY_FILE_READ_LIMIT bytes and decoded as UTF-8. A longer one raises
+    ValueError, as one that does not parse does: it is damaged, and load() takes the copy in its place (#841). A file
+    that cannot be opened raises OSError, as read_text() did."""
+    with open(path, "rb") as handle:
+        data = handle.read(KEY_FILE_READ_LIMIT + 1)
+    if len(data) > KEY_FILE_READ_LIMIT:
+        raise ValueError(f"{path.name}: larger than any key file")
+    return data.decode("utf-8")
+
+
 def _drop_stale_backup(path: Path, meta: dict) -> None:
     """Remove a .bak older than vault.json: versions up to 160.0-0.1 kept the previous
     file there, with envelopes that had been removed or replaced (audit V2).
@@ -235,7 +259,7 @@ def _drop_stale_backup(path: Path, meta: dict) -> None:
     does not parse, or its generation is no whole number."""
     backup = path.with_suffix(path.suffix + ".bak")
     try:
-        old = json.loads(backup.read_text(encoding="utf-8"))
+        old = json.loads(read_key_file(backup))
         generation = _generation(old)
         if generation is not None and generation < _generation(meta):
             backup.unlink()
@@ -253,7 +277,7 @@ class Vault:
         self.tampered = False
         self.from_backup = False
         # The copy stood in for a vault.json that says nothing of the profile it was (it does not parse, is no key
-        # file of this format, or names no profile): nothing checked that the copy is this profile's, or as new as
+        # file of this format, or names no profile, #1079): nothing checked that the copy is this profile's, or as new as
         # vault.json was. An unlock still tries it; `status` does not show it (check_shown, #1048).
         self.unchecked_copy = False
         self.opened_with: str | None = None  # the envelope the last unlock opened
@@ -263,6 +287,14 @@ class Vault:
         # but could not record that inside the volume (#187).
         self.settled: str | None = None
         self.settle_warning: str | None = None
+        # The last unlock found the volume open, mounted by another request (profiles.unlock(), #793): its caller
+        # leaves the profile open when its own auto-lock watcher cannot start, and does not lock it under the
+        # unlock that opened it. False (lock again, fail closed) unless the mount said so.
+        self.found_open = False
+        # A protection that saved this key file and then failed (storage.encrypt_existing(), #974): whether its key
+        # file was gone once it was done with it (undone, or refused before it was saved), looked at under the
+        # migration lock, before another protection of the profile can save its own there. None: not looked at.
+        self.key_file_gone: bool | None = None
 
     # -- persistence ---------------------------------------------------------------
 
@@ -289,20 +321,33 @@ class Vault:
 
     @classmethod
     def load(cls, path: Path) -> Vault:
-        """Read vault.json, falling back to vault.json.bak if the main file is damaged.
+        """Read vault.json, falling back to vault.json.bak if the main file is damaged (`as_on_disk`), and remove a
+        .bak older than the vault.json read (_drop_stale_backup)."""
+        vault = cls.as_on_disk(path)
+        if not vault.from_backup:
+            _drop_stale_backup(path, vault.meta)
+        return vault
+
+    @classmethod
+    def as_on_disk(cls, path: Path) -> Vault:
+        """What load() reads now, and from which file (`from_backup`), changing nothing on disk: a request checks under
+        the profile's state lock that this is still the file and the content it authenticated against (#806).
+
+        Read vault.json, falling back to vault.json.bak if the main file is damaged.
 
         A newer version or suite is refused, never "downgraded" to the backup. A damaged vault.json that names its
         profile takes only a copy of that profile, and one whose generation is known only a copy as new (#972 review).
         A vault.json nested too deep to parse takes no copy (#1024). One that says nothing of the profile it was (cut
-        short, not JSON, not a key file of this format, no profile id) still takes its copy, for an unlock, which
-        checks it under the profile's key and against the volume's record; `unchecked_copy` says so, and
-        `status` shows it only while the profile is open and its volume's record vouches for it (#1048, #1061 review).
+        short, not JSON, larger than any key file and not read whole (read_key_file, #841), not a key file of this
+        format, no profile id or one no profile has, such as an empty one, #1079) still takes its copy, for an unlock,
+        which checks it under the profile's key and against the volume's record; `unchecked_copy` says so, and `status`
+        shows it only while the profile is open and its volume's record vouches for it (#1048, #1061 review).
         """
         damaged = None  # the generation of a vault.json that reads but is damaged
         owner = None  # and the profile it names, when it names one
         for candidate in (path, path.with_suffix(path.suffix + ".bak")):
             try:
-                meta = json.loads(candidate.read_text(encoding="utf-8"))
+                meta = json.loads(read_key_file(candidate))
             except RecursionError:
                 # Nested too deep for the decoder (#1024): neither a crash nor save() writes such a vault.json, and
                 # nothing in it says which profile, generation or format it was, so no copy is checked against it to
@@ -319,7 +364,7 @@ class Vault:
             if not _well_formed(meta):
                 if candidate == path:
                     damaged = _generation(meta)
-                    owner = meta.get("profile_id") if isinstance(meta.get("profile_id"), str) else None
+                    owner = meta.get("profile_id") if _names_a_profile(meta.get("profile_id")) else None
                 continue
             # Another profile's key file put back as the copy is never shown as this profile's methods (#972 review).
             if candidate != path and owner is not None and meta["profile_id"] != owner:
@@ -331,8 +376,6 @@ class Vault:
             vault = cls(path, meta)
             vault.from_backup = candidate != path
             vault.unchecked_copy = vault.from_backup and owner is None
-            if not vault.from_backup:
-                _drop_stale_backup(path, meta)
             return vault
         raise VaultError("unreadable", printable(str(path)))
 
@@ -389,7 +432,7 @@ class Vault:
         self._require_unlocked()
         backup = self.path.with_suffix(self.path.suffix + ".bak")
         try:
-            meta = json.loads(backup.read_text(encoding="utf-8"))
+            meta = json.loads(read_key_file(backup))
             if not (isinstance(meta, dict) and meta.get("format") == FORMAT and _well_formed(meta)):
                 return []
             if meta["profile_id"] != self.profile_id or (_generation(meta) or 0) <= (_generation(self.meta) or 0):

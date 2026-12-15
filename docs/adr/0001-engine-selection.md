@@ -142,6 +142,14 @@ The maintainer decided on 2026-11-17, in the [feature review](../product/feature
 
 What stays: the engine choice of this ADR is unchanged, and running the distribution's Firefox stays as the integration harness's engine in pull-request CI, which is a test arrangement, not a product.
 
+## Firefox Release review on 2026-12-11
+
+The [maintainer decided to keep Firefox Release](https://github.com/nulavio/nulavio/issues/1287#issuecomment-7640723636). Both updates missed the 72-hour deadline. The [security changelog](../security/changelog.md) records delays of 11.4 hours for 161.0-0.1 and 47.6 hours for 161.0.1-0.1.
+
+Reversal criterion 2 requires two consecutive critical or high security releases delayed by the cost of maintaining the fork or rebasing patches. Firefox 161.0 had a high-severity advisory (mfsa2026-131). No advisory was recorded for 161.0.1. Work began 72.8 and 61.5 hours after Mozilla published the respective releases. One patch needed a four-line rebase for 161.0 and the series applied unchanged to 161.0.1. The time spent waiting for someone to pick up each alert accounts for most of the delay.
+
+Keep both misses in the update record and [record who takes each alert](../architecture/update-policy.md#responding-to-an-upstream-alert). The deadlines and the reversal criteria stay in force.
+
 ## References
 
 - Firefox Linux build: <https://firefox-source-docs.mozilla.org/setup/linux_build.html>

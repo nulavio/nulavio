@@ -192,6 +192,13 @@ const CASES = {
   blocked_not_found: { ...BLOCKED, refuse: "not-found" },
   blocked_other_refusal: { ...BLOCKED, refuse: "launch-failed" },
   default_invalid_profile: { ...DEFAULT, refuse: "invalid-profile" },
+  // #1389: held with the code of a refusal at the staging path, which the page says; without one, as before.
+  blocked_launch: BLOCKED,
+  blocked_staging_refused: { ...BLOCKED, held: { ...BLOCKED.held, code: "staging-refused" } },
+  blocked_locked_with_code: { ...BLOCKED, held: { ...BLOCKED.held, why: "locked", code: "staging-refused" } },
+  default_launch: DEFAULT,
+  default_staging_unproven: { ...DEFAULT, held: { ...DEFAULT.held, code: "staging-unproven" } },
+  ask_with_code: { ...ASK, held: { ...ASK.held, why: "launch", code: "staging-refused" } },
 };
 
 const name = process.argv[3];

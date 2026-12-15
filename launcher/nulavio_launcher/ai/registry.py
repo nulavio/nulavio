@@ -257,14 +257,27 @@ def grant(agent_id: str, capability: str, mode: str, *, minutes: int | None = No
 
 
 SESSION_SCOPES_KEPT = 64  # sites and places one capability keeps a session answer for; the oldest goes first
+# Sessions one capability keeps answers for (#705): those of bridges that were killed stay until the user changes that
+# capability or the level; past this many the one answered longest ago goes first (the session answering now is always
+# kept), and a session that still runs is then asked again.
+SESSION_ANSWERS_KEPT = 16
+
+
+def _answers(held: dict, capability: str) -> dict:
+    """The sessions' answers kept for one capability, by session (policy.session_answer). A record kept as before #705
+    (one session's answer in place of the sessions) is dropped: no session's answer is in it."""
+    entry = held.get(capability)
+    return {s: a for s, a in entry.items() if isinstance(a, dict)} if isinstance(entry, dict) else {}
 
 
 def grant_session(agent_id: str, capability: str, session_id: str, scope: tuple[str | None, str] = (None, ""),
                   cancel: threading.Event | None = None) -> bool:  # fmt: skip
     """The answer "allow until the agent disconnects": kept apart from the user's grants, never over them. It is for
     what the request showed, `scope` = (target, place): that site (or none) in that place, not the capability
-    everywhere (policy.effective_mode). False, with nothing kept, when `cancel` is set by the time the registry's lock
-    is held: the call that asked was cancelled, or its client went away (#646)."""
+    everywhere (policy.effective_mode). It is this session's: kept under the capability for `session_id` alone, so it
+    never replaces another session's answer for the same capability, and end_session takes it alone (#705). False,
+    with nothing kept, when `cancel` is set by the time the registry's lock is held: the call that asked was
+    cancelled, or its client went away (#646)."""
     if capability not in CAPABILITIES or capability == INTERNAL_CAPABILITY or not session_id:
         raise RegistryError("bad session grant")
     target, place = scope
@@ -278,23 +291,32 @@ def grant_session(agent_id: str, capability: str, session_id: str, scope: tuple[
         if agent is None:
             raise RegistryError(f"no agent {agent_id}")
         held = agent.setdefault("session_grants", {})
-        entry = held.get(capability)
-        scopes = list(entry.get("scopes") or []) if entry and entry.get("session") == session_id else []
+        answers = _answers(held, capability)
+        entry = answers.pop(session_id, None)
+        scopes = list(entry.get("scopes") or []) if entry else []
         scopes = [s for s in scopes if s != [target, place]] + [[target, place]]
-        held[capability] = {"session": session_id, "set": now().isoformat(timespec="seconds"),
-                            "scopes": scopes[-SESSION_SCOPES_KEPT:]}  # fmt: skip
+        others = sorted(answers.items(), key=lambda item: str(item[1].get("set")), reverse=True)  # newest first
+        held[capability] = {
+            **dict(others[: SESSION_ANSWERS_KEPT - 1]),
+            session_id: {"set": now().isoformat(timespec="seconds"), "scopes": scopes[-SESSION_SCOPES_KEPT:]},
+        }
         return True
 
     return _update(apply)
 
 
 def end_session(agent_id: str, session_id: str) -> None:
-    """The bridge session ended: its "allow until the agent disconnects" answers go with it."""
+    """The bridge session ended: its "allow until the agent disconnects" answers go with it, and only its own (#705)."""
 
     def apply(data):
         held = (data["agents"].get(agent_id) or {}).get("session_grants") or {}
-        for capability in [c for c, g in held.items() if g.get("session") == session_id]:
-            del held[capability]
+        for capability in list(held):
+            answers = _answers(held, capability)  # another session's stay; a record kept as before #705 goes
+            answers.pop(session_id, None)
+            if answers:
+                held[capability] = answers
+            else:
+                del held[capability]
 
     _update(apply)
 

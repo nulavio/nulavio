@@ -44,7 +44,6 @@ and says so, or fails where the run requires the network (NULAVIO_REQUIRE_NETWOR
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 import time
@@ -53,11 +52,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
+from first_start_record import active_at_first_answer, save, startup_error
 from trace_clock import ceil2, floor2, line_vs_toolbar, placed, said_active
 
 UBLOCK = "uBlock0@raymondhill.net"
 READY_WITHIN = 180  # seconds after the engine process started: a new tab is filtered by then
 READING = 20  # seconds a reading may take before it says nothing
+# Seconds uBlock Origin held a first start's requests at most in R91's runs: a control image came at 31.0 s. The page
+# given on the command line was requested before the hold (1.0-1.2 s, 9 of 9), but if it ever is held, the wait for it
+# covers the hold, as `navigate()` does for the other pages, so that the run records it instead of failing (#913).
+HELD = 35
 AFTER_READY = 5  # rounds of (a new tab, an image added to the early page) once the filter is ready
 
 ADDON = """
@@ -207,11 +211,23 @@ class FirstStartFilterWindowTest(unittest.TestCase):
         self.zero = time.monotonic() - since
         self.m.set_context("chrome")
         try:
-            self.record["ublock_at_first_answer"] = {"at": self.now(), **self.m.execute_async(FIRST_ANSWER, [UBLOCK])}
+            asked = self.now()
+            sample = self.m.execute_async(FIRST_ANSWER, [UBLOCK])
+            answered = self.now()
+            reading = sample if isinstance(sample, dict) else {"error": startup_error(sample)}
+            self.record["ublock_at_first_answer"] = {"at": asked, **reading}
+            # Already active then: that is when it was, not the first poll of `wait_for_the_filter`, which comes after
+            # the first page's reading (#913). Only the version is looked up there.
+            self.record["ublock_active_at"] = active_at_first_answer(sample, answered)
             self.toolbar_base = self.bracket(lambda: self.m.execute(TRACE_START, [UBLOCK]))
             self.record["ublock_trace_base"] = self.toolbar_base
         finally:
             self.m.set_context("content")
+        # A startup sample that failed leaves the run without uBlock Origin's state at the start: the case fails, and
+        # the cleanup keeps what it measured, with `complete` false (#913).
+        error = startup_error(sample)
+        if error is not None:
+            raise AssertionError(f"could not measure: uBlock Origin's state at Marionette's first answer: {error}")
 
     def bracket(self, call) -> list[float]:
         """Run a Marionette call whose script takes a browser clock's zero, and return when it ran on the test's clock:
@@ -297,16 +313,19 @@ class FirstStartFilterWindowTest(unittest.TestCase):
             state = self.addon()
             present = present or state is not None
             if state and state["active"]:
-                installed = self.now()
                 self.record["ublock_version"] = state["version"]
+                if installed is None:  # the time is when it was first seen active (#913)
+                    installed = self.now()
             self.record["ublock_active_at"] = installed
 
+        # Active at Marionette's first answer: its time is that answer's (`started`), and only the version is read here.
+        installed = self.record.get("ublock_active_at")
         while streak < 2 and before_the_deadline():
-            if installed is None:
+            if installed is None or "ublock_version" not in self.record:
                 look_at_the_addon()
             self.probe(probes)
             streak = streak + 1 if not probes[-1]["leaked"] else 0
-        if installed is None:
+        if installed is None or "ublock_version" not in self.record:
             look_at_the_addon()  # it may have appeared or become active during the last probe
         if installed is None:
             # Installed but never active is a broken activation, not a missing network: it fails everywhere.
@@ -342,7 +361,7 @@ class FirstStartFilterWindowTest(unittest.TestCase):
 
     def save(self) -> None:
         """Write the record once: from `finish`, or as a cleanup when the case stopped before it (a failure, a
-        skip), with `complete` false and what was measured until then."""
+        skip), with `complete` false and what was measured until then, or when the write in `finish` failed."""
         if self.saved:
             return
         case = self.record.get("case", "unknown")
@@ -352,8 +371,9 @@ class FirstStartFilterWindowTest(unittest.TestCase):
                 self.record["ublock_trace"] = self.toolbar_trace()
             except Exception as e:  # the record is kept whatever the browser can still say
                 self.record["ublock_trace"] = {"unreadable": str(e)}
-        self.saved = f"first-start-filter-{case}-{time.strftime('%Y%m%dT%H%M%S')}.json"
-        (self.artifacts / self.saved).write_text(json.dumps(self.record, indent=2) + "\n")
+        # Saved once written, not before: a write that fails in `finish` is tried again by the cleanup (#913). The name
+        # is taken exclusively and the file renamed into it once written (tests/lib/first_start_record.py).
+        self.saved = save(self.artifacts, case, time.strftime("%Y%m%dT%H%M%S"), self.record)
         if not self.record["complete"]:
             print(f"\nfirst-start-filter {case}: stopped before the end, partial record {self.saved}", file=sys.stderr)
 
@@ -448,7 +468,7 @@ class FirstStartFilterWindowTest(unittest.TestCase):
         n = self.fresh("s")
         self.m = self.session.start(self.server.url(f"/ads-fixture?n={n}"), first_run=True)
         self.started()
-        if not harness.wait_until(lambda: self.server.count(control(n)) >= 1, timeout=READING):
+        if not harness.wait_until(lambda: self.server.count(control(n)) >= 1, timeout=HELD + READING):
             raise AssertionError(f"could not measure: the address given at the start never loaded; {self.server.hits[-6:]}")
         self.early = self.find_tab(f"/ads-fixture?n={n}")
         self.record["first_page"] = self.read(n, asked=0.0)

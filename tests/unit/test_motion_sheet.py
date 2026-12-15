@@ -137,10 +137,12 @@ class SidebarMotionTest(unittest.TestCase):
     design-system tokens (--sidebar-motion-*, --sidebar-panel-*). Expand-on-hover reads a pref."""
 
     HORIZON = ROOT / "browser" / "branding" / "nulavio" / "content" / "theme" / "horizon.css"
+    VERTICAL_TAB = '#tabbrowser-tabs[orient="vertical"] .tabbrowser-tab'
 
     def test_horizon_puts_the_engine_transition_on_the_tokens(self):
         engine = ("--sidebar-motion-", "--sidebar-panel-", "--motion-")
-        found = {prop: (preludes, value) for preludes, prop, value in declarations(self.HORIZON) if prop.startswith(engine)}
+        every = [(preludes, prop, value) for preludes, prop, value in declarations(self.HORIZON) if prop.startswith(engine)]
+        found = {prop: (preludes, value) for preludes, prop, value in every if preludes[-1] != self.VERTICAL_TAB}
         self.assertEqual(
             {prop: value for prop, (_, value) in found.items()},
             {
@@ -159,6 +161,17 @@ class SidebarMotionTest(unittest.TestCase):
                 # Off with the rest of Horizon (nulavio.horizon.enabled), on the root element.
                 self.assertIn('@media -moz-pref("nulavio.horizon.enabled")', preludes)
                 self.assertEqual(preludes[-1], ":root")
+
+    def test_a_tab_closing_in_the_vertical_list_does_not_move(self):
+        # The motion map (#319): closing stays instant by decision. From Firefox 162 the engine shrinks a closing
+        # vertical tab over --sidebar-motion-duration-exit (tabs.css); Horizon sets it to 0s on the tab alone, so the
+        # launcher's exit (read on the root) keeps the collapse token. The only motion variable set off the root.
+        off_root = [(preludes, prop, value) for preludes, prop, value in declarations(self.HORIZON)
+                    if prop.startswith(("--sidebar-motion-", "--sidebar-panel-")) and preludes[-1] != ":root"]  # fmt: skip
+        self.assertEqual(len(off_root), 1, off_root)
+        preludes, prop, value = off_root[0]
+        self.assertEqual((preludes[-1], prop, value), (self.VERTICAL_TAB, "--sidebar-motion-duration-exit", "0s"))
+        self.assertIn('@media -moz-pref("nulavio.horizon.enabled")', preludes)
 
     def test_only_expand_on_hover_is_a_pref(self):
         text = (ROOT / "browser" / "branding" / "nulavio" / "pref" / "firefox-branding.js").read_text(encoding="utf-8")

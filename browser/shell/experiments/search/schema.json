@@ -3,7 +3,24 @@
     "namespace": "nulavioSearch",
     "description": "Nulavio search settings over the engine's Search Service (docs/adr/0002-nulavio-search.md). Built-in Shell only.",
     "functions": [
-      { "name": "state", "type": "function", "async": true, "parameters": [] }
+      { "name": "state", "type": "function", "async": true, "parameters": [] },
+      {
+        "name": "search",
+        "type": "function",
+        "async": true,
+        "description": "#934: the new tab's search, sent only while the default engine is still the one shown (its id and the host its searches go to).",
+        "parameters": [
+          {
+            "name": "shown",
+            "type": "object",
+            "properties": {
+              "id": { "type": "string", "maxLength": 256 },
+              "host": { "type": "string", "maxLength": 2048 },
+              "text": { "type": "string", "maxLength": 65536 }
+            }
+          }
+        ]
+      }
     ],
     "events": [
       { "name": "onChanged", "type": "function", "parameters": [] }

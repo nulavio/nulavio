@@ -43,22 +43,30 @@ export class PersonaliseError extends Error {
   }
 }
 
+async function readOptions() {
+  const text = await new Promise((resolve, reject) => {
+    lazy.NetUtil.asyncFetch({ uri: OPTIONS_URL, loadUsingSystemPrincipal: true }, (stream, status) => {
+      if (!Components.isSuccessCode(status)) {
+        reject(new PersonaliseError("options-missing"));
+        return;
+      }
+      resolve(lazy.NetUtil.readInputStreamToString(stream, stream.available(), { charset: "UTF-8" }));
+    });
+  });
+  const list = JSON.parse(text).options.filter(o => APPEARANCE.includes(o.id) || OTHER.includes(o.id));
+  return new Map(list.map(o => [o.id, Object.freeze(o)]));
+}
+
+// One read of the list for every caller, kept once it answered (a failed read is tried again by the next caller). Its
+// waiters run in the order they asked: subscribe() asks before a state() asked after it, so its pref observers are in
+// place before that state() reads a pref (#1378).
 let options = null;
 
-async function load() {
-  if (!options) {
-    const text = await new Promise((resolve, reject) => {
-      lazy.NetUtil.asyncFetch({ uri: OPTIONS_URL, loadUsingSystemPrincipal: true }, (stream, status) => {
-        if (!Components.isSuccessCode(status)) {
-          reject(new PersonaliseError("options-missing"));
-          return;
-        }
-        resolve(lazy.NetUtil.readInputStreamToString(stream, stream.available(), { charset: "UTF-8" }));
-      });
-    });
-    const list = JSON.parse(text).options.filter(o => APPEARANCE.includes(o.id) || OTHER.includes(o.id));
-    options = new Map(list.map(o => [o.id, Object.freeze(o)]));
-  }
+function load() {
+  options ??= readOptions().catch(e => {
+    options = null;
+    throw e;
+  });
   return options;
 }
 
@@ -158,7 +166,10 @@ export const NulavioPersonalise = {
     return this.state();
   },
 
-  /** Calls `listener` when an option's pref or the system's appearance changes. Returns unsubscribe. */
+  /** Calls `listener` when an option's pref or the system's appearance changes, and only then: subscribing calls
+      nothing by itself (#1378), so the Shell's persistent onChanged, subscribed again each time its event page is
+      suspended, does not wake the page each time. A subscriber reads state() for what is in effect now, after
+      subscribing (or in the same turn): a change from then on is announced. Returns unsubscribe. */
   subscribe(listener) {
     const changed = () => listener();
     let prefs = null;
@@ -187,7 +198,6 @@ export const NulavioPersonalise = {
       for (const pref of prefs) {
         Services.prefs.addObserver(pref, changed);
       }
-      changed(); // whatever changed before the observers were in place is read again
     }, console.error);
     return () => {
       gone = true;

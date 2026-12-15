@@ -143,7 +143,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         try:
             # Open only with a gocryptfs volume alone at P, by the mount table's type field, from one read of it
             # (#984): the engine is never started on another file system mounted there (SSHFS, say), alone or over the
-            # volume. A strict read, as the last look's: a mount table that cannot be read (ENOMEM) is not taken for a
+            # volume, nor on another encrypted folder's volume alone there (its source is not P.vault/cipher, #1438).
+            # A strict read, as the last look's: a mount table that cannot be read (ENOMEM) is not taken for a
             # locked profile, and a P that cannot be resolved (EACCES, ENOENT, a link loop) is not looked up as given
             # nor a traceback (#1050).
             gocryptfs, other = box.mount_kinds(strict=True)
@@ -222,9 +223,11 @@ def _run_temporary(args: argparse.Namespace, eng) -> int:
         temp.release()
 
 
-def _guard_allows(args: argparse.Namespace, prof) -> bool:
-    """Report the Guard's findings on the profile's prefs; False when a critical one refuses the start."""
-    findings = guard.audit(prof.path)
+def _guard_allows(args: argparse.Namespace, prof, findings: list[guard.Finding] | None = None) -> bool:
+    """Report the Guard's findings on the profile's prefs (`findings`, when the audit has run already); False when a
+    critical one refuses the start."""
+    if findings is None:
+        findings = guard.audit(prof.path)
     for finding in findings:
         if finding.severity != "info":
             _err(f"guard [{finding.severity}] {finding.pref}={finding.actual!r}: {finding.message}")
@@ -279,10 +282,12 @@ def _run(args: argparse.Namespace, eng, prof, supervise: bool = False, box=None)
     pid = prof.running_pid()
     if pid is not None:
         # An open profile is not prepared again: its files as they are now are audited before anything else.
-        if not _guard_allows(args, prof):
-            return 3
-        # It may have closed during the audit: then it is started afresh, prepared and audited below.
+        findings = guard.audit(prof.path)
+        # It may have closed during the audit: then it is started afresh, prepared and audited below, and this audit
+        # neither refuses nor is reported, a critical user.js line it found being one preparing may remove (#805).
         pid = prof.running_pid()
+        if pid is not None and not _guard_allows(args, prof, findings):
+            return 3
     command = engine_mod.build_command(eng, prof.path, url=args.url, private=args.private)
     confined = bool(getattr(args, "confined", False))
     if confined and pid is not None:

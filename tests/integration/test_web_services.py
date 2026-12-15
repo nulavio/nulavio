@@ -488,11 +488,7 @@ class WebServicesTest(unittest.TestCase):
     def private_window(self) -> list[str]:
         """A private window, Marionette switched to it; returns the handles before it."""
         handles = self.m.window_handles()
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        self.assertTrue(harness.wait_until(lambda: len(self.m.window_handles()) > len(handles), 10))
-        self.m.switch_to(next(h for h in self.m.window_handles() if h not in handles))
-        started = "return window.gBrowserInit?.delayedStartupFinished === true;"
-        self.assertTrue(harness.wait_until(lambda: self.m.chrome(started), 30), "the private window has not started")
+        harness.open_private_window(self.m)  # started and done loading its first page (#1364, #1418)
         return handles
 
     def test_04c_the_menus_arrangement_with_zero_one_and_two_services(self):

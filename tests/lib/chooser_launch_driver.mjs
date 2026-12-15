@@ -9,13 +9,25 @@
 //
 //     node tests/lib/chooser_launch_driver.mjs <chooser.mjs>
 
+import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { makeCmdlineStreamStandIns } from "./cmdline_stream_standin.mjs";
 
 // files: path -> "folder", "file" or "link" (a link to a folder), and "/proc/<pid>" for a process that is there.
 // targets: a link's path -> what it points to (the engine's lock, "<ip>:+<pid>"). onRead: run once, just after the
 // mount table is read. filler: how many bytes of other mounts come before the profile's in the mount table. at: the
 // file system types mounted at the profile's folder, in the table's order (the last one is the one seen there); null for
-// a gocryptfs volume while the profile's files read as unlocked, and nothing otherwise. twin: the types mounted at the
+// a gocryptfs volume while the profile's files read as unlocked, and nothing otherwise. A type alone is served from the
+// profile's own P.vault/cipher; [type, source] names its source (another encrypted folder's, #1455), and [type, source,
+// root] the folder of its file system it serves (a bind mount of one of the volume's folders, #1495; a null source is
+// the profile's own). Each row at P is mounted over the one before it, or, with peers, each on a mount of its own (a
+// folder above P bind-mounted over itself on a shared mount tree). above: a file system mounted over the profile's
+// parent folder, which hides P. reached: the id of the mount a handle on P is on, as /proc/self/fdinfo gives it (by
+// default the last row at P, or the parent's mount with none; "above" for the one over the parent folder; null for an
+// fdinfo with no mnt_id); noHandle: open(2) fails. layout: one of tests/lib/mount_layouts.json's layouts, whose
+// rows are the table's rows at P and whose `reached` is the handle's mount, as written there (#1513). realPaths: a path
+// -> where it leads with its links followed (nsIFile's normalize), for a profile whose parent folder is a link; the
+// mount table names the profile's folder there. twin: the types mounted at the
 // profile's path with its U+FFFD written as the byte 0xFF, which is not UTF-8 (another folder). unreadable: the mount
 // table's read fails. processes: pid -> what /proc says of it (see PROCESSES), read by the real NulavioEngineLock.
 const state = {
@@ -36,8 +48,17 @@ const state = {
   onRead: null,
   filler: 0,
   at: null,
+  realPaths: new Map(),
   twin: [],
   unreadable: false,
+  above: false,
+  peers: false,
+  reached: undefined,
+  noHandle: false,
+  layout: null,
+  handles: [],
+  fds: new Set(),
+  events: [],
   unlock: null,
   reopen: null,
   reopened: [],
@@ -222,6 +243,54 @@ const engineLock = await import(new URL("../modules/NulavioEngineLock.sys.mjs", 
 
 const modules = {
   "resource://builtin-addons/nulavio-shell/modules/NulavioEngineLock.sys.mjs": engineLock,
+  // readlink(2) from the C library through js-ctypes, as NulavioEngineLock declares it (#1448): /proc/<pid>/exe's
+  // text. A ssize_t comes back as a ctypes.Int64, which reads as a number through its text.
+  "resource://gre/modules/ctypes.sys.mjs": {
+    ctypes: {
+      default_abi: "default_abi",
+      int: "int",
+      ssize_t: "ssize_t",
+      size_t: "size_t",
+      char: { ptr: "char.ptr" },
+      open(name) {
+        if (name !== "a.out") {
+          throw new Error(`no stand-in for the library ${name}`);
+        }
+        return {
+          declare(symbol, ...types) {
+            // open(2) and close(2), as the chooser declares them (#1495): a handle on P, its path and flags kept, and
+            // every one let go again (fds: those still open).
+            if (symbol === "open" && types.join() === "default_abi,int,char.ptr,int,int") {
+              return (path, flags, mode) => {
+                state.events.push("open");
+                state.handles.push({ path, flags, mode });
+                if (state.noHandle) {
+                  return -1;
+                }
+                const fd = 100 + state.handles.length;
+                state.fds.add(fd);
+                return fd;
+              };
+            }
+            if (symbol === "close" && types.join() === "default_abi,int,int") {
+              return fd => {
+                state.events.push("close");
+                return state.fds.delete(fd) ? 0 : -1;
+              };
+            }
+            if (symbol !== "readlink" || types.join() !== "default_abi,ssize_t,char.ptr,char.ptr,size_t") {
+              throw new Error(`no stand-in for ${symbol}(${types})`);
+            }
+            return (path, buffer, size) => {
+              const text = new TextEncoder().encode(proc(path).held.exe);
+              new Uint8Array(buffer).set(text.subarray(0, size));
+              return { toString: () => String(Math.min(text.length, size)) };
+            };
+          },
+        };
+      },
+    },
+  },
   "resource://builtin-addons/nulavio-shell/modules/NulavioVault.sys.mjs": {
     helper: async request => {
       state.helper.push(request.op);
@@ -237,6 +306,22 @@ const modules = {
         return state.unlock();
       }
       throw Object.assign(new Error("not here"), { code: "helper-failed" });
+    },
+    // holdForStart (#1108), as the Vault's tools answer it: held while the volume is open (here, while the profile's
+    // files read as unlocked), "locked" once it is gone; holdFails: the refusal it throws, by its code ("hold-busy" for
+    // the helper's "busy", #1464); noTools: no tools there, "unheld". holds: how many were asked.
+    holdForStart: async () => {
+      state.holds += 1;
+      if (state.holdFails) {
+        throw Object.assign(new Error(state.holdFails), { code: state.holdFails });
+      }
+      if (state.noTools) {
+        return "unheld";
+      }
+      if (state.lock !== "unlocked") {
+        throw Object.assign(new Error("the profile is locked"), { code: "locked" });
+      }
+      return "held";
     },
   },
   "resource://builtin-addons/nulavio-shell/modules/NulavioVaultState.sys.mjs": {
@@ -318,27 +403,75 @@ async function procFile(path, maxBytes) {
   }
   return new TextEncoder().encode(text).slice(0, maxBytes ?? 0);
 }
+// The root file system, a local one: the engine's lock reader looks at another profile's folder there (#1086).
+const ROOT_MOUNT = "22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n";
+const ABOVE = 80; // the id of a file system mounted over the profile's parent folder (above)
+/** The file system types mounted at the profile's folder (state.at), a gocryptfs volume while it reads as unlocked. */
+const mountsAtP = () => state.at ?? (state.lock === "unlocked" ? ["fuse.gocryptfs"] : []);
+/** The id of the mount a handle on P is on (state.reached), as a lookup of P reaches it, or null when not given. */
+function reachedMount() {
+  if (state.layout) {
+    return state.layout.reached;
+  }
+  if (state.reached !== undefined) {
+    return state.reached === "above" ? String(ABOVE) : state.reached;
+  }
+  if (state.above) {
+    return String(ABOVE);
+  }
+  const at = mountsAtP();
+  return String(at.length ? 36 + at.length - 1 : 22);
+}
 globalThis.IOUtils = {
   exists: async path => state.files.has(path),
   // The mount table, as bytes: a volume at the profile's folder while its state is "unlocked", after `filler` bytes of
   // other mounts; /proc/uptime, /proc/<pid>/stat and /proc/<pid>/cmdline otherwise (procFile). /proc's files stat as
   // empty, as in the engine: read without maxBytes, nothing comes back (#1080); with it, up to that many bytes.
   read: async (path, { maxBytes } = {}) => {
+    const fd = /^\/proc\/self\/fdinfo\/(\d+)$/.exec(path)?.[1];
+    if (fd) {
+      // The mount a handle on P is on (#1495), as the kernel writes a handle's fdinfo.
+      state.events.push("fdinfo");
+      if (!state.fds.has(Number(fd))) {
+        throw new Error(`no such file: ${path}`);
+      }
+      const reached = reachedMount();
+      const text = `pos:\t0\nflags:\t012000000\n${reached === null ? "" : `mnt_id:\t${reached}\n`}ino:\t2\n`;
+      return new TextEncoder().encode(text).slice(0, maxBytes ?? 0);
+    }
     if (path !== "/proc/self/mountinfo") {
       return procFile(path, maxBytes);
     }
+    state.events.push("table");
     state.tables += 1;
     if (state.unreadable) {
       throw new Error("Could not open the file at /proc/self/mountinfo"); // as the engine's rejection, with no flag
     }
     const line = "37 25 0:41 / /mnt/other rw - tmpfs tmpfs rw\n";
     const other = line.repeat(Math.ceil(state.filler / line.length));
-    const at = state.at ?? (state.lock === "unlocked" ? ["fuse.gocryptfs"] : []);
-    // The mount point escaped as the kernel writes it (show_path: a space, tab, newline or backslash as \ooo).
-    const point = profile.path.replace(/[ \t\n\\]/g, c => `\\${c.charCodeAt(0).toString(8).padStart(3, "0")}`);
-    const rows = (kinds, from) => kinds.map((kind, i) => `${from + i} ${i ? from - 1 + i : 25} 0:${from + 4 + i} / ${point} rw - ${kind} /x rw\n`);
+    const at = mountsAtP();
+    // The mount point and the source escaped as the kernel writes them (show_path, mangle: a space, tab, newline or
+    // backslash as \ooo). The mount point is the profile's folder with its links followed, as the kernel has it.
+    const escape = name => name.replace(/[ \t\n\\]/g, c => `\\${c.charCodeAt(0).toString(8).padStart(3, "0")}`);
+    const point = escape(state.realPaths.get(profile.path) ?? profile.path);
+    // A gocryptfs volume is served from the profile's own P.vault/cipher unless the case names another source.
+    const served = kind => (Array.isArray(kind) ? kind : [kind, kind === "fuse.gocryptfs" ? `${profile.path}.vault/cipher` : "/x"]);
+    const own = `${profile.path}.vault/cipher`;
+    const parent = (from, i) => (state.peers ? 25 + i : i ? from - 1 + i : 25);
+    const rows = (kinds, from) =>
+      kinds
+        .map(served)
+        .map(([kind, source, root = "/"], i) => `${from + i} ${parent(from, i)} 0:${from + 4 + i} ${root} ${point} rw - ${kind} ${escape(source ?? own)} rw\n`);
     const twin = rows(state.twin, 60).flatMap(row => row.split("\uFFFD").flatMap((part, i) => [...(i ? [0xff] : []), ...new TextEncoder().encode(part)]));
-    const head = new TextEncoder().encode(other + rows(at, 36).join(""));
+    // A file system mounted over the profile's parent folder after the volume: its row comes last.
+    const cover = state.above ? `${ABOVE} 22 0:90 / ${escape(PathUtils.parent(state.realPaths.get(profile.path) ?? profile.path))} rw - tmpfs tmpfs rw\n` : "";
+    // A layout of tests/lib/mount_layouts.json: its rows at P as they are written there, in place of `at` (#1513).
+    const source = row => (row.source === "own" ? own : LAYOUTS.other_source);
+    const laid = (state.layout?.rows ?? []).map(
+      row => `${row.mount} ${row.parent} 0:${row.mount} ${row.root} ${point} rw - ${row.type} ${escape(source(row))} rw\n`
+    );
+    const atP = state.layout ? laid.join("") : rows(at, 36).join("");
+    const head = new TextEncoder().encode(ROOT_MOUNT + other + atP + cover);
     const table = new Uint8Array(head.length + twin.length);
     table.set(head);
     table.set(twin, head.length);
@@ -363,15 +496,52 @@ function replaceAfter(path, what) {
     state.lockAges.set(path, replace.age);
   }
 }
-globalThis.Ci = { nsIFile: {} };
-globalThis.Cr = { NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
+const mainThread = { name: "main" };
+globalThis.Services = { tm: { currentThread: mainThread } };
+const cmdlineStreams = makeCmdlineStreamStandIns({
+  mainThread,
+  readBytes: path => {
+    const { held } = proc(path);
+    if (held.reaped) {
+      state.files.delete("/proc/4242");
+      state.processes.delete(4242);
+      throw new Error(`no such file: ${path}`);
+    }
+    if (held.cmdline) {
+      return held.cmdline;
+    }
+    return new TextEncoder().encode(held.argv.map(arg => `${arg}\0`).join(""));
+  },
+});
+globalThis.Ci = { nsIFile: {}, nsIDialogParamBlock: class {}, ...cmdlineStreams.ci };
+// A name over 255 bytes (NAME_MAX), which lstat refuses (ENAMETOOLONG) before it looks for it, as access(F_OK) does
+// (#1448).
+const tooLong = path => new TextEncoder().encode(path.split("/").pop()).length > 255;
+globalThis.Cr = { NS_ERROR_FILE_NAME_TOO_LONG: 0x80520011, NS_ERROR_FILE_NOT_FOUND: 0x80520012, ...cmdlineStreams.cr };
 globalThis.Cc = {
+  ...cmdlineStreams.cc,
+  "@mozilla.org/timer;1": {
+    createInstance: () => ({
+      id: null,
+      initWithCallback(cb, ms) {
+        this.id = setTimeout(typeof cb === "function" ? cb : () => cb.notify(this), ms);
+      },
+      cancel() {
+        if (this.id !== null) {
+          clearTimeout(this.id);
+          this.id = null;
+        }
+      },
+    }),
+  },
   "@mozilla.org/file/local;1": {
     createInstance: () => ({
       initWithPath(path) {
         this.path = path;
       },
-      normalize() {},
+      normalize() {
+        this.path = state.realPaths.get(this.path) ?? this.path;
+      },
       // As the engine's nsLocalFileUnix: exists() is access(F_OK), which follows a link (one that leads nowhere is
       // not found); isSymlink() is lstat, which reads the link itself and throws when nothing is there.
       // "unreadable": an entry whose look-up fails otherwise (EIO, a FUSE mount whose daemon is gone), access(F_OK) and
@@ -380,6 +550,9 @@ globalThis.Cc = {
         return state.files.has(this.path) && !["dangling", "unreadable"].includes(state.files.get(this.path));
       },
       isSymlink() {
+        if (tooLong(this.path)) {
+          throw Object.assign(new Error("NS_ERROR_FILE_NAME_TOO_LONG"), { result: 0x80520011 });
+        }
         if (!state.files.has(this.path)) {
           throw Object.assign(new Error("NS_ERROR_FILE_NOT_FOUND"), { result: 0x80520012 });
         }
@@ -434,13 +607,22 @@ const profile = {
 const staging = () => `${profile.path}.plaintext-migrating`;
 
 /** The cards of a group whose one profile is this one (lockStates), and what the chooser says of its checkbox. */
-async function cards({ lock = "plain", filler = 0, at = null, unreadable = false } = {}) {
+async function cards({ lock = "plain", filler = 0, at = null, unreadable = false, layout = null } = {}) {
   Object.assign(state, { driven: false, lock, reads: 0, tables: 0, helper: [], dialogs: [], formatted: [], logged: [], settle: null, onRead: null, filler, at, twin: [], unreadable });
+  Object.assign(state, { above: false, peers: false, reached: undefined, noHandle: false, layout, handles: [], fds: new Set(), events: [] });
+  state.realPaths = new Map();
   profile.path = PATH;
   state.files = new Map();
   state.targets = new Map();
   const states = await lockStates([profile]);
-  return { states: Object.fromEntries(states), mustChoose: mustChoose([profile], states), reads: state.reads, tables: state.tables, logged: state.logged };
+  return {
+    states: Object.fromEntries(states),
+    mustChoose: mustChoose([profile], states),
+    reads: state.reads,
+    tables: state.tables,
+    logged: state.logged,
+    leaked: state.fds.size,
+  };
 }
 
 // What can hold the PID the profile's lock names (#1052). age: how long ago it started, in ms (the lock was made
@@ -452,6 +634,14 @@ const later = LOCK_AGE - 60e3;
 const INSTALLED = "/opt/my -contentproc build/nulavio-bin";
 const REMOVED = "/opt/old -contentproc build/nulavio-bin"; // an engine's executable that an update removed
 const TITLE = `${ENGINE} -contentproc -isForBrowser -prefsHandle 0:27103 -parentBuildID 20261127145149 4000 tab`;
+// #1448 review: a whole title, as the engine gives it. From the executable's name to the next "/" (in -greomni's value)
+// it is one entry of 268 bytes, too long to be a file's name.
+const WHOLE_TITLE = [
+  `${ENGINE} -contentproc -isForBrowser -prefsHandle 0:27109 -prefMapHandle 1:301886 -jsInitHandle 2:161360`,
+  "-parentBuildID 20261127145149 -sandboxReporter 3 -chrootClient 4 -ipcHandle 5",
+  "-initialChannelId {cba1cac4-5f0e-4d1b-9a43-2c7e8b6d1f20} -parentPid 14362 -greomni /usr/lib64/nulavio/omni.ja",
+  "-appomni /usr/lib64/nulavio/browser/omni.ja -appDir /usr/lib64/nulavio/browser 2 tab",
+].join(" ");
 const PERSONAL_LOSSY = "/profiles/personal\uFFFD";
 const RENAMED = "/opt/custom/mybrowser"; // an engine built or installed under another executable name
 const BIDI_PATH = "/home/me/data\u202eatad/other"; // a right-to-left override in the parent folder (#1164)
@@ -465,6 +655,20 @@ const PRINTABLE_PATH = "/home/me/caf\u00e9 \u{1f600} \u05d0/other";
 // written as its own value, not as the launcher's \xNN for a PEP 383 byte.
 const SURROGATE_PATH = "/home/me/a\ud800b\udc80c\udfff\udbffd/other";
 const LINK_TO_PATH = "/home/me/work-profile"; // a link to the profile's folder
+// #1455: a gocryptfs volume of another encrypted folder, its source as the mount table has it.
+const FOREIGN_VOLUME = ["fuse.gocryptfs", "/home/me/Private.vault/cipher"];
+// #1495: a bind mount of one of the profile's own volume's folders: its type and source, the folder as its root.
+const FOLDER_BIND = ["fuse.gocryptfs", null, "/Default"];
+// #1513: the mount table layouts at P that the launcher's own_volume_refusal() is checked against too.
+const LAYOUTS = JSON.parse(readFileSync(new URL("./mount_layouts.json", import.meta.url), "utf8"));
+// A profile under a parent folder that is a link (/home/me/profiles -> /data/profiles).
+const LINKED_PARENT = {
+  path: "/home/me/profiles/other",
+  realPaths: [
+    ["/home/me/profiles", "/data/profiles"],
+    ["/home/me/profiles/other", "/data/profiles/other"],
+  ],
+};
 const PROCESSES_OTHER = () => ({
   comm: "nulavio-bin",
   state: "S",
@@ -520,6 +724,7 @@ const PROCESSES = {
   // executable's path, forked with no exec since (flags: PF_FORKNOEXEC): a browser's child. The same string that is a
   // file: an engine run by that path, kept.
   fork_child: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [TITLE], flags: 0x40 },
+  fork_child_whole_title: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [WHOLE_TITLE], flags: 0x40 },
   title_file: { comm: "nulavio-bin", state: "S", threads: 60, age: later, exe: ENGINE, argv: [TITLE], flags: 0x40 },
   // #1074 round 3. The same string, no file now (an engine run with no argument by a file of that name, removed
   // since), from a process that ran exec: an engine, kept.
@@ -571,7 +776,7 @@ const PROCESSES = {
 /** One launch from the chooser, in the given conditions. */
 // engine: "running" when an engine has the profile open (its lock names a process that is there), "gone" when the
 // lock was left by a crash (it names a process that is not), or another name of PROCESSES for what holds that PID.
-// path: the profile's folder, when not the usual one; twin and unreadable as in `state`.
+// path: the profile's folder, when not the usual one; realPaths, twin and unreadable as in `state` (realPaths as entries).
 async function launch({
   driven = false,
   lock = "plain",
@@ -584,19 +789,30 @@ async function launch({
   filler = 0,
   at = null,
   path = PATH,
+  realPaths = [],
   twin = [],
   unreadable = false,
   unlock = null,
   reopen = null,
+  startup = false,
+  holdFails = null,
+  noTools = false,
+  above = false,
+  peers = false,
+  reached = undefined,
+  noHandle = false,
 } = {}) {
   Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], described: [], formatted: [], logged: [], settle, onRead, lockTimeFails, filler, at, twin, unreadable });
-  Object.assign(state, { unlock, reopen, reopened: [], tables: 0, beneath: [], leftOpen: [] });
+  Object.assign(state, { unlock, reopen, reopened: [], tables: 0, beneath: [], leftOpen: [], holds: 0, holdFails, noTools });
+  Object.assign(state, { realPaths: new Map(realPaths) });
+  Object.assign(state, { above, peers, reached, noHandle, layout: null, handles: [], fds: new Set(), events: [] });
   profile.path = path;
   state.files = new Map(staged ? [[staging(), staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
   state.processes = new Map();
   state.lockAges = new Map();
   state.replaced = new Map();
+  state.files.set("/profiles", "folder");
   state.files.set("/profiles/personal", "folder"); // another profile's folder
   state.files.set(PERSONAL_LOSSY, "folder"); // and one whose name ends in U+FFFD
   state.files.set("/opt/tools/firefox (deleted)", "file");
@@ -624,14 +840,25 @@ async function launch({
           state.replaced.set(`${holds}/lock`, { after: "time", target: replacedOnTime, age: LOCK_AGE + 60e3 });
         }
       }
+      // The engine program's folders (#1448: a fork server's child's title is looked up one entry at a time), and
+      // a file named as its title.
+      for (const folder of ["/usr", "/usr/lib64", "/usr/lib64/nulavio"]) {
+        state.files.set(folder, "folder");
+      }
       if (engine === "title_file") {
         state.files.set(TITLE, "file");
       }
     }
   }
-  const answer = await beforeLaunch(makeDocument(), profile);
+  const document = makeDocument();
+  if (startup) {
+    // The chooser a plain start shows: the engine's startup dialog, given its return block (#1108).
+    document.defaultView = { arguments: [new Ci.nsIDialogParamBlock()] };
+  }
+  const answer = await beforeLaunch(document, profile);
   return {
     answer,
+    holds: state.holds,
     reads: state.reads,
     helper: state.helper,
     dialogs: state.dialogs,
@@ -643,6 +870,9 @@ async function launch({
     leftOpen: state.leftOpen,
     reopened: state.reopened,
     tables: state.tables,
+    handles: state.handles,
+    leaked: state.fds.size,
+    events: state.events,
   };
 }
 
@@ -692,6 +922,11 @@ const profileFolderRefused = () => {
 const unproven = () => {
   throw Object.assign(new Error("a folder without a matching completion record"), { code: "staging-unproven" });
 };
+// Refused because a file system is mounted at a folder inside the staged folder (#991): the helper's "storage-failed",
+// which NulavioVault's helper says as "staging-mounted-inside" from what the helper says beside it (#1493).
+const mountedInside = () => {
+  throw Object.assign(new Error("a folder with a file system mounted inside it"), { code: "staging-mounted-inside" });
+};
 
 // An unlock that settled a recovery code replacement left unfinished (#187): the step shows its note, and its "Open"
 // reads the lock state again. The volume is mounted now, so the profile's files read as unlocked.
@@ -715,24 +950,30 @@ const cases = {
   locked_staging_refused: () => launch({ lock: "locked", settle: notAProtections }),
   locked_staging_unproven: () => launch({ lock: "locked", settle: unproven }),
   locked_profile_folder_refused: () => launch({ lock: "locked", settle: profileFolderRefused }),
+  locked_staging_mounted_inside: () => launch({ lock: "locked", settle: mountedInside }),
   // ...and its unlock step's `unlock`, refused so while the step is up: the notice replaces the step.
   unlock_staging_refused: () => launch({ lock: "locked", unlock: notAProtections }),
   unlock_staging_unproven: () => launch({ lock: "locked", unlock: unproven }),
   unlock_profile_folder_refused: () => launch({ lock: "locked", unlock: profileFolderRefused }),
+  unlock_staging_mounted_inside: () => launch({ lock: "locked", unlock: mountedInside }),
   // Any other refusal of the unlock stays in the step, under its field, as before.
   unlock_refused_otherwise: () => launch({ lock: "locked", unlock: refused }),
   // #1099: the note's "Open" after an unlock that settled a recovery code replacement. Still unlocked: opened. Locked
-  // again meanwhile (the auto-lock): the step is offered again. A lock state that cannot be read (a mount table that
-  // cannot be read, fills its bound, or has another file system at the folder): an error, never the step again.
+  // again meanwhile (the auto-lock): the step is offered again, with the note after its words (#1398). A lock state
+  // that cannot be read (a mount table that cannot be read, fills its bound, or has another file system at the
+  // folder): an error, never the step again.
   note_open: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => {} }),
   note_locked_again: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.lock = "locked") }),
+  // ...and with its "not recorded" part too, the step to record the change (#1398).
+  note_undone_unrecorded_locked_again: () => launch({ lock: "locked", unlock: settled("undone", true), reopen: () => (state.lock = "locked") }),
   note_table_unreadable: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.unreadable = true) }),
   note_table_past_bound: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.filler = 4 * 1024 * 1024) }),
   note_foreign: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.at = ["fuse.sshfs"]) }),
+  note_foreign_volume: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.at = [FOREIGN_VOLUME]) }),
   // Its files read as plain by then (the protection removed meanwhile): not locked either, so no step to unlock it again.
   note_plain: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.lock = "plain") }),
-  // The note stays after that error, with what it says of the replacement and of its record (#1099 review): the
-  // replacement was settled all the same.
+  // The note stays after that error, with what it says of the replacement and of its record (#1099 review): what
+  // it says of the replacement still holds.
   note_undone_unrecorded_unread: () => launch({ lock: "locked", unlock: settled("undone", true), reopen: () => (state.unreadable = true) }),
   // #1107: `status` says another file system is at the folder of a profile whose files read as locked: refused before
   // any secret is asked, alone at P or over the volume.
@@ -745,6 +986,25 @@ const cases = {
   agent_plain: () => launch({ driven: true }),
   agent_locked: () => launch({ driven: true, lock: "locked" }),
   unlocked: () => launch({ lock: "unlocked" }),
+  // #1108: the chooser a plain start shows, where the engine starts the profile chosen itself. An unlocked profile is
+  // held by the Vault's tools before it answers; one the auto-lock watcher unmounts just after the chooser's look (its
+  // read of the mount table) is asked for as a locked one, and held once unlocked here; a hold refused says why; without
+  // the tools it starts unheld; a profile unlocked here and gone again by its hold is said to have locked again.
+  startup_unlocked: () => launch({ lock: "unlocked", startup: true }),
+  startup_unlocked_unmounted: () => launch({ lock: "unlocked", startup: true, onRead: () => (state.lock = "locked") }),
+  startup_unlocked_unmounted_unlocked_again: () =>
+    launch({ lock: "unlocked", startup: true, onRead: () => (state.lock = "locked"), unlock: () => ((state.lock = "unlocked"), {}) }),
+  startup_unlocked_busy: () => launch({ lock: "unlocked", startup: true, holdFails: "hold-busy" }),
+  // #1464: the tools are there (without them the profile starts unheld) and did not answer: not the "missing" words.
+  startup_unlocked_helper_failed: () => launch({ lock: "unlocked", startup: true, holdFails: "helper-failed" }),
+  startup_unlocked_failed: () => launch({ lock: "unlocked", startup: true, holdFails: "storage-failed" }),
+  // #1532: the hold met a file system mounted inside the staged folder, which NulavioVault's helper says as
+  // "staging-mounted-inside" from what the helper says beside "storage-failed".
+  startup_unlocked_mounted_inside: () => launch({ lock: "unlocked", startup: true, holdFails: "staging-mounted-inside" }),
+  startup_unlocked_no_tools: () => launch({ lock: "unlocked", startup: true, noTools: true }),
+  startup_plain: () => launch({ startup: true }),
+  startup_locked_unlocked: () => launch({ lock: "locked", startup: true, unlock: () => ((state.lock = "unlocked"), {}) }),
+  startup_locked_unlocked_gone_again: () => launch({ lock: "locked", startup: true, unlock: () => ({}) }),
   // A busy mount table (#1080): read up to its bound, the profile's volume is found; past it, the state is not known.
   unlocked_busy_table: () => launch({ lock: "unlocked", filler: 1024 * 1024 }),
   unlocked_table_past_bound: () => launch({ lock: "unlocked", filler: 4 * 1024 * 1024 }),
@@ -753,9 +1013,40 @@ const cases = {
   unlocked_foreign: () => launch({ lock: "unlocked", at: ["fuse.sshfs"] }),
   unlocked_foreign_over_volume: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", "fuse.sshfs"] }),
   unlocked_foreign_under_volume: () => launch({ lock: "unlocked", at: ["fuse.sshfs", "fuse.gocryptfs"] }),
-  // Two gocryptfs volumes at the folder, one over the other: open, as the launcher's mount_kinds and `status` have it
-  // (#1096 review, round 3). Only the helper's undo of an interrupted protection asks for one volume alone.
-  unlocked_two_volumes: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", "fuse.gocryptfs"] }),
+  // #1495: the profile's own volume bind-mounted over itself at its folder (two rows of the whole volume, one over
+  // the other): covered, as the launcher reads it since #992, so not the open profile: not started, not handed to the
+  // helper. So too a bind mount of one of the volume's folders, alone at P or over the volume, and the volume whose
+  // row is at P while a file system mounted over the profile's parent folder hides it (a lookup of P reaches that).
+  unlocked_volume_over_itself: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", "fuse.gocryptfs"] }),
+  unlocked_folder_bind: () => launch({ lock: "unlocked", at: [FOLDER_BIND] }),
+  unlocked_folder_bind_over_volume: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", FOLDER_BIND] }),
+  unlocked_hidden_above: () => launch({ lock: "unlocked", above: true }),
+  cards_volume_over_itself: () => cards({ lock: "unlocked", at: ["fuse.gocryptfs", "fuse.gocryptfs"] }),
+  // A handle on P that reached a row there that another row covers (covered after the handle was taken), one whose
+  // mount cannot be read (no mnt_id) and one that cannot be taken: none is the volume.
+  unlocked_reached_covered: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", "fuse.gocryptfs"], reached: "36" }),
+  unlocked_reach_unread: () => launch({ lock: "unlocked", reached: null }),
+  unlocked_no_handle: () => launch({ lock: "unlocked", noHandle: true }),
+  // Two peers of the volume at P, each on a mount of its own (a folder above P bind-mounted over itself on a shared
+  // mount tree): neither is under the other, and the one a lookup of P reaches is open, even when it is not the
+  // table's last row, as the launcher's _reached_row() reads it.
+  unlocked_volume_peers: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", "fuse.gocryptfs"], peers: true, reached: "36" }),
+  // #1455: a volume of another encrypted folder at the profile's folder, with a copy of the volume's record in it: alone,
+  // over the profile's own volume (seen there) or under it (the profile's own seen there). As the launcher's
+  // own_volume_refusal (#801) and mount_kinds (#1438): only the volume seen at P, served from P.vault/cipher, is open.
+  unlocked_foreign_volume: () => launch({ lock: "unlocked", at: [FOREIGN_VOLUME] }),
+  unlocked_foreign_volume_over_own: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", FOREIGN_VOLUME] }),
+  unlocked_foreign_volume_under_own: () => launch({ lock: "unlocked", at: [FOREIGN_VOLUME, "fuse.gocryptfs"] }),
+  // Another profile's, beside it: a name that only starts as this one's P.vault/cipher.
+  unlocked_sibling_volume: () => launch({ lock: "unlocked", at: [["fuse.gocryptfs", `${PATH}2.vault/cipher`]] }),
+  cards_foreign_volume: () => cards({ lock: "unlocked", at: [FOREIGN_VOLUME] }),
+  // The profile's own volume named through a link in its parent folder, as given or resolved (gocryptfs keeps the
+  // path it was given): open either way. Another folder's volume there is not, whichever name it has.
+  unlocked_linked_parent_as_given: () => launch({ lock: "unlocked", ...LINKED_PARENT }),
+  unlocked_linked_parent_resolved: () => launch({ lock: "unlocked", ...LINKED_PARENT, at: [["fuse.gocryptfs", "/data/profiles/other.vault/cipher"]] }),
+  unlocked_linked_parent_foreign: () => launch({ lock: "unlocked", ...LINKED_PARENT, at: [["fuse.gocryptfs", "/data/profiles/other2.vault/cipher"]] }),
+  // A source whose name has a space, escaped in the table (\040): read back before it is compared.
+  unlocked_spaced_foreign_volume: () => launch({ lock: "unlocked", path: "/profiles/my other", at: [["fuse.gocryptfs", "/profiles/my other2.vault/cipher"]] }),
   // A folder whose name has a space: the mount table escapes it (\040), and the chooser reads it back (round 3).
   unlocked_spaced: () => launch({ lock: "unlocked", path: "/profiles/my other" }),
   staged_spaced_refused: () => launch({ staged: true, settle: refused, path: "/profiles/my other" }),
@@ -799,6 +1090,8 @@ const cases = {
   // A folder there beside a profile folder that is a file, a link or another user's (#1192): said with both paths.
   staged_folder_profile_folder_refused: () => launch({ staged: true, settle: profileFolderRefused }),
   staged_folder_profile_folder_refused_bidi: () => launch({ staged: true, settle: profileFolderRefused, path: BIDI_PATH }),
+  // A folder there with a file system mounted inside it (#991, #1493): named, with nothing to move, the mount included.
+  staged_folder_mounted_inside: () => launch({ staged: true, settle: mountedInside }),
   // #1164: a right-to-left override in the profile's parent folder (NULAVIO_HOME, XDG_DATA_HOME), for both notices.
   staged_file_bidi: () => launch({ staged: "file", path: BIDI_PATH }),
   staged_folder_unproven_bidi: () => launch({ staged: true, settle: unproven, path: BIDI_PATH }),
@@ -844,6 +1137,7 @@ const cases = {
   staged_plain_reaped: () => launch({ staged: true, settle: undone, engine: "reaped" }),
   // #1074 round 2.
   staged_plain_fork_child: () => launch({ staged: true, settle: undone, engine: "fork_child" }),
+  staged_plain_fork_child_whole_title: () => launch({ staged: true, settle: undone, engine: "fork_child_whole_title" }),
   staged_plain_title_file: () => launch({ staged: true, settle: undone, engine: "title_file" }),
   staged_plain_title_exec: () => launch({ staged: true, settle: undone, engine: "title_exec" }),
   staged_plain_relative_title: () => launch({ staged: true, settle: undone, engine: "relative_title" }),
@@ -874,6 +1168,20 @@ try {
   for (const [name, run] of Object.entries(cases)) {
     results[name] = await run();
   }
+  // Each layout of tests/lib/mount_layouts.json, as the cards read it for a profile whose files read as unlocked: its
+  // state is from mounted() (open, false, or an error), kept apart from the cases (#1513).
+  results.layouts = {};
+  // reason: what mounted() threw, which the chooser logs as the cause of its own error.
+  const logError = console.error;
+  for (const layout of LAYOUTS.layouts) {
+    let reason = null;
+    console.error = (...args) => {
+      reason = args.find(arg => arg?.cause)?.cause.message ?? reason;
+      logError(...args);
+    };
+    results.layouts[layout.name] = { ...(await cards({ lock: "unlocked", layout })), reason };
+  }
+  console.error = logError;
 } finally {
   Date.now = wallClock;
 }

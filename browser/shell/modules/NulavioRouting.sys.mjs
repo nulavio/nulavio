@@ -51,6 +51,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
   NulavioAgentNetwork: "resource://builtin-addons/nulavio-shell/modules/NulavioAgentNetwork.sys.mjs",
   NulavioProfiles: "resource://builtin-addons/nulavio-shell/modules/NulavioProfiles.sys.mjs",
+  holdForStart: "resource://builtin-addons/nulavio-shell/modules/NulavioVault.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
   profileLockState: "resource://builtin-addons/nulavio-shell/modules/NulavioVaultState.sys.mjs",
   SelectableProfileService: "resource:///modules/profiles/SelectableProfileService.sys.mjs",
@@ -63,9 +64,14 @@ const GESTURE_PREF = "dom.user_activation.transient.timeout";
 const REFUSED_BAR = "nulavio-open-in-refused";
 const REFUSAL_WAIT_MS = 5000; // how long a link menu refusal waits for its tab's new window to adopt it (#1167)
 // What NulavioProfiles.settledForLaunch refuses a launch for, failed with as it is (#1186): an interrupted protection
-// it cannot settle now, or an entry at the staging path refused for what it is, whose words say what to do. Anything
-// else it might answer is "migrating", never "locked", which would offer the unlock page for a refused profile.
-const SETTLE_REFUSALS = new Set(["migrating", "staging-refused", "staging-unproven", "profile-folder-refused"]);
+// it cannot settle now, or an entry at the staging path refused for what it is (a folder there with a file system
+// mounted inside it too, "staging-mounted-inside", #1493), whose words say what to do. Anything else it might answer
+// is "migrating", never "locked", which would offer the unlock page for a refused profile.
+const SETTLE_REFUSALS = new Set(["migrating", "staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside"]);
+// The refusals a rule's held link keeps for its blocked page to say (#1389): an entry refused at the staging path, which
+// waits for the person, and whose words say what to do. Not "migrating", which may clear by itself ("could not be
+// opened" and "Try again" say enough), nor anything else; hold() drops any other code.
+const HELD_REFUSALS = new Set(["staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside"]);
 
 function fail(code, message) {
   throw new RoutingError(code, message);
@@ -424,9 +430,9 @@ class NulavioRoutingClass {
    * with held(); no link, rule or profile it offers comes from its own address, which any
    * installed extension can open with parameters of its choosing. Kept in memory for this run of
    * the browser, the newest HELD_MAX links, and apart from them the newest HELD_MAX unlock pages
-   * bound to a profile with no link (bindingOnly).
+   * bound to a profile with no link (bindingOnly). `code`: why profile `p` was refused, one of HELD_REFUSALS, or none.
    */
-  hold(page, { u, r = null, p = null, path = null, why = null, by = null, src = null }) {
+  hold(page, { u, r = null, p = null, path = null, why = null, by = null, src = null, code = null }) {
     if (!HELD_PAGES.has(page)) {
       fail("bad-request");
     }
@@ -449,6 +455,7 @@ class NulavioRoutingClass {
         why: text(why),
         by: text(by),
         src: text(src),
+        code: HELD_REFUSALS.has(code) ? code : null,
       })
     );
     const kind = bindingOnly(this.#held.get(id));
@@ -595,10 +602,7 @@ class NulavioRoutingClass {
     }
     const locked = (await lazy.profileLockState(profile.path)) === "locked";
     // The last wait before the caller sends, starts or opens the unlock page: the profile is still the one resolved.
-    const now = await lazy.SelectableProfileService.getProfile(profile.id).catch(() => null);
-    if (now?.path !== profile.path) {
-      fail("invalid-profile");
-    }
+    await this.#stillThere(profile);
     if (locked) {
       if (settled === "reuse") {
         fail("migrating");
@@ -609,13 +613,30 @@ class NulavioRoutingClass {
   }
 
   /**
+   * Fails with "invalid-profile" when the profile was deleted, or its id now names a profile at another directory, or
+   * the group's list cannot be read: read after the last wait before anything is sent, started or offered for it.
+   */
+  async #stillThere(profile) {
+    const now = await lazy.SelectableProfileService.getProfile(profile.id).catch(() => null);
+    if (now?.path !== profile.path) {
+      fail("invalid-profile");
+    }
+  }
+
+  /**
    * `by`: null for a rule, "default" for the default destination (UX6), "explicit" for the person's choice. `reach`:
    * what #reachable answered for the profile just before. Fails with "locked" for a profile that reads as locked when
    * it is read again.
    *
    * Sent to the running instance, or a new one started (argument list, no shell), through NulavioProfiles.sendOrStart,
    * which the engine's menus use too: while a start of this profile is in flight, from here or from them, the link
-   * waits for that engine to answer instead of starting a second one (#1093).
+   * waits for that engine to answer instead of starting a second one (#1093). Its lock state is read again just before
+   * an engine is started: its engine may have exited as the link was sent, and its Vault locked it then; unlocked, it is
+   * held by the Vault's tools until the engine started has it (NulavioVault's holdForStart, #1108). Locked, nothing
+   * is started on its locked folder, where the engine would make a new, empty profile outside the group (#68), and this
+   * fails with "locked": the link menu and the pages open the unlock page, as a rule does (#1106). The profile is
+   * looked up again after that read, as #reachable does: deleted meanwhile (a plain one still reads "plain"), or its id
+   * given to a new profile, this fails with "invalid-profile" and nothing is started on its path (#1106 review).
    */
   async #launchRouted(profile, url, by, reach) {
     refuseInAgentEngine();
@@ -624,7 +645,29 @@ class NulavioRoutingClass {
     }
     const marker = by === "default" || by === "explicit" ? [`--${ROUTE_BY_FLAG}`, by] : [];
     const args = [`--${ROUTED_FLAG}`, ...marker, "-new-tab", url];
-    const done = await lazy.NulavioProfiles.sendOrStart(profile.path, args, reach === "start");
+    const relocked = async () => {
+      const lock = await lazy.profileLockState(profile.path);
+      await this.#stillThere(profile);
+      if (lock === "locked") {
+        fail("locked");
+      }
+      if (lock === "unlocked") {
+        // Held by the Vault's tools until the engine started next has it, so its auto-lock watcher does not unmount it
+        // under that engine (#1108); its volume gone by now, it is locked. Any other refusal of the hold starts nothing.
+        // A file system mounted inside the staged folder, which the hold meets as it settles the profile, is the
+        // refusal at the staging path that `status` gives for it (#1493, #1532): failed with as such, so that a rule's
+        // held link keeps its code for the blocked page's words, as HELD_REFUSALS does for `status`.
+        try {
+          await lazy.holdForStart(profile.path);
+        } catch (e) {
+          if (e?.code === "locked" || e?.code === "staging-mounted-inside") {
+            fail(e.code);
+          }
+          throw e;
+        }
+      }
+    };
+    const done = await lazy.NulavioProfiles.sendOrStart(profile.path, args, reach === "start", relocked);
     if (done === "delivered" || done === "started") {
       return done;
     }
@@ -1346,6 +1389,9 @@ class NulavioRoutingClass {
     }
     console.error("Nulavio routing: could not open the target profile", failed);
     const params = { u: url, r: decision.ruleId, why: "launch", src: source, by, p: profile.id, path: profile.path };
+    if (failed instanceof RoutingError && HELD_REFUSALS.has(failed.code)) {
+      params.code = failed.code; // the blocked page says it, not only "could not be opened" (#1389)
+    }
     return { page: "routing/blocked.html", params };
   }
 

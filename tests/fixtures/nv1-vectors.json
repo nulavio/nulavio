@@ -67,6 +67,12 @@
   "n": "yMnKy8zNzs_Q0dLT1NXW19jZ2tvc3d7f4OHi4-Tl5uc",
   "out": "Q8xtH90IDvicQ901mjrHfjSd1wha6kXRfRetSGVdT9I"
  },
+ "pairing_status_key": {
+  "out": "EEGXuwLKnufX6em4ZtrdvyqzG3Dx0M1DE2Af9Nxle9g",
+  "secret": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "shared": "lmOqHal-hIqRSkNtBBY9-7iRePEH8bW3ftOFQgM4KFQ",
+  "t": "Fpn0JXgmhjJM_RoQI6PasqLoYTR7pRkje8WNG6QSBtM"
+ },
  "pairing_transcript": {
   "commitment": "Q8xtH90IDvicQ901mjrHfjSd1wha6kXRfRetSGVdT9I",
   "invite": "invite-1",
@@ -100,6 +106,30 @@
   "shared": "lmOqHal-hIqRSkNtBBY9-7iRePEH8bW3ftOFQgM4KFQ",
   "t": "Fpn0JXgmhjJM_RoQI6PasqLoYTR7pRkje8WNG6QSBtM"
  },
+ "status_boxes": [
+  {
+   "ad": "invite-1",
+   "message": {
+    "box": {
+     "c": "pzX8Uc0ZPrb24Mv9xYLX0pwUkOZ0JZ8F6_NYvX-KJ69YFYCw",
+     "n": "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0e"
+    },
+    "t": "paired",
+    "v": 1
+   }
+  },
+  {
+   "ad": "req-1",
+   "message": {
+    "box": {
+     "c": "W2oevRUOvhr4LshKMxpGcssQcCewCUO_sfrMbvTEr8Y",
+     "n": "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0e"
+    },
+    "t": "ok",
+    "v": 1
+   }
+  }
+ ],
  "transcript": {
   "out": "Fpn0JXgmhjJM_RoQI6PasqLoYTR7pRkje8WNG6QSBtM",
   "parts": [
@@ -108,6 +138,11 @@
    "",
    "Pixel \u00e9"
   ]
+ },
+ "unlock_status_key": {
+  "out": "vIKKcP4yHqHCTFvx6p3uchQQqYZVIMmibz1vf1VfXNQ",
+  "request_hash": "CQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJyg",
+  "shared": "lmOqHal-hIqRSkNtBBY9-7iRePEH8bW3ftOFQgM4KFQ"
  },
  "x25519": {
   "pk": "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlQ",

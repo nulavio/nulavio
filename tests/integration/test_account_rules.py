@@ -26,7 +26,7 @@ Services.cookies.add(".google.com", "/", args[0], "nulavio-test", true, true, tr
 BAR = """
 const bar = gNotificationBox.getNotificationWithValue("nulavio-account-rules");
 if (!bar) return null;
-const buttons = [...bar.buttonContainer.querySelectorAll("button")].map(b => b.label);
+const buttons = [...bar.buttonContainer.querySelectorAll(".notification-button")].map(b => b.label);
 return { text: bar.messageText.textContent.trim(), buttons };
 """
 # A click on one of the bar's buttons (index 0: the offer, 1: not now), once the bar's own guard against clicks
@@ -34,7 +34,7 @@ return { text: bar.messageText.textContent.trim(), buttons };
 READY = 'return !gNotificationBox.getNotificationWithValue("nulavio-account-rules")?._clickjackingDelayActive;'
 PRESS = """
 const bar = gNotificationBox.getNotificationWithValue("nulavio-account-rules");
-bar.buttonContainer.querySelectorAll("button")[arguments[0]].click();
+bar.buttonContainer.querySelectorAll(".notification-button")[arguments[0]].click();
 """
 DARK_NOW = "return matchMedia('(prefers-color-scheme: dark)').matches;"
 GOOGLE = {"google.com", "gmail.com", "youtube.com", "googleusercontent.com"}

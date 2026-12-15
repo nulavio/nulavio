@@ -47,8 +47,8 @@ Personas (from the [strategy](../brand/strategy.md#audience)): Ana, an SRE on Fe
 
 ## Boilerplate
 
-- **en (66 words).** Nulavio is a free, open-source browser for Linux, built on Mozilla's Gecko engine. It sets up ad and tracker blocking by itself on the first launch, keeps each part of life in its own profile, keeps the profiles you protect encrypted while they are locked, and has no telemetry and no account. Nulavio is not affiliated with Mozilla. Firefox is a trademark of the Mozilla Foundation.
-- **pt-BR (71 palavras).** O Nulavio é um navegador livre e de código aberto para Linux, feito sobre o motor Gecko da Mozilla. Ele configura sozinho o bloqueio de anúncios e rastreadores na primeira vez que abre, separa cada parte da vida num perfil, mantém criptografados os perfis que você protege enquanto estão bloqueados e não tem telemetria nem conta. O Nulavio não é afiliado à Mozilla. Firefox é uma marca registrada da Mozilla Foundation.
+- **en (69 words).** Nulavio is a free, open-source browser for Linux, built on Mozilla's Gecko engine. It sets up ad and tracker blocking by itself on the first launch, keeps each part of life in its own profile, keeps the files of the profiles you protect encrypted while they are locked, and has no telemetry and no account. Nulavio is not affiliated with Mozilla. Firefox is a trademark of the Mozilla Foundation.
+- **pt-BR (73 palavras).** O Nulavio é um navegador livre e de código aberto para Linux, feito sobre o motor Gecko da Mozilla. Ele configura sozinho o bloqueio de anúncios e rastreadores na primeira vez que abre, separa cada parte da vida num perfil, mantém criptografados os arquivos dos perfis que você protege enquanto estão bloqueados e não tem telemetria nem conta. O Nulavio não é afiliado à Mozilla. Firefox é uma marca registrada da Mozilla Foundation.
 
 The last two sentences are the engine line ([claims.md](claims.md#engine-line)): the boilerplate is never used without them, as the [strategy](../brand/strategy.md#correct-use-of-the-name-and-marks) asks.
 

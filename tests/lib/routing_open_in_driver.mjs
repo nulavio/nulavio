@@ -17,10 +17,13 @@
 // asked, which Nulavio pages opened (the unlock page, the blocked page) and what was logged.
 //
 //     node tests/lib/routing_open_in_driver.mjs <NulavioRouting module> <NulavioRouter module> <NulavioProfiles module>
-//         <NulavioVault module>
+//         <NulavioVault module> <what>
+//
+// <what>: the launcher's storage.MOUNTED_INSIDE, as the helper writes it beside "storage-failed" (#1493, #1532).
 
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { makeCmdlineStreamStandIns } from "./cmdline_stream_standin.mjs";
 
 // -- stand-ins for what the engine and the other Shell modules give the module ------------------------
 
@@ -32,7 +35,10 @@ import { pathToFileURL } from "node:url";
 // processes: pid -> what /proc says of it (ENGINE below), read by the real NulavioEngineLock (#1052).
 // answersAfter (#1093): an engine started on a profile answers the remote service once this many more command lines
 // sent to it have failed (its start-up); null, it never does (the cases before #1093). booting: path -> the sends it
-// still fails; up: the paths whose started engine answers now.
+// still fails; up: the paths whose started engine answers now. lockOnSend (#1106): the profile's engine exits as a
+// command line is sent to it, and its Vault locks the profile then (the lock state reads "locked" from that send on).
+// onLockRead (#1106 review): called with the count of lock-state reads so far as each read is made, before it
+// answers (a profile deleted in Settings while that read is pending); lockReads: that count.
 const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), settle: null, answersAfter: null, booting: new Map(), up: new Set() };
 
 // The group's profiles, as each case starts with them (reset): a case's `status` may delete one meanwhile.
@@ -56,6 +62,9 @@ const service = {
   // nsIRemoteService.sendCommandLine: throws when no instance runs with that profile.
   sendCommandLine(path, args, activate) {
     state.calls.push(`send ${path}`);
+    if (state.lockOnSend) {
+      state.lock = "locked";
+    }
     if (state.booting.has(path)) {
       const left = state.booting.get(path);
       if (left > 0) {
@@ -135,7 +144,11 @@ const stand = {
     getPendingWindow: () => state.pendingWindow,
   },
   NulavioAgentNetwork: { driven: () => state.driven },
-  profileLockState: async () => state.lock,
+  profileLockState: async () => {
+    state.lockReads += 1;
+    state.onLockRead?.(state.lockReads);
+    return state.lock;
+  },
   SelectableProfileService: service,
   PrivateBrowsingUtils: { permanentPrivateBrowsing: false },
   vaultHelper: async request => {
@@ -202,6 +215,15 @@ const uri = spec => new URI(spec);
 
 class FileURL {}
 
+const mainThread = { name: "main" };
+const cmdlineStreams = makeCmdlineStreamStandIns({
+  mainThread,
+  readBytes: path => {
+    const { held } = proc(path);
+    return new TextEncoder().encode(held.argv.map(arg => `${arg}\0`).join(""));
+  },
+});
+
 globalThis.Ci = {
   nsIURI: URI,
   nsIFileURL: FileURL,
@@ -210,8 +232,9 @@ globalThis.Ci = {
   nsICommandLine: { STATE_INITIAL_LAUNCH: 0, STATE_REMOTE_AUTO: 1 },
   nsICommandLineHandler: {},
   nsIBrowserDOMWindow: { OPEN_NEWTAB: 3, OPEN_EXTERNAL: 2 },
+  ...cmdlineStreams.ci,
 };
-globalThis.Cr = { NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
+globalThis.Cr = { NS_ERROR_FILE_NAME_TOO_LONG: 0x80520011, NS_ERROR_FILE_NOT_FOUND: 0x80520012, ...cmdlineStreams.cr };
 // Cu.createCommandLine: the command line the module hands to the browser's own handler (#1377), as the engine makes it.
 // engineDirs: the working directory it was given (its path), against which the engine resolves a relative value.
 globalThis.Cu = {
@@ -224,7 +247,8 @@ globalThis.Cu = {
   },
 };
 globalThis.Cc = {
-  "@mozilla.org/timer;1": { createInstance: () => ({ initWithCallback() {} }) },
+  ...cmdlineStreams.cc,
+  "@mozilla.org/timer;1": { createInstance: () => ({ initWithCallback() {}, cancel() {} }) },
   // The browser's own command-line handler (BrowserContentHandler), handed a command line by the module alone (#1377).
   "@mozilla.org/browser/clh;1": { getService: () => ({ handle: cmdLine => engineHandles(cmdLine.left, "handler") }) },
   "@mozilla.org/file/local;1": {
@@ -320,12 +344,14 @@ const window = {
     const id = page.searchParams.get("h"); // why the link is held there (the blocked page's reason), if it is
     const held = id ? NulavioRouting.held(id, page.pathname.slice(1)) : null;
     state.why.push(held?.why ?? null);
+    state.codes.push(held?.code ?? null); // the refusal the blocked page says (#1389), if it holds one
     state.holds.push(held ? { p: held.p, path: held.path ?? null } : null); // the profile the page is bound to
   },
 };
 globalThis.WebExtensionPolicy = { getByID: () => ({ getURL: page => `moz-extension://shell/${page}` }) };
 
 globalThis.Services = {
+  tm: { currentThread: mainThread },
   io: { newURI: uri },
   scriptSecurityManager: { getSystemPrincipal: () => ({ system: true }) },
   // This instance's profile folder, as the new tab's "Você está em" line reads its protection (NulavioProfiles.here).
@@ -430,7 +456,10 @@ try {
   ({ NulavioRouting } = await import(`data:text/javascript;base64,${Buffer.from(loaded).toString("base64")}`));
   stand.NulavioRouting = NulavioRouting;
   // The Vault module has lazy imports only: loaded as it is, with the stand-ins above.
-  ({ NulavioVault } = await import(`data:text/javascript;base64,${readFileSync(process.argv[5]).toString("base64")}`));
+  const vaultModule = await import(`data:text/javascript;base64,${readFileSync(process.argv[5]).toString("base64")}`);
+  ({ NulavioVault } = vaultModule);
+  // Routing holds an unlocked profile through it before an engine is started (#1108): its helper is `callTool` too.
+  stand.holdForStart = vaultModule.holdForStart;
 } catch (e) {
   // A stack here would print the whole module as its address.
   process.stderr.write(`NulavioRouting or NulavioVault did not load: ${e?.name}: ${e?.message}\n`);
@@ -477,9 +506,10 @@ function reset(conditions = {}) {
     timer.callback();
   }
   PREFS["nulavio.routing.rules"] = rules;
-  const defaults = { driven: false, lock: "plain", running: true, exitOnSend: false, settle: null, runningPaths: null, answersAfter: null };
+  const defaults = { driven: false, lock: "plain", running: true, exitOnSend: false, lockOnSend: false, settle: null, runningPaths: null, answersAfter: null };
   Object.assign(state, { topWindow: null, pendingWindow: null, engineLines: [], engineDirs: [], newWindows: [] });
-  Object.assign(state, defaults, { startFails: false, onTool: null, lookupFails: false }, rest, {
+  Object.assign(state, defaults, { startFails: false, onTool: null, lookupFails: false, onLockRead: null }, rest, {
+    lockReads: 0,
     booting: new Map(),
     up: new Set(),
     launched: [],
@@ -493,6 +523,7 @@ function reset(conditions = {}) {
     helper: [],
     pages: [],
     why: [],
+    codes: [],
     holds: [],
     tool: [],
     logged: [],
@@ -524,6 +555,7 @@ function outcome() {
     helper: state.helper,
     pages: state.pages,
     why: state.why,
+    codes: state.codes,
     holds: state.holds,
     tool: state.tool,
     logged: state.logged,
@@ -614,14 +646,54 @@ function receive(args) {
   };
 }
 
+// The Vault's tools as they answer the hold before an engine is started on an unlocked profile (#1108): held while the
+// volume is open (here, while the profile's files read as unlocked), "locked" once it is gone. unmountedWhileHeldBack:
+// the auto-lock watcher, which held the state lock the hold waits for, has unmounted the volume by the time the hold
+// has it: after routing read the profile as unlocked, and before an engine is started on it.
+const holdAnswers = request => {
+  if (request.op === "hold-for-engine" && state.lock === "unlocked") {
+    return { held: true };
+  }
+  throw Object.assign(new Error("the profile is locked"), { code: "locked" });
+};
+const unmountedWhileHeldBack = request => {
+  state.lock = "locked";
+  return holdAnswers(request);
+};
+// The helper refuses the hold (#1464): "busy" while another change holds the profile's state lock, which holdForStart
+// says as "hold-busy"; any other refusal ("storage-failed" here) is passed on as the helper said it. `beside`: what the
+// helper's answer says beside the code, which callTool keeps as the error's `what` (#1493): with "storage-failed" for a
+// file system mounted inside the staged folder (#1532), which NulavioVault's helper says as "staging-mounted-inside".
+const holdRefused = (code, beside = {}) => () => {
+  throw Object.assign(new Error("the hold was refused"), { code, ...beside });
+};
+const MOUNTED_INSIDE = process.argv[6];
+const mountedInside = holdRefused("storage-failed", { what: MOUNTED_INSIDE });
+const otherWhat = holdRefused("storage-failed", { what: "a folder whose mounts cannot be checked (OSError)" });
+
 const results = {
   running: await openIn(2, "https://bank.example/page"),
+  // #1108: read as unlocked and not running: held by the Vault's tools before its engine is started; unmounted by the
+  // watcher before that start, nothing is started, and the unlock page is offered.
+  unlocked_cold: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: holdAnswers }),
+  unmounted_before_start: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: unmountedWhileHeldBack }),
+  hold_busy: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: holdRefused("busy") }),
+  hold_storage_failed: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: holdRefused("storage-failed") }),
+  hold_mounted_inside: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: mountedInside }),
+  hold_other_what: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: otherWhat }),
   cold: await openIn(2, "https://bank.example/page", { running: false }),
   unlocked: await openIn(2, "https://bank.example/page", { lock: "unlocked" }),
   current: await openIn(1, "https://bank.example/page"),
   locked: await openIn(2, "https://bank.example/page", { lock: "locked" }),
   agent: await openIn(2, "https://bank.example/page", { driven: true }),
   not_web: await openIn(2, "file:///etc/passwd"),
+  // #1106: read as unlocked, its engine exits as the link is sent and its Vault locks the profile: nothing answers,
+  // and no engine is started on the locked folder.
+  locks_on_send: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, lockOnSend: true }),
+  // #1106 review: read as plain, nothing answers, and the profile is deleted (or its id given to a new profile) while
+  // the lock state is read again before the start (the second read): that read still says "plain".
+  deleted_before_start: await openIn(2, "https://bank.example/page", { running: false, onLockRead: n => n === 2 && profiles.delete(2) }),
+  id_reused_before_start: await openIn(2, "https://bank.example/page", { running: false, onLockRead: n => n === 2 && profiles.set(2, HEIR) }),
 };
 // #1040: "Open link in profile" (and the ask, blocked and unlock pages) to a profile with an interrupted protection
 // beside it. Window 1 (#1023): stopped before P.vault was written, it reads as plain; window 2: a launcher killed
@@ -646,6 +718,9 @@ Object.assign(results, {
   staged_folder_refused: await openIn(2, bank, { staged: true, settle: helperRefuses("staging-refused") }),
   staged_folder_unproven: await openIn(2, bank, { staged: true, settle: helperRefuses("staging-unproven") }),
   staged_profile_folder_refused: await openIn(2, bank, { staged: true, settle: helperRefuses("profile-folder-refused") }),
+  // #1493: a file system mounted inside the staged folder, the helper's "storage-failed" that NulavioVault's helper says
+  // as "staging-mounted-inside".
+  staged_mounted_inside: await openIn(2, bank, { staged: true, settle: helperRefuses("staging-mounted-inside") }),
   staged_folder_refused_locked: await openIn(2, bank, { staged: true, lock: "locked", settle: helperRefuses("staging-refused") }),
   staged_folder_refused_deleted: await openIn(2, bank, { staged: true, settle: () => (profiles.delete(2), helperRefuses("staging-refused")()) }),
   staged_open: await openIn(2, bank, { lock: "unlocked", staged: true, settle: undone, engine: "running" }),
@@ -671,6 +746,14 @@ Object.assign(results, {
 results.rule = {
   plain: await routed({ running: false }),
   locked: await routed({ lock: "locked" }),
+  locks_on_send: await routed({ lock: "unlocked", running: false, lockOnSend: true }), // #1106
+  unlocked_cold: await routed({ lock: "unlocked", running: false, onTool: holdAnswers }), // #1108
+  unmounted_before_start: await routed({ lock: "unlocked", running: false, onTool: unmountedWhileHeldBack }),
+  hold_storage_failed: await routed({ lock: "unlocked", running: false, onTool: holdRefused("storage-failed") }),
+  hold_mounted_inside: await routed({ lock: "unlocked", running: false, onTool: mountedInside }), // #1532
+  hold_other_what: await routed({ lock: "unlocked", running: false, onTool: otherWhat }),
+  deleted_before_start: await routed({ running: false, onLockRead: n => n === 2 && profiles.delete(2) }), // #1106 review
+  id_reused_before_start: await routed({ running: false, onLockRead: n => n === 2 && profiles.set(2, HEIR) }),
   staged_plain_undone: await routed({ running: false, staged: true, settle: undone }),
   staged_unlocked_undone: await routed({ lock: "unlocked", staged: true, settle: undone }),
   staged_unlocked_finished: await routed({ lock: "unlocked", staged: true, settle: finished }),
@@ -683,6 +766,9 @@ results.rule = {
   staged_link_locked: await routed({ staged: "link", lock: "locked" }),
   staged_folder_refused: await routed({ staged: true, settle: helperRefuses("staging-refused") }),
   staged_folder_refused_locked: await routed({ staged: true, lock: "locked", settle: helperRefuses("staging-refused") }),
+  staged_folder_unproven: await routed({ staged: true, settle: helperRefuses("staging-unproven") }),
+  staged_profile_folder_refused: await routed({ staged: true, settle: helperRefuses("profile-folder-refused") }),
+  staged_mounted_inside: await routed({ staged: true, settle: helperRefuses("staging-mounted-inside") }),
   staged_open: await routed({ lock: "unlocked", staged: true, settle: undone, engine: "running" }),
   staged_open_silent: await routed({ staged: true, settle: undone, engine: "running", running: false }),
   staged_open_exits_finished: await routed({ staged: true, settle: finished, engine: "running", running: false, exitOnSend: true }),
@@ -955,6 +1041,72 @@ results.vault = {
   phone_start_reused: await vault({ reused: true }, V => V.phoneStart(2, "unlock", { path: PROFILE })),
   phone_open_reused: await vault({ running: false, reused: true }, V => V.phoneOpen(2, bank, PROFILE)),
 };
+// #1389: the helper unlocked the profile, and the window after it (openIn with the held link, switchTo() without one,
+// and the same after the phone's unlock) was refused. The Vault answers that refusal, not a failed unlock; the helper's
+// own refusal still fails it.
+const STAGING_CODES = ["staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside"];
+const unlockThen = (conditions, url) => vault({ running: false, ...conditions }, V => V.unlock(2, "password", "secret", url, url ? PROFILE : null));
+const phoneThen = (conditions, url) => vault({ running: false, ...conditions }, V => V.phoneOpen(2, url, url ? PROFILE : null));
+// Without a link the window is switchTo()'s, whose own refusals run in tests/unit/test_profiles_launch.py with the
+// stand-ins its group store needs: here it is played, refusing with the code the case gives (null: it launches).
+async function switched(code, run) {
+  stand.NulavioProfiles.switchTo = async () => {
+    if (code === null) {
+      return { action: "launched" };
+    }
+    throw Object.assign(new Error(code), { code });
+  };
+  try {
+    return await run();
+  } finally {
+    delete stand.NulavioProfiles.switchTo; // the real module's method again
+  }
+}
+results.after_unlock = {};
+for (const code of STAGING_CODES) {
+  const name = code.replaceAll("-", "_");
+  const conditions = { staged: true, settle: helperRefuses(code) };
+  results.after_unlock[`unlock_link_${name}`] = await unlockThen(conditions, bank);
+  results.after_unlock[`phone_link_${name}`] = await phoneThen(conditions, bank);
+}
+for (const code of [...STAGING_CODES, "migrating", "agent-window", "locked", "not-found"]) {
+  const name = code.replaceAll("-", "_");
+  results.after_unlock[`unlock_${name}`] = await switched(code, () => unlockThen({}, null));
+  results.after_unlock[`phone_${name}`] = await switched(code, () => phoneThen({}, null));
+}
+Object.assign(results.after_unlock, {
+  unlock_launched: await switched(null, () => unlockThen({}, null)),
+  phone_launched: await switched(null, () => phoneThen({}, null)),
+  // A protection that cannot be settled now (another run holds its lock): "migrating".
+  unlock_link_migrating: await unlockThen({ staged: true, settle: left }, bank),
+  phone_link_migrating: await phoneThen({ staged: true, settle: left }, bank),
+  // In an engine an agent drives: routing's own refusal.
+  unlock_link_agent: await unlockThen({ driven: true }, bank),
+  // What the unlock settled is still answered with the refusal (the page says both).
+  unlock_settled_then_refused: await unlockThen(
+    { staged: true, settle: helperRefuses("staging-refused"), onTool: () => ({ recovery_code: "undone", warning: "not-recorded" }) },
+    bank
+  ),
+  // The helper's own refusal fails the unlock as before, and nothing is opened.
+  unlock_wrong_secret: await unlockThen(
+    {
+      staged: true,
+      settle: helperRefuses("staging-refused"),
+      onTool: () => {
+        throw Object.assign(new Error("wrong"), { code: "wrong-secret" });
+      },
+    },
+    bank
+  ),
+  // A refusal with no code of the Shell's is "unexpected", as the experiment passes it on.
+  unlock_uncoded: await unlockThen({ startFails: true }, bank),
+});
+// #1389: a rule's held link keeps a refusal at the staging path for its blocked page, and nothing else.
+reset();
+const heldCode = code => NulavioRouting.held(NulavioRouting.hold("routing/blocked.html", { u: bank, why: "launch", code }), "routing/blocked.html").code;
+results.held_codes = Object.fromEntries(
+  [...STAGING_CODES, "migrating", "locked", "launch-failed", "<b>", 7, null].map(code => [String(code), heldCode(code)])
+);
 // The held-link store keeps the newest 64 links (HELD_MAX). An unlock page with no link but a directory (the engine's
 // menus) holds that directory, and on main it held nothing: it must not push a link out, and it has a budget of its
 // own (OpenCodeReview round 3 on #1130). `after`: what is done once the store is full of links.
@@ -1018,6 +1170,71 @@ results.listed = {
   // Replaced between the Vault's own read of the profile and the list's.
   status_replaced_meanwhile: await vault({}, V => withList([NEW], () => V.status(2, PROFILE))),
   status_listed: await vault({}, V => withList([OTHER], () => V.status(2, PROFILE))),
+};
+// #1169: the unlock page's final switch with no link (the Vault's unlock and phoneOpen, the page's "Open") went by the id
+// alone, and the Vault's `status` read the profile only before its waits. switchTo() now takes the directory its
+// caller checked, and `status` reads the profile again after the list and the helper. The real NulavioProfiles runs
+// switchTo() here, with the group's store played as available (the engine's; nothing to set up).
+async function withSwitch(call) {
+  const P = stand.NulavioProfiles;
+  P.availability = () => ({ available: true, reason: null });
+  P.ensureStore = async () => {};
+  try {
+    return await call();
+  } finally {
+    delete P.availability;
+    delete P.ensureStore;
+  }
+}
+const switchTo = (conditions, ...args) => withSwitch(() => vault(conditions, () => stand.NulavioProfiles.switchTo(...args)));
+const noLink = (conditions, expected) =>
+  withSwitch(() => vault(conditions, V => V.unlock(2, "password", "secret", null, expected)));
+const phoneNoLink = (conditions, expected) => withSwitch(() => vault(conditions, V => V.phoneOpen(2, null, expected)));
+// What the helper's `status` does while the profile is deleted (and its id given to a new one) in Settings: it reads
+// the missing vault directory as not protected.
+const duringStatus = change => request => {
+  if (request.op === "status") {
+    change();
+  }
+  return { encrypted: false };
+};
+const replaceIt = () => profiles.set(2, HEIR);
+const deleteIt = () => profiles.delete(2);
+async function statusWhileListed(change, expected) {
+  return vault({}, V => {
+    const P = stand.NulavioProfiles;
+    P.availability = () => ({ available: true, reason: null });
+    P.list = async () => {
+      change(); // deleted, or replaced, while the group's list is read
+      return { available: true, reason: null, profiles: [OTHER] };
+    };
+    return V.status(2, expected).finally(() => {
+      delete P.availability;
+      delete P.list;
+    });
+  });
+}
+results.bound_switch = {
+  switch_checked: await switchTo({}, 2, PROFILE),
+  switch_reused: await switchTo({ reused: true }, 2, PROFILE),
+  switch_unchecked_reused: await switchTo({ reused: true }, 2),
+  switch_current_reused: await switchTo({}, 1, "/profiles/deleted"),
+  switch_deleted: await switchTo({}, 9, PROFILE),
+  switch_bad_path: await switchTo({}, 2, 7),
+  unlock_no_link: await noLink({}, PROFILE),
+  unlock_no_link_replaced_meanwhile: await noLink({ onTool: replaceDuringUnlock }, PROFILE),
+  // A page with no directory: the Vault binds the switch to the directory it unlocked.
+  unlock_no_link_unchecked_replaced_meanwhile: await noLink({ onTool: replaceDuringUnlock }, null),
+  phone_open_no_link: await phoneNoLink({}, PROFILE),
+  phone_open_no_link_reused: await phoneNoLink({ reused: true }, PROFILE),
+  // A page with no directory, after the phone: by id, as before (the page named no other).
+  phone_open_no_link_unchecked_reused: await phoneNoLink({ reused: true }, null),
+  status_checked: await vault({ onTool: duringStatus(() => {}) }, V => withList([OTHER], () => V.status(2, PROFILE))),
+  status_replaced_during_helper: await vault({ onTool: duringStatus(replaceIt) }, V => withList([OTHER], () => V.status(2, PROFILE))),
+  status_deleted_during_helper: await vault({ onTool: duringStatus(deleteIt) }, V => withList([OTHER], () => V.status(2, PROFILE))),
+  status_unchecked_deleted_during_helper: await vault({ onTool: duringStatus(deleteIt) }, V => withList([OTHER], () => V.status(2))),
+  status_replaced_during_list: await statusWhileListed(replaceIt, PROFILE),
+  status_deleted_during_list: await statusWhileListed(deleteIt, null),
 };
 // #1128: this profile (1, /profiles/current) got the id of a deleted profile that a rule still names. bank.example's rule
 // was made for that deleted profile (its directory); mail.example's for this one; news.example's was stored before

@@ -53,13 +53,6 @@ return {{
   shell: {PRIVACY}.filter(),
 }};
 """
-# A private window that has finished starting: its first page loaded, so it cannot replace a navigation after it
-# (test_fingerprinting.py, test_08c).
-PRIVATE_READY = (
-    "return Boolean(window.gBrowserInit && gBrowserInit.delayedStartupFinished)"
-    " && gBrowser.selectedBrowser.currentURI?.spec === 'about:privatebrowsing'"
-    " && !gBrowser.selectedBrowser.webProgress.isLoadingDocument;"
-)
 # The fixture page once both images are done (loaded or refused): what each one shows.
 IMAGES = """
 if (document.readyState !== "complete" || ![...document.images].every(image => image.complete)) return null;
@@ -211,13 +204,9 @@ class FilterPrivateWindowTest(unittest.TestCase):
         # uBlock Origin loads its lists after a first start: wait until a normal window is filtered, so that what the
         # private window shows is about private windows and not about lists still loading (R91).
         self.assertTrue(harness.wait_until(self.filtered, timeout=120, interval=1.0), f"never filtered: {self.server.hits[-6:]}")
-        before = set(self.m.window_handles())
-        self.m.chrome("OpenBrowserWindow({ private: true });")
-        self.assertTrue(harness.wait_until(lambda: len(set(self.m.window_handles()) - before) == 1, 20))
-        private = next(iter(set(self.m.window_handles()) - before))
-        self.m.switch_to(private)
+        # Ready and private once it returns, Marionette in its tab (#1364, #1418).
+        harness.open_private_window(self.m)
         try:
-            self.assertTrue(harness.wait_until(lambda: self.m.chrome(PRIVATE_READY), 20), "the private window never started")
             self.assertTrue(self.m.chrome("return PrivateBrowsingUtils.isWindowPrivate(window);"))
             control, ad, shown = self.load()
             self.assertEqual(control, 1, f"the control image never reached the server: {self.server.hits[-6:]}")

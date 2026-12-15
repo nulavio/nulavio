@@ -48,8 +48,10 @@ from nulavio_launcher.vault.phone import (
     remove_phone,
     request_signing_input,
     response_key,
+    seal,
     seal_json,
     unseal,
+    unseal_json,
 )
 from nulavio_launcher import log
 from nulavio_launcher.vault import providers
@@ -740,6 +742,191 @@ class SubstitutedPairingTest(VaultTestCase):
         self.assertEqual(ctx.exception.code, "bad-signature")
 
 
+# #649: the last line of a pairing ("paired") or of an unlock ("ok") was bare, so whoever could write it made the
+# phone record a pairing the user refused on the computer, or say "unlocked" after a failed mount. It is now sealed
+# under a key of the session, bound to its transcript (or request) and to the outcome, and versioned.
+class FinalStatusTest(VaultTestCase):
+    def confirmed(self) -> tuple[Pairing, ReferencePhone]:
+        pairing = Pairing(self.identity, "Test desktop", clock=self.clock)
+        phone = ReferencePhone("Phone", self.clock)
+        phone.on_accept(pairing.on_hello(phone.scan(pairing.invite())))
+        pairing.complete(phone.confirm(), user_confirmed_sas=True)
+        return pairing, phone
+
+    def test_the_phone_records_the_desktop_only_once_the_sealed_paired_is_in(self):
+        pairing, phone = self.confirmed()
+        self.assertEqual(phone.desktops, {})  # confirming is not being paired
+        message = pairing.paired_message()
+        self.assertEqual((message["t"], message["v"]), ("paired", 1))
+        phone.on_paired(message)
+        self.assertEqual(list(phone.desktops), [self.identity.desktop_id])
+        with self.assertRaises(ProtocolError) as ctx:  # one message per pairing: its key is wiped once sealed
+            pairing.paired_message()
+        self.assertEqual(ctx.exception.code, "bad-state")
+
+    def test_a_bare_or_altered_paired_records_nothing(self):
+        other, _ = self.confirmed()
+        foreign = other.paired_message()  # sealed by this desktop, for another pairing
+        for name, change, code in (
+            ("bare", lambda m: {"t": "paired"}, "unsupported-version"),
+            ("no version", lambda m: {k: v for k, v in m.items() if k != "v"}, "unsupported-version"),
+            ("another version", lambda m: dict(m, v=2), "unsupported-version"),
+            ("no box", lambda m: {k: v for k, v in m.items() if k != "box"}, "bad-status"),
+            ("altered box", lambda m: dict(m, box=dict(m["box"], c=flip(m["box"]["c"]))), "bad-status"),
+            ("another pairing's", lambda m: foreign, "bad-status"),
+            ("another outcome", lambda m: dict(m, t="ok"), "bad-status"),
+        ):
+            with self.subTest(name):
+                pairing, phone = self.confirmed()
+                with self.assertRaises(PhoneRejected) as ctx:
+                    phone.on_paired(change(pairing.paired_message()))
+                self.assertEqual(ctx.exception.code, code)
+                self.assertEqual(phone.desktops, {})
+
+    # The body must read as the status body, as Nv1.openStatus compares it: `true` and `1.0` are not the version 1.
+    LOOSE_VERSIONS = (("true", True), ("1.0", 1.0))
+
+    # The status body in an encoding Json.java does not read: only UTF-8, with no byte order mark (#1498).
+    @staticmethod
+    def foreign_encodings(body: dict) -> tuple[tuple[str, bytes], ...]:
+        text = json.dumps(body, separators=(",", ":"), sort_keys=True)
+        return (("UTF-8 with a byte order mark", b"\xef\xbb\xbf" + text.encode()), ("UTF-16", text.encode("utf-16")),
+                ("UTF-16 with no byte order mark", text.encode("utf-16-le")), ("UTF-32", text.encode("utf-32")))  # fmt: skip
+
+    def test_a_sealed_body_is_read_only_as_utf_8(self):
+        key, ad = bytes(sodium.random_bytes(32)), b"nv1-test"
+        body = {"t": "paired", "v": 1}
+        self.assertEqual(unseal_json(key, seal(key, canonical(body), ad), ad), body)
+        for name, plain in self.foreign_encodings(body):
+            with self.subTest(name):
+                with self.assertRaises(ProtocolError) as ctx:
+                    unseal_json(key, seal(key, plain, ad), ad)
+                self.assertEqual(ctx.exception.code, "bad-message")
+
+    def test_a_paired_sealed_in_another_encoding_records_nothing(self):
+        for name, plain in self.foreign_encodings({"t": "paired", "v": 1}):
+            with self.subTest(name):
+                pairing, phone = self.confirmed()
+                box = seal(bytes(pairing._status_key), plain, pairing.invite_id.encode())
+                with self.assertRaises(PhoneRejected) as ctx:
+                    phone.on_paired({"t": "paired", "v": 1, "box": box})
+                self.assertEqual(ctx.exception.code, "bad-status")
+                self.assertEqual(phone.desktops, {})
+
+    def test_an_ok_sealed_in_another_encoding_is_not_a_success(self):
+        for name, plain in self.foreign_encodings({"t": "ok", "v": 1}):
+            with self.subTest(name):
+                unlock, phone, request, _ = self.unlocked()
+                req_id = request["r"]["req_id"]
+                box = seal(bytes(unlock.status[req_id]), plain, req_id.encode())
+                with self.assertRaises(PhoneRejected) as ctx:
+                    phone.on_unlocked({"t": "ok", "v": 1, "box": box})
+                self.assertEqual(ctx.exception.code, "bad-status")
+
+    def test_a_paired_sealed_with_a_loose_version_records_nothing(self):
+        for name, version in self.LOOSE_VERSIONS:
+            with self.subTest(name):
+                pairing, phone = self.confirmed()
+                key = bytes(pairing._status_key)
+                box = seal_json(key, {"t": "paired", "v": version}, pairing.invite_id.encode())
+                with self.assertRaises(PhoneRejected) as ctx:
+                    phone.on_paired({"t": "paired", "v": 1, "box": box})
+                self.assertEqual(ctx.exception.code, "bad-status")
+                self.assertEqual(phone.desktops, {})
+
+    def test_an_ok_sealed_with_a_loose_version_is_not_a_success(self):
+        for name, version in self.LOOSE_VERSIONS:
+            with self.subTest(name):
+                unlock, phone, request, _ = self.unlocked()
+                req_id = request["r"]["req_id"]
+                key = bytes(unlock.status[req_id])
+                box = seal_json(key, {"t": "ok", "v": version}, req_id.encode())
+                with self.assertRaises(PhoneRejected) as ctx:
+                    phone.on_unlocked({"t": "ok", "v": 1, "box": box})
+                self.assertEqual(ctx.exception.code, "bad-status")
+                with self.assertRaises(PhoneRejected):  # and the real one cannot follow it
+                    phone.on_unlocked(unlock.unlocked_message(req_id))
+
+    def test_an_error_after_the_confirmation_records_nothing(self):
+        _pairing, phone = self.confirmed()
+        with self.assertRaises(PhoneRejected) as ctx:
+            phone.on_paired({"t": "error", "code": "sas-mismatch"})
+        self.assertEqual(ctx.exception.code, "sas-mismatch")
+        self.assertEqual(phone.desktops, {})
+
+    def unlocked(self) -> tuple[PhoneUnlock, ReferencePhone, dict, dict]:
+        phone = self.pair_phone()
+        vault, _, _ = self.new_vault(f"vault-{len(list(self.dir.glob('vault-*.json')))}.json")
+        env = add_phone(vault, self.paired)
+        vault = self.reopen(vault)
+        unlock = PhoneUnlock(self.identity, "Test desktop", self.clock)
+        request = unlock.request(vault, env.id, "Work")
+        response = phone.handle(request)
+        _, kek = unlock.accept(response)
+        vault.unlock_kek(env.id, kek)
+        sodium.memzero(kek)
+        return unlock, phone, request, response
+
+    def test_the_phone_says_unlocked_only_for_the_sealed_ok(self):
+        unlock, phone, request, _ = self.unlocked()
+        message = unlock.unlocked_message(request["r"]["req_id"])
+        self.assertEqual((message["t"], message["v"]), ("ok", 1))
+        self.assertTrue(phone.on_unlocked(message))
+        with self.assertRaises(ProtocolError) as ctx:
+            unlock.unlocked_message(request["r"]["req_id"])
+        self.assertEqual(ctx.exception.code, "bad-state")
+
+    def test_a_bare_or_altered_ok_is_not_a_success(self):
+        earlier, _, earlier_request, _ = self.unlocked()
+        foreign = earlier.unlocked_message(earlier_request["r"]["req_id"])  # sealed by this desktop, for another request
+        for name, change, code in (
+            ("bare", lambda m, r: {"t": "ok"}, "unsupported-version"),
+            ("no version", lambda m, r: {k: v for k, v in m.items() if k != "v"}, "unsupported-version"),
+            ("another version", lambda m, r: dict(m, v=2), "unsupported-version"),
+            ("no box", lambda m, r: {k: v for k, v in m.items() if k != "box"}, "bad-status"),
+            ("altered box", lambda m, r: dict(m, box=dict(m["box"], c=flip(m["box"]["c"]))), "bad-status"),
+            ("the phone's own box", lambda m, r: dict(m, box=r["box"]), "bad-status"),
+            ("another request's", lambda m, r: foreign, "bad-status"),
+            ("another outcome", lambda m, r: dict(m, t="paired"), "bad-status"),
+        ):
+            with self.subTest(name):
+                unlock, phone, request, response = self.unlocked()
+                message = unlock.unlocked_message(request["r"]["req_id"])
+                with self.assertRaises(PhoneRejected) as ctx:
+                    phone.on_unlocked(change(message, response))
+                self.assertEqual(ctx.exception.code, code)
+                with self.assertRaises(PhoneRejected):  # and the real one cannot follow it
+                    phone.on_unlocked(message)
+
+    def test_no_status_for_a_refused_or_failed_unlock(self):
+        phone = self.pair_phone()
+        vault, _, _ = self.new_vault()
+        env = add_phone(vault, self.paired)
+        unlock = PhoneUnlock(self.identity, "Test desktop", self.clock)
+        request = unlock.request(self.reopen(vault), env.id, "Work")
+        with self.assertRaises(ProtocolError):
+            unlock.accept(phone.handle(request, approve=False))
+        with self.assertRaises(ProtocolError) as ctx:
+            unlock.unlocked_message(request["r"]["req_id"])
+        self.assertEqual(ctx.exception.code, "bad-state")
+        with self.assertRaises(PhoneRejected) as ctx:  # a declined request leaves no line to wait for
+            phone.on_unlocked({"t": "ok"})
+        self.assertEqual(ctx.exception.code, "bad-state")
+
+    def test_the_status_key_is_wiped_when_the_unlock_is_given_up(self):
+        unlock, _, request, _ = self.unlocked()
+        key = unlock.status[request["r"]["req_id"]]
+        unlock.forget_status()
+        self.assertEqual(bytes(key), bytes(len(key)))
+        with self.assertRaises(ProtocolError):
+            unlock.unlocked_message(request["r"]["req_id"])
+
+
+def flip(text: str) -> str:
+    """The same base64url text with its first character changed."""
+    return ("B" if text[0] == "A" else "A") + text[1:]
+
+
 # 9. Cancelamento falha de modo seguro.
 class CancelTest(VaultTestCase):
     def test_answer_after_cancel_is_useless(self):
@@ -1362,6 +1549,7 @@ class UpgradeTest(VaultTestCase):
             "a list": "[]",
             "another format": json.dumps(dict(meta, format="nulavio-vault-2")),
             "damaged, with no profile id": json.dumps({k: v for k, v in meta.items() if k != "profile_id"}),
+            "damaged, with an empty profile id": json.dumps(dict(meta, profile_id="", envelopes="none")),
         }
 
     def assert_copy_not_shown(self, path: Path) -> Vault | None:
@@ -1452,6 +1640,38 @@ class UpgradeTest(VaultTestCase):
         self.assertTrue(loaded.from_backup)
         loaded.check_shown()
         self.assertEqual(loaded.profile_id, meta["profile_id"])
+
+    def test_a_damaged_key_file_whose_profile_id_is_no_profiles_names_no_profile(self):
+        # #1079: a damaged vault.json took any string as the profile it names, so one with an empty profile_id beside a
+        # well-formed copy with the same empty id loaded that copy as checked, and `status` listed its methods. No
+        # profile has such an id (Vault.create() makes a uuid's 32 hex digits, and a new key keeps it), so a copy
+        # checked against it is checked against nothing: it names no profile, its copy is unchecked and not shown, and
+        # an unlock still tries it (the profile's key, the MAC and the volume's record decide there).
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        meta = json.loads(vault.path.read_text())
+        own = meta["profile_id"]
+        self.assertRegex(own, r"\A[0-9a-f]{32}\Z")
+        backup = vault.path.with_suffix(".json.bak")
+        for value in ("", " ", "x", own.upper(), own + "\n", own[:-1], own + "0"):
+            with self.subTest(profile_id=value):
+                damaged = dict(meta, profile_id=value)
+                del damaged["dek_check"]
+                vault.path.write_text(json.dumps(damaged))
+                backup.write_text(json.dumps(dict(meta, profile_id=value)))
+                loaded = self.assert_copy_not_shown(vault.path)
+                self.assertIsNotNone(loaded)
+                self.assertTrue(loaded.unchecked_copy)
+                self.assertEqual(loaded.profile_id, value)
+        # The profile's own id still names it: a damaged key file with it shows its own copy, as before.
+        damaged = dict(meta)
+        del damaged["dek_check"]
+        vault.path.write_text(json.dumps(damaged))
+        backup.write_text(json.dumps(meta))
+        loaded = Vault.load(vault.path)
+        self.assertTrue(loaded.from_backup)
+        self.assertFalse(loaded.unchecked_copy)
+        loaded.check_shown()
 
     def test_a_copy_with_no_whole_generation_is_kept_next_to_a_good_key_file(self):
         # #1024 review, round 1: with a good vault.json, load drops a .bak older than it (audit V2), comparing with
@@ -1926,6 +2146,38 @@ class KeyringTest(VaultTestCase):
         self.assertEqual(ctx.exception.code, "locked")
         self.assertEqual(self.items(), [])
 
+    def test_a_store_stopped_by_a_signal_takes_back_what_it_may_have_made(self):
+        # #974 review: a SIGTERM that signals_as_exceptions() raises (or a Ctrl-C) while secret-tool store runs stops
+        # it, maybe after the Secret Service made the item, which no envelope then holds. It is taken back, and one
+        # never made is no error and is not logged. A store that fails on its own is left as it was: no clear is run.
+        keyring = self.keyring_that()
+        real_store = Keyring.store
+        for made in (True, False):
+            with self.subTest(made=made):
+                self.keyring_store.unlink(missing_ok=True)
+                self.keyring_argv.unlink(missing_ok=True)
+                vault, _, _ = self.new_vault()
+                events, logged = self.events()
+
+                def stopped(ring, *args, made=made):
+                    if made:
+                        real_store(ring, *args)
+                    raise KeyboardInterrupt
+
+                with mock.patch.object(Keyring, "store", stopped), logged, self.assertRaises(KeyboardInterrupt):
+                    add_os_keyring(vault, keyring)
+                self.assertEqual(self.items(), [])
+                self.assertEqual(events, [])
+                self.assertEqual(vault.envelopes("os-keyring"), [])
+                commands = [json.loads(line)[0] for line in self.keyring_argv.read_text().splitlines()]
+                self.assertEqual(commands, ["store", "clear", "lookup"] if made else ["clear", "lookup"])
+        self.keyring_argv.unlink()
+        vault, _, _ = self.new_vault()
+        with self.assertRaises(VaultError) as ctx:
+            add_os_keyring(vault, self.keyring_that(store="refuse"))
+        self.assertEqual(ctx.exception.code, "keyring-store-failed")
+        self.assertEqual([json.loads(line)[0] for line in self.keyring_argv.read_text().splitlines()], ["store"])
+
     def test_a_take_back_the_keyring_refuses_is_logged_and_the_first_error_is_the_one_raised(self):
         vault, _, _ = self.new_vault()
         for lookup, raised in (("hang", ("keyring-unavailable", "TimeoutExpired")),
@@ -2041,6 +2293,86 @@ class KeyringTest(VaultTestCase):
                     profiles._each(steps)
                 self.assertEqual(events, [("vault.rekey-keyring-left", {"code": "keyring-clear-failed", "envelope": envelope})])
         self.assertEqual(len(self.items()), 2)  # both still there: what the lines name
+
+
+# #841: vault.json and its copy were read whole, so one put there by hand (a file of spaces around its JSON, say)
+# took as much memory as it was large. They are read up to KEY_FILE_READ_LIMIT; a longer one is damaged.
+class LargeKeyFileTest(VaultTestCase):
+    def padded(self, path: Path, text: str, size: int) -> None:
+        path.write_text(text + " " * (size - len(text.encode())))
+
+    def test_a_key_file_larger_than_the_limit_is_damaged_and_its_copy_opens_the_profile(self):
+        from nulavio_launcher.vault import core
+
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = vault.path.read_text()
+        vault.lock()
+        self.padded(vault.path, good, core.KEY_FILE_READ_LIMIT)  # up to the limit: read as before
+        self.assertFalse(Vault.load(vault.path).from_backup)
+        self.padded(vault.path, good, core.KEY_FILE_READ_LIMIT + 1)
+        loaded = Vault.load(vault.path)
+        self.assertTrue(loaded.from_backup)
+        self.assertTrue(loaded.unchecked_copy)  # it says nothing of the profile it was, as one that does not parse
+        loaded.unlock_password(PASSWORD)
+        self.assertTrue(loaded.unlocked)
+        self.padded(vault.path.with_suffix(".json.bak"), good, core.KEY_FILE_READ_LIMIT + 1)
+        with self.assertRaises(VaultError) as ctx:
+            Vault.load(vault.path)
+        self.assertEqual(ctx.exception.code, "unreadable")
+
+    def test_it_is_never_read_whole(self):
+        from nulavio_launcher.vault import core
+
+        vault, _, _ = self.new_vault()
+        vault.save()
+        vault.lock()
+        with open(vault.path, "r+b") as handle:  # sparse: no disk space taken
+            handle.truncate(16 * core.KEY_FILE_READ_LIMIT)
+        real_open = open
+        reads = []
+
+        class Counted:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.handle.close()
+
+            def read(self, size=-1):
+                data = self.handle.read(size)
+                reads.append(len(data))
+                return data
+
+        def counted_open(path, *args, **kwargs):
+            handle = real_open(path, *args, **kwargs)
+            return Counted(handle) if Path(path) == vault.path else handle
+
+        with mock.patch("builtins.open", counted_open):
+            self.assertTrue(Vault.load(vault.path).from_backup)
+        self.assertTrue(reads)
+        self.assertLessEqual(max(reads), core.KEY_FILE_READ_LIMIT + 1)
+
+    def test_a_copy_larger_than_the_limit_is_left_alone_and_names_no_key(self):
+        # _drop_stale_backup removes an older copy it reads; one too large to read is damaged and left, as one that does
+        # not parse is. keyring_only_in_backup() finds nothing in it.
+        from nulavio_launcher.vault import core
+
+        vault, _, _ = self.new_vault()
+        vault.save()
+        older = vault.path.read_text()
+        vault.save()
+        backup = vault.path.with_suffix(".json.bak")
+        self.padded(backup, older, core.KEY_FILE_READ_LIMIT + 1)
+        self.assertFalse(Vault.load(vault.path).from_backup)
+        self.assertTrue(backup.exists())
+        self.assertEqual(vault.keyring_only_in_backup(), [])
+        backup.write_text(older)
+        Vault.load(vault.path)
+        self.assertFalse(backup.exists())  # an older copy that reads is still removed
 
 
 # #1339: a computer-login envelope that only vault.json.bak holds (a save of add-keyring that failed between its two

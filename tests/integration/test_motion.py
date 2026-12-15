@@ -238,13 +238,18 @@ class MotionTest(unittest.TestCase):
         "  gBrowser.moveTabTo(tab, {tabIndex: 0});"
         "  await frame(); await frame();"
         "  const moved = read(tab);"
+        "  const tabExit = getComputedStyle(tab).getPropertyValue('--sidebar-motion-duration-exit').trim();"
         "  gBrowser.removeTab(tab, {animate: true});"
         "  const closing = read(tab);"
         "  const goneAtOnce = !tab.isConnected;"
-        "  for (let i = 0; i < 120 && tab.isConnected; i++) { await frame(); }"
-        "  done({vertical: gBrowser.tabContainer.verticalMode, opening, moved, closing, goneAtOnce,"
+        "  let framesToGo = 0;"
+        "  for (; framesToGo < 120 && tab.isConnected; framesToGo++) { await frame(); }"
+        "  done({vertical: gBrowser.tabContainer.verticalMode, opening, moved, closing, goneAtOnce, framesToGo, tabExit,"
         "    gone: !tab.isConnected,"
-        "    room: strip.getPropertyValue('--tab-dragover-transition').replace(/\\s+/g, ' ').trim()});"
+        "    room: strip.getPropertyValue('--tab-dragover-transition').replace(/\\s+/g, ' ').trim(),"
+        "    engineMajor: Number.parseInt(Services.appinfo.version, 10),"
+        "    verticalEnter: getComputedStyle(gBrowser.tabContainer).getPropertyValue('--sidebar-motion-duration-enter').trim(),"
+        "    verticalExit: getComputedStyle(gBrowser.tabContainer).getPropertyValue('--sidebar-motion-duration-exit').trim()});"
         "})().catch(e => done({error: String(e)}));"
     )
 
@@ -268,18 +273,34 @@ class MotionTest(unittest.TestCase):
         # The engine follows the system setting live (gReduceMotion); wait until it has.
         self.assertTrue(harness.wait_until(lambda: self.m.chrome("return window.gReduceMotion === arguments[0];", [on]), 10))
 
-    def test_06_in_the_vertical_list_a_tab_opens_and_closes_at_once(self):
-        """The motion map: in the vertical list the engine shows a new tab and removes a closed one at once, and
-        Nulavio adds nothing there (a tab's arrival is proposed and held for a real-desktop measurement, #555). A
-        moved tab does not move either."""
+    def test_06_in_the_vertical_list_a_closed_tab_is_gone_at_once(self):
+        """The motion map: a tab closing in the vertical list is gone at once, by decision (an exit would hold the next
+        close button under the pointer, where a second click lands). Through 161 the engine removes it at once. From 162
+        it would shrink the tab over --sidebar-motion-duration-exit: Horizon sets that to 0s on the tab, so no transition
+        starts and the engine removes the tab at its next frame; the launcher's exit keeps the collapse token. A tab's
+        arrival is the engine's: at once through 161, its height on the expand token from 162. Reduced motion: nothing
+        moves. A moved tab does not move."""
         try:
             for reduce in (False, True):
                 with self.subTest(reduced=reduce):
                     self.reduced(reduce)
                     got = self.tab_in("lateral")
                     self.assertTrue(got["vertical"])
-                    self.assertEqual((got["opening"], got["moved"], got["closing"]), ([], [], []))
-                    self.assertTrue(got["goneAtOnce"], "closing waited in the vertical list")
+                    self.assertEqual(got["moved"], [])
+                    self.assertEqual(got["closing"], [], "closing moved in the vertical list")
+                    self.assertEqual(got["tabExit"], "0s")
+                    self.assertTrue(got["gone"], "the closing tab never left")
+                    if reduce or got["engineMajor"] < 162:
+                        self.assertEqual(got["opening"], [])
+                        self.assertTrue(got["goneAtOnce"], "closing waited in the vertical list")
+                    else:
+                        properties = ["grid-template-rows", "padding-bottom", "padding-top"]
+                        self.assertEqual(sorted(a[2] for a in got["opening"]), properties)
+                        self.assertEqual(got["verticalEnter"], "220ms")
+                        self.assertEqual({a[3] for a in got["opening"]}, {220})
+                        self.assertEqual(got["verticalExit"], "160ms", "the launcher's exit lost the collapse token")
+                        # The engine's own path for a close with no transition: removed after the next flush.
+                        self.assertLessEqual(got["framesToGo"], 2, "closing waited in the vertical list")
         finally:
             self.m.chrome("Services.prefs.clearUserPref('ui.prefersReducedMotion');")
 

@@ -13,7 +13,8 @@ const browser = [...document.querySelectorAll("panel browser")].find(b =>
   b.closest("panel").state === "open" && b.currentURI?.spec.endsWith("/profiles/popup.html"));
 """
 CONTENTS = """
-if (document.documentElement.dataset.ready !== "true") return null;
+// The host can have its URL and width before the popup document has a root.
+if (document.documentElement?.dataset.ready !== "true") return null;
 const names = [...document.querySelectorAll(".popup__name")];
 const actions = [...document.querySelectorAll(".popup__footer > button:not([hidden])")];
 const width = document.documentElement.clientWidth;

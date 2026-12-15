@@ -79,6 +79,9 @@ ALLOWED_BY_KIND = {"routing": {"nulavio.routing.fallbackProfile", "nulavio.routi
 # it appears. A new call anywhere, even one that reuses a pinned name, changes a count and fails here
 # until it is reviewed: an option could otherwise reach a protection through another module.
 PREF_WRITERS = {
+    # at the Shell's start, in an engine no bridge started: a killed bridge's four temporary values, only with its
+    # "agent:pid" mark (#827, R36; test_the_ai_module_clears_only_a_killed_bridges_temporary_values)
+    "NulavioAI.sys.mjs": {"clearUserPref(name)": 1},
     "NulavioAccountRules.sys.mjs": {"setStringPref(OFFERED_PREF)": 1},  # which services were offered here (#220)
     # in an engine an agent drives only: the engine's Local Network Access and restoring a backup, on the default branch
     # and locked, never saved to the profile (#243, LOCAL_NETWORK_PREFS and AGENT_ENGINE_PREFS;
@@ -153,8 +156,13 @@ PREF_WRITERS = {
         "setBoolPref(PREF_PRIVATE)": 1,
     },
     # What's new (#198): the newest version this profile was told about, and the bar's own switch; no protection.
-    # #322: the engine's switches that keep the page's title out of the window's; only false is written (test_window_title)
-    "NulavioWindow.sys.mjs": {"clearUserPref(titlePref)": 1, "setBoolPref(titlePref)": 1},
+    # #322: the engine's switches that keep the page's title out of the window's; only false is written (test_window_title).
+    # #1490: marks Firefox's own introduced-button pref when sidebar-button is removed in Immersive so restart keeps it removed.
+    "NulavioWindow.sys.mjs": {
+        "clearUserPref(titlePref)": 1,
+        'setBoolPref("browser.toolbarbuttons.introduced.sidebar-button")': 1,
+        "setBoolPref(titlePref)": 1,
+    },
     "NulavioWhatsNew.sys.mjs": {"setBoolPref(PREF_NOTICE)": 1, "setStringPref(PREF_SEEN)": 3},
 }
 # Every nsIPrefBranch mutator, and Preferences.sys.mjs.
@@ -508,6 +516,24 @@ class PrefWriterInventoryTest(unittest.TestCase):
         self.assertLess(body.index("current === value"), body.index("defaults.setBoolPref"))
         self.assertIn("return Boolean(Services.env.get(WORKSPACE_ENV));", source)
 
+    def test_the_ai_module_clears_only_a_killed_bridges_temporary_values(self):
+        """#827: the Shell clears what a bridge writes in one of the user's profiles (the launcher's TEMPORARY_PREFS) and
+        nothing else, never in an engine a bridge started, and never a value an enterprise policy locked."""
+        from nulavio_launcher.ai import workspace
+
+        source = (SHELL / "modules" / "NulavioAI.sys.mjs").read_text(encoding="utf-8")
+        constants = dict(re.findall(r'^const (\w+_PREF) = "([\w.]+)";', source, re.M))
+        listed = re.search(r"^const TEMPORARY_PREFS = \[(.*)\];$", source, re.M).group(1).split(", ")
+        names = {item.strip('"') if item.startswith('"') else constants[item] for item in listed}
+        self.assertEqual(names, set(workspace.TEMPORARY_PREFS))
+        body = source[source.index("  async clearStaleMarks() {") : source.index("  overview() {")]
+        self.assertIn("if (Services.env.get(WORKSPACE_ENV) || !Services.prefs.getStringPref(WORKSPACE_PREF, ", body)
+        self.assertIn('"").includes(":")', body)
+        self.assertIn("|| (await this.workspaceAgent())) {", body)
+        self.assertIn("for (const name of TEMPORARY_PREFS) {", body)
+        self.assertIn("if (Services.prefs.prefHasUserValue(name) && !Services.prefs.prefIsLocked(name)) {", body)
+        self.assertEqual(source.count("Services.prefs.clearUserPref("), 1)
+
     def test_the_meetings_module_writes_only_the_meeting_apps_switches(self):
         source = (SHELL / "modules" / "NulavioMeetings.sys.mjs").read_text(encoding="utf-8")
         self.assertIn('export const SCHEMES = Object.freeze(["zoommtg", "zoomus", "msteams"]);', source)
@@ -529,10 +555,16 @@ class PrefWriterInventoryTest(unittest.TestCase):
         self.assertIn("Services.prefs.setBoolPref(titlePref, false);", body)  # never true
         self.assertIn("} else if (changed && Services.prefs.prefHasUserValue(titlePref)", body)  # never cleared at a start
         self.assertIn("if (Services.prefs.prefIsLocked(titlePref)) {", body)
-        rest = source.replace("Services.prefs.setBoolPref(titlePref, false);", "").replace(
-            "Services.prefs.clearUserPref(titlePref);", ""
+        rest = (
+            source.replace("Services.prefs.setBoolPref(titlePref, false);", "")
+            .replace("Services.prefs.clearUserPref(titlePref);", "")
+            .replace('Services.prefs.setBoolPref("browser.toolbarbuttons.introduced.sidebar-button", true);', "")
         )
         self.assertEqual(WRITER.findall(rest), [])
+        # #1490: the introduced-button marker is written only inside the Immersive removal guard, never when locked.
+        guard = source[source.index("  #keepVerticalTabsOnButtonRemoval() {") : source.index("  #loadSheet(win) {")]
+        self.assertIn('Services.prefs.setBoolPref("browser.toolbarbuttons.introduced.sidebar-button", true);', guard)
+        self.assertIn('!Services.prefs.prefIsLocked("browser.toolbarbuttons.introduced.sidebar-button")', guard)
 
     def test_the_appearance_module_writes_only_inside_set(self):
         source = (SHELL / "modules" / "NulavioPersonalise.sys.mjs").read_text(encoding="utf-8")

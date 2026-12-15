@@ -24,15 +24,17 @@
    own commands do, and without the tools, or with the staged files still there afterwards, it is not started. That
    folder is looked for first, and anything but a folder there is not handed to the helper: it is refused. A profile
    that is running already is reused as it is, without the helper, whose undo would run under its engine (#1033).
+   An unlocked profile is held by the tools, when they are there, from just before its launch until its engine has it,
+   so its auto-lock watcher does not unmount it under the starting engine (hold, #1108).
 
-   It talks to the same Vault helper as the unlock page (NulavioVault.helper: `status`, `unlock`), and
+   It talks to the same Vault helper as the unlock page (NulavioVault.helper: `status`, `unlock`; holdForStart), and
    its words are the unlock page's, in Fluent (l10n/<locale>/nulavio/chooser.ftl). The phone is not
    offered here: its session needs the Shell. A secret goes from the field to the helper's stdin and
    the field is emptied; nothing else keeps it. */
 
 import { recoveryGuide } from "../lib/recovery-guide.mjs";
 
-const { helper } = ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioVault.sys.mjs");
+const { helper, holdForStart } = ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioVault.sys.mjs");
 const { profileLockState, PLAIN, LOCKED, UNLOCKED } = ChromeUtils.importESModule(
   "resource://builtin-addons/nulavio-shell/modules/NulavioVaultState.sys.mjs"
 );
@@ -49,8 +51,9 @@ const SETTLED = { finished: "recovery-finished", undone: "recovery-undone", unse
 const UNAVAILABLE = new Set(["tools-missing", "storage-unavailable", "helper-failed"]);
 // The helper's refusals of what is at `P.plaintext-migrating` for what it is, each with a notice of its own
 // (stagingRefused): wherever the chooser meets one, its `status` before the lock state, its `status` for a locked
-// profile, or the unlock step's `unlock`, an entry that came after the chooser's own look included (#1132).
-const STAGING = new Set(["staging-refused", "staging-unproven", "profile-folder-refused"]);
+// profile, or the unlock step's `unlock`, an entry that came after the chooser's own look included (#1132). And a folder
+// there with a file system mounted inside it, the helper's "storage-failed" said as "staging-mounted-inside" (#1493).
+const STAGING = new Set(["staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside"]);
 
 // -- words ----------------------------------------------------------------------------------------
 
@@ -65,7 +68,9 @@ const IDS = [
   "recovery-finished", "recovery-undone", "recovery-unsettled", "recovery-unknown", "not-recorded", "locked-again",
   "open-unread", "copy-guide", "guide-copied", "guide-copy-failed",
   "must-choose", "agent-headline", "agent-window", "migrating-headline", "migrating", "staging-refused-headline",
-  "staging-unproven-headline", "profile-folder-refused-headline", "other-mount-headline",
+  "staging-unproven-headline", "profile-folder-refused-headline", "staging-mounted-inside-headline", "other-mount-headline",
+  "busy-headline", "busy",
+  "helper-failed-headline", "helper-failed",
 ];
 let l10n = null;
 const words = new Map();
@@ -104,36 +109,140 @@ function real(path) {
 // /proc's files stat as empty, and without maxBytes IOUtils reads no more than a file's size: nothing (#1080).
 // A mount table line is about 100 bytes, a container's overlay a few thousand: room for thousands of mounts.
 const MOUNT_TABLE_BYTES = 4 * 1024 * 1024;
+// A handle's /proc/self/fdinfo is a few lines; the bound only gives the read a size.
+const FDINFO_BYTES = 4096;
+// open(2)'s flags for a handle that opens nothing in the file system it reaches (#1495). The same on every
+// architecture Nulavio is built for (x86_64, aarch64): O_PATH and O_CLOEXEC are asm-generic's there, where O_DIRECTORY
+// and O_NOFOLLOW differ, so those two are left out. Neither is needed: only a mount that is a row at P counts as
+// reached, so a handle that followed a link put at P (or reached anything else) reaches no row there, and is refused.
+const O_PATH = 0o10000000;
+const O_CLOEXEC = 0o2000000;
+let libc = null;
 
 /**
- * Whether a gocryptfs volume is mounted at `path`, with no other file system there (/proc/self/mountinfo, whose paths
- * escape spaces and the like), by the mount table's type field, as the launcher's mount_kinds (#984): another file
- * system there (SSHFS, a bind mount), alone or over or under a volume, is never the profile's open volume, and this
- * throws. Two volumes there read as open, as for `status` and `nulavio run`; only the helper's undo of an interrupted
- * protection asks for one alone (#1096 review, round 3). A table that fills the bound, which may have been cut short,
- * and one that cannot be read throw too.
+ * open(2) and close(2) from the C library, through js-ctypes as NulavioEngineLock reads a link ("a.out", #1448), for a
+ * handle on P whose mount can be read (#1495): the Shell's file APIs give none. open() answers -1 when it cannot take
+ * one.
+ */
+function syscalls() {
+  if (!libc) {
+    const { ctypes } = ChromeUtils.importESModule("resource://gre/modules/ctypes.sys.mjs");
+    const lib = ctypes.open("a.out");
+    const { default_abi, int, char } = ctypes;
+    libc = {
+      // path, flags, mode (unused without O_CREAT): declared with its mode, as Mozilla's own OS.File declared it.
+      open: lib.declare("open", default_abi, int, char.ptr, int, int),
+      close: lib.declare("close", default_abi, int, int),
+    };
+  }
+  return libc;
+}
+
+/**
+ * The id of the mount the open handle `fd` is on, as the mount table's first field writes it: `mnt_id` in
+ * /proc/self/fdinfo, as the launcher's _mount_id() reads it (#992, #1502). null when it cannot be read, has no
+ * `mnt_id`, or one that is not a number: then no row at P is the one reached.
+ */
+async function mountOf(fd) {
+  let info;
+  try {
+    info = new TextDecoder().decode(await IOUtils.read(`/proc/self/fdinfo/${fd}`, { maxBytes: FDINFO_BYTES }));
+  } catch {
+    return null;
+  }
+  for (const line of info.split("\n")) {
+    const [name, value = ""] = line.split(":");
+    if (name === "mnt_id") {
+      return /^\d+$/.test(value.trim()) ? value.trim() : null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Whether this profile's own gocryptfs volume is mounted at `path`, with no other file system there
+ * (/proc/self/mountinfo, whose paths escape spaces and the like), by the launcher's own_volume_refusal() since #992,
+ * which `status`, `nulavio run`, the AI Bridge and an unlock go by: false with nothing at P; true only when the
+ * profile is open there; and otherwise this throws. Another file system there (SSHFS, a bind mount), alone or over or
+ * under a volume, is never the profile's open volume (#984). The volume seen at P is the mount a lookup of P reaches
+ * (#1495): a handle on P is taken first, the id of the mount it is on read from /proc/self/fdinfo, and the table read
+ * after it, so a mount made later is in the table and not taken for reached. That row must be one no other row at P
+ * covers, a gocryptfs volume served from this profile's own P.vault/cipher (named as given or with its parent
+ * resolved, as gocryptfs keeps the path it was given, the source compared byte for byte after the table's escapes are
+ * undone, as the launcher's _own_source(); not another encrypted folder's volume, #1455), with the whole of it (mount
+ * root "/", not a bind mount of one of its folders), and no other row of the whole volume under it in the stack at P
+ * (not the volume bind-mounted over itself). A volume whose row is at P while the lookup reaches a file system mounted
+ * over a folder above P, a handle that cannot be taken or whose mount cannot be read, and a row reached that another
+ * row at P covers are not the volume either. Another folder's volume under the profile's own is hidden by it: open.
+ * A peer of the volume at the same path (a folder above P bind-mounted over itself on a shared mount tree) is not
+ * under it: the one reached is open. A table that fills the bound, which may have been cut short, and one that cannot
+ * be read throw too.
  */
 async function mounted(path) {
   const unescape = field => field.replace(/\\([0-7]{3})/g, (_m, octal) => String.fromCharCode(parseInt(octal, 8)));
   // Names compared byte for byte, as the launcher's (os.fsdecode): windows-1252 gives each of the 256 bytes its own
   // character, where UTF-8 would read a byte that is not UTF-8 as U+FFFD, as a name with U+FFFD in it (#1096 review).
   const bytewise = new TextDecoder("windows-1252");
-  const wanted = bytewise.decode(new TextEncoder().encode(real(path)));
-  const table = await IOUtils.read("/proc/self/mountinfo", { maxBytes: MOUNT_TABLE_BYTES });
+  const bytes = name => bytewise.decode(new TextEncoder().encode(name));
+  const where = real(path);
+  const wanted = bytes(where);
+  // The launcher's Container._own_source(): P.vault/cipher beside the folder as given, and beside its resolved parent.
+  const cipher = parent => PathUtils.join(parent, `${PathUtils.filename(path)}.vault`, "cipher");
+  const own = new Set([cipher(PathUtils.parent(path)), cipher(real(PathUtils.parent(path)))].map(bytes));
+  const { open, close } = syscalls();
+  const fd = open(where, O_PATH | O_CLOEXEC, 0);
+  let reached = null;
+  let table;
+  try {
+    reached = fd >= 0 ? await mountOf(fd) : null;
+    table = await IOUtils.read("/proc/self/mountinfo", { maxBytes: MOUNT_TABLE_BYTES });
+  } finally {
+    if (fd >= 0) {
+      close(fd);
+    }
+  }
   if (table.length >= MOUNT_TABLE_BYTES) {
     throw new Error("the mount table is larger than it is read");
   }
-  const kinds = [];
+  const rows = [];
   for (const line of bytewise.decode(table).split("\n")) {
     const [head, after = ""] = line.split(" - ");
-    if (unescape(head.split(" ")[4] ?? "") === wanted) {
-      kinds.push(after.split(" ")[0]);
+    const fields = head.split(" ");
+    if (unescape(fields[4] ?? "") === wanted) {
+      const [kind, source = ""] = after.split(" ");
+      rows.push({ mount: fields[0], parent: fields[1], root: fields[3], kind, source });
     }
   }
-  if (kinds.some(kind => kind !== "fuse.gocryptfs")) {
+  if (rows.some(row => row.kind !== "fuse.gocryptfs")) {
     throw new Error("another file system is mounted at the profile's folder");
   }
-  return kinds.length > 0;
+  if (!rows.length) {
+    return false;
+  }
+  // The launcher's _own_refusal(): the row reached (_reached_row), else the table's visible one (_visible_row).
+  const covered = new Set(rows.map(row => row.parent));
+  const uncovered = rows.filter(row => !covered.has(row.mount));
+  const top = reached === null ? undefined : uncovered.findLast(row => row.mount === reached);
+  const shown = top ?? uncovered.at(-1);
+  const whole = row => row.kind === "fuse.gocryptfs" && row.root === "/" && own.has(unescape(row.source));
+  if (!shown || !own.has(unescape(shown.source))) {
+    throw new Error("a volume of another encrypted folder is mounted at the profile's folder");
+  }
+  if (shown.root !== "/") {
+    throw new Error("a folder of the profile's volume, not the whole volume, is mounted at the profile's folder");
+  }
+  if (!top) {
+    throw new Error("the profile's folder does not reach its volume");
+  }
+  const byId = new Map(rows.map(row => [row.mount, row]));
+  const seen = new Set([top.mount]);
+  for (let below = byId.get(top.parent); below && !seen.has(below.mount); below = byId.get(below.parent)) {
+    if (whole(below)) {
+      throw new Error("the profile's volume is mounted at its folder more than once");
+    }
+    seen.add(below.mount);
+  }
+  return true;
 }
 
 /**
@@ -213,8 +322,9 @@ async function status(profile) {
 
 /**
  * id -> { protected, locked, label }, from each profile's files; one that could not be read is left out, except a
- * protected one whose mount table could not be read or has another file system at its folder: protected, its lock
- * state unknown (locked null, no label), so it still keeps the start-up checkbox from being a choice (mustChoose).
+ * protected one whose mount table could not be read or has another file system, or another encrypted folder's volume,
+ * at its folder (mounted): protected, its lock state unknown (locked null, no label), so it still keeps the start-up
+ * checkbox from being a choice (mustChoose).
  */
 export async function lockStates(profiles) {
   await loadWords().catch(e => console.error("Nulavio chooser: words", e)); // the cards are drawn either way
@@ -387,8 +497,11 @@ function unlockDialog(document, profile, state, texts) {
       // it for two minutes: it is opened only if it is still unlocked, and unlocked again only if it is locked. A lock
       // state that cannot be read (a mount table that cannot be read or fills its bound, another file system at the
       // folder: lockState) is not "locked" (#1099): said as an error, under beforeLaunch's headline for it, with no
-      // step to unlock it again, and not started. The note stays after it: the replacement was settled all the same,
-      // and "unexpected" ("Nothing was changed") in its place would say otherwise.
+      // step to unlock it again, and not started. The note stays after it: what it says of the replacement still holds,
+      // and "unexpected" ("Nothing was changed") in its place would not say it. Locked again, the step to unlock it
+      // is offered again with the note after its words (#1398), said once firstStep has set the step up (its own words
+      // would clear the line): a replacement finished or undone is not noted again by the next unlock; one left
+      // pending (unsettled, or unknown and not saved) is tried again by the next unlock from locked, with its own note.
       const open = async () => {
         let now;
         try {
@@ -412,7 +525,7 @@ function unlockDialog(document, profile, state, texts) {
         }
         submit.type = "submit";
         firstStep();
-        say(t("locked-again"), "warn");
+        say(`${t("locked-again")} ${t(note)}${unrecorded}`, "warn");
       };
       submit.addEventListener("click", open);
       say(`${t(note)}${unrecorded}`, "warn");
@@ -578,7 +691,9 @@ function visiblePath(path) {
  * with `kind` "staging-unproven" (#1181), a folder whose records match this profile's protection beside a protected
  * copy that cannot be shown to be complete: keep both. Or, with `kind` "profile-folder-refused" (#1192), a folder there
  * beside a profile's folder that is a file, a link or another user's: that folder named too (`folder`, written out as
- * the entry is), and nothing to move. Every notice is given both paths; each uses the ones its words name.
+ * the entry is), and nothing to move. Or, with `kind` "staging-mounted-inside" (#1493), a folder there with a file system
+ * mounted at a folder inside it, which may be the protection's own: nothing to move, the mount included, as `nulavio run`
+ * says it. Every notice is given both paths; each uses the ones its words name.
  */
 async function stagingRefused(document, profile, kind = "staging-refused") {
   const entry = PathUtils.join(PathUtils.parent(profile.path), `${PathUtils.filename(profile.path)}.plaintext-migrating`);
@@ -587,6 +702,74 @@ async function stagingRefused(document, profile, kind = "staging-refused") {
     path: true,
     actions: recoveryGuide(document, t("copy-guide"), t("guide-copied"), t("guide-copy-failed")),
   });
+}
+
+/**
+ * Whether this is the chooser a plain start shows (the engine's startup dialog, given its return block as its first
+ * argument, as profile-selector.mjs's isStartupUI reads it): the engine then starts the profile chosen itself, once the
+ * window closes, with nothing of the Shell in between.
+ */
+function atStartup(document) {
+  const block = globalThis.Ci?.nsIDialogParamBlock;
+  return Boolean(block) && document.defaultView?.arguments?.[0] instanceof block;
+}
+
+/**
+ * Before the engine starts on a profile read as unlocked (#1108): the Vault's tools hold it (NulavioVault's
+ * holdForStart, under the profile's state lock) until that engine has it, so its auto-lock watcher, whose grace period
+ * may end in that moment, does not unmount it under the starting engine, which would find the bare, read-only folder.
+ * true once held, when the tools are not there (an unlocked profile never needed them to start), and from a running
+ * profile's chooser, whose launch is held by the Shell's own check (atStartup). LOCKED when its
+ * volume is gone by now: the caller asks for it as for a locked profile. Otherwise nothing is started, and a notice
+ * says why (false): another change to the profile in progress ("hold-busy"), the tools not answering ("helper-failed":
+ * they are there, since without them the profile starts unheld, so not the "missing" words, #1464), a file system
+ * mounted inside the staged folder, which the hold meets as it settles the profile ("staging-mounted-inside": the notice
+ * that names that folder, as for the same refusal met by `status`, #1493, #1532), or anything else.
+ */
+async function hold(document, profile) {
+  if (!atStartup(document)) {
+    // Opened from a running profile, the chooser hands the launch to the engine's launchInstance, which the Shell's
+    // profile menus guard (NulavioProfiles' #launchChecked): that check holds the profile itself, just before it starts
+    // the engine, and a hold here, kept until an engine has the profile, would keep that one from the lock.
+    return true;
+  }
+  try {
+    await holdForStart(profile.path);
+    return true;
+  } catch (e) {
+    if (e?.code === "locked") {
+      console.error("Nulavio chooser: locked before its start", e);
+      return LOCKED;
+    }
+    console.error("Nulavio chooser: hold", e);
+    await loadWords();
+    if (e?.code === "hold-busy") {
+      return await noticeDialog(document, t("busy-headline"), t("busy"));
+    }
+    if (e?.code === "helper-failed") {
+      return await noticeDialog(document, t("helper-failed-headline"), t("helper-failed"));
+    }
+    if (e?.code === "staging-mounted-inside") {
+      return await stagingRefused(document, profile, e.code);
+    }
+    if (UNAVAILABLE.has(e?.code ?? "")) {
+      return await noticeDialog(document, t("unavailable-headline"), t("storage-missing"));
+    }
+    return await noticeDialog(document, t("unread-headline"), t("unexpected"));
+  }
+}
+
+/**
+ * hold() for a profile this window has just seen unlocked (its unlock step, or the helper's `status`): its volume gone
+ * by now, it is said to have locked again, and the person chooses it again to unlock it.
+ */
+async function heldOrSaid(document, profile) {
+  const held = await hold(document, profile);
+  if (held !== LOCKED) {
+    return held;
+  }
+  await loadWords();
+  return await noticeDialog(document, t("headline"), t("locked-again"));
 }
 
 // One launch is asked about at a time in a chooser window: a second activation while the first is still
@@ -647,7 +830,8 @@ export async function beforeLaunch(document, profile) {
         if (STAGING.has(e?.code)) {
           // "staging-refused": a folder of another user's, a mount (#1069), or one beside a P with files (#1131);
           // "staging-unproven": this profile's, beside an unproven protected copy (#1181); "profile-folder-refused": P
-          // is a file, a link or another user's, and is named (#1192).
+          // is a file, a link or another user's, and is named (#1192); "staging-mounted-inside": a folder with a file
+          // system mounted inside it, which may be the protection's own (#991, #1493).
           return await stagingRefused(document, profile, e.code);
         }
         // It could not be settled (another file system at P, say).
@@ -675,8 +859,15 @@ export async function beforeLaunch(document, profile) {
       await loadWords();
       return await noticeDialog(document, t("unread-headline"), t("unexpected"));
     }
-    if (state !== LOCKED) {
-      return true; // no password, or already unlocked: nothing to ask, and nothing needed from the Vault's tools
+    if (state === PLAIN) {
+      return true; // no password: nothing to ask, and nothing needed from the Vault's tools
+    }
+    if (state === UNLOCKED) {
+      // Already unlocked: held until the engine has it (#1108), or, its volume gone meanwhile, asked for as locked.
+      const held = await hold(document, profile);
+      if (held !== LOCKED) {
+        return held;
+      }
     }
     await loadWords();
     let answer;
@@ -706,8 +897,12 @@ export async function beforeLaunch(document, profile) {
     if (!answer.encrypted || !answer.locked) {
       // The tools see it otherwise than its files did a moment ago (it was unlocked meanwhile, or asking
       // them undid an interrupted protection): read again, and start it only if it is not locked now.
-      if ((await lockState(profile.path).catch(() => LOCKED)) !== LOCKED) {
+      const now = await lockState(profile.path).catch(() => LOCKED);
+      if (now === PLAIN) {
         return true;
+      }
+      if (now === UNLOCKED) {
+        return await heldOrSaid(document, profile);
       }
       return await noticeDialog(document, t("unread-headline"), t("unexpected"));
     }
@@ -715,7 +910,11 @@ export async function beforeLaunch(document, profile) {
     const texts = { explain: await named("explain", profile), open: await named("open", profile) };
     const unlocked = await unlockDialog(document, profile, { methods }, texts);
     // The unlock was refused at the staging path: its dialog is closed, and the notice takes its place (#1132).
-    return STAGING.has(unlocked) ? await stagingRefused(document, profile, unlocked) : unlocked;
+    if (STAGING.has(unlocked)) {
+      return await stagingRefused(document, profile, unlocked);
+    }
+    // Unlocked here: held until the engine has it too (#1108).
+    return unlocked === true ? await heldOrSaid(document, profile) : unlocked;
   } finally {
     asking.delete(document);
   }

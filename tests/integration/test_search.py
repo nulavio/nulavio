@@ -791,7 +791,11 @@ class SearchPrivacyTest(unittest.TestCase):
         self.assertEqual(self.server.cookies["/search-cookie"], "sid=normal-session", "the positive control: a normal search")
         self.m.chrome("gBrowser.removeTab(gBrowser.selectedTab);")
         before = len(self.server.requests_to("/search-cookie"))
-        self.m.chrome("OpenBrowserWindow({private: true});")
+        # Marionette goes back to a normal window's tab: the search below finds the private window itself, and the
+        # cleanup closes it from there.
+        normal = set(self.m.window_handles())
+        harness.open_private_window(self.m)
+        self.m.switch_to(next(iter(normal)))
         windows = "[...Services.wm.getEnumerator('navigator:browser')]"
         private = f"return {windows}.some(w => PrivateBrowsingUtils.isWindowPrivate(w) && w.gBrowser);"
         self.assertTrue(harness.wait_until(lambda: self.m.chrome(private), 10))

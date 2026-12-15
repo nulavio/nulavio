@@ -207,7 +207,13 @@ class NativeSettingsTest(unittest.TestCase):
         engine_privacy = [g for g in privacy if not g.startswith("nulavio")]
         self.assertEqual(engine_privacy[:3], ["securityPrivacyStatus", "securityPrivacyWarnings", "etpStatus"], privacy)
         self.assertIn("dnsOverHttps", engine_privacy)
-        self.assertIn("cookiesAndSiteData2", engine_privacy)
+        # Firefox 161 registers the migrated and replacement groups separately. Firefox 162
+        # consolidates them under the original group ID. Exactly one remains in either engine.
+        self.assertEqual(
+            len({"cookiesAndSiteData", "cookiesAndSiteData2"} & set(engine_privacy)),
+            1,
+            engine_privacy,
+        )
         passwords = self.groups("panePasswordsAutofill")
         self.assertEqual(passwords[:2], ["nulavioPasswordManager", "passwords"], passwords)
         search = self.groups("paneSearch")

@@ -276,34 +276,10 @@ class DownloadsIndicatorTest(unittest.TestCase):
         self.expect_program(True)
 
     def open_private_window(self):
-        target = self.run_js("""
-          // Completion warnings can create unrelated public tabs concurrently.
-          // Include one deliberately: the first new tab is not a window identity.
-          gBrowser.addTrustedTab('about:blank');
-          const win=OpenBrowserWindow({private:true});
-          if(!win.gBrowserInit?.delayedStartupFinished) await new Promise(resolve=>{
-            const observer=(subject,topic)=>{
-              if(subject===win){Services.obs.removeObserver(observer,topic);resolve();}
-            };
-            Services.obs.addObserver(observer,'browser-delayed-startup-finished');
-          });
-          return String(win.browsingContext.id);
-        """)
-
-        def find_target():
-            for handle in self.m.window_handles():
-                try:
-                    self.m.switch_to(handle)
-                    if self.m.chrome("return String(window.browsingContext.id)===arguments[0];", [target]):
-                        return handle
-                except MarionetteError as error:
-                    if "no such window" not in str(error):
-                        raise
-            return None
-
-        handle = harness.wait_until(find_target, 15)
-        self.assertTrue(handle, target)
-        self.m.switch_to(handle)
+        # Completion warnings can create unrelated public tabs concurrently. Include one deliberately: the helper
+        # takes the handle of the window it opened (#1364, #1418), not the first new tab.
+        self.m.chrome("gBrowser.addTrustedTab('about:blank');")
+        handle = harness.open_private_window(self.m)
         self.m.chrome("DownloadsIndicatorView.ensureInitialized();")
         self.assertTrue(self.state()["private"])
         return handle

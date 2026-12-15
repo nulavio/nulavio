@@ -352,11 +352,7 @@ class ShellTest(unittest.TestCase):
     def test_06_private_download_warns_in_a_private_window(self):
         if self.state.get("temporary"):
             self.skipTest("temporary add-ons do not run in private windows without the user's permission")
-        before = set(self.m.window_handles())
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        private_tab = harness.wait_until(lambda: self.new_handles(before), timeout=15)
-        self.assertTrue(private_tab, "private window did not open")
-        self.m.switch_to(private_tab[0])
+        harness.open_private_window(self.m)  # ready before the navigation below (#1364, #1418)
         self.m.navigate(self.server.url("/page/private-download-start"))
         target = self.session.downloads / "nulavio-setup.AppImage"
         target.unlink(missing_ok=True)

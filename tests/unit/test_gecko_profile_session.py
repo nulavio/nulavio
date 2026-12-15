@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -59,8 +60,15 @@ class StartTest(unittest.TestCase):
         return s
 
     def start(self, s, *urls, **kwargs):
-        with mock.patch.object(harness.subprocess, "Popen") as popen:
+        # `start()` opens NULAVIO_TEST_ENGINE_LOG before the launch: a developer's debugging variable would be opened
+        # (and created) by the unit suite, or fail it where it names a directory (#913). Empty, the engine's output goes
+        # to DEVNULL, as without it.
+        with (
+            mock.patch.dict(os.environ, {"NULAVIO_TEST_ENGINE_LOG": ""}),
+            mock.patch.object(harness.subprocess, "Popen") as popen,
+        ):
             self.assertEqual(s.start(*urls, **kwargs), "client")
+        self.assertIs(popen.call_args.kwargs["stdout"], subprocess.DEVNULL)
         return popen.call_args.args[0]
 
     def test_the_default_start_makes_the_one_argument_call_a_site_tool_overrides(self):
@@ -74,6 +82,16 @@ class StartTest(unittest.TestCase):
         command = self.start(s, "http://127.0.0.1:1/a", first_run=True)
         self.assertEqual(s.calls, [("both", s.profile_dir, True)])
         self.assertEqual(command, ["/nonexistent/nulavio", "-P", "Pessoal", "http://127.0.0.1:1/a"])
+
+    def test_a_developer_s_engine_log_is_neither_opened_nor_created(self):
+        # #913: with NULAVIO_TEST_ENGINE_LOG naming a directory the mocked launch failed (IsADirectoryError), and
+        # naming a file that was not there it created that file.
+        logs = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="nulavio-gps-unit-")))
+        (logs / "a-directory").mkdir()
+        for log in (logs / "a-directory", logs / "engine.log"):
+            with self.subTest(log=log.name), mock.patch.dict(os.environ, {"NULAVIO_TEST_ENGINE_LOG": str(log)}):
+                self.assertEqual(self.start(self.session(OneArgument)), ["/nonexistent/nulavio", "-P", "Pessoal"])
+        self.assertEqual(sorted(p.name for p in logs.iterdir()), ["a-directory"], "the unit suite created the log")
 
 
 class CleanupOrderTest(unittest.TestCase):
@@ -740,8 +758,14 @@ class UnreadableProcessTest(unittest.TestCase):
             return verdict
 
         self.session.attribution = execs_after_the_first_look
-        with self.assertRaisesRegex(RuntimeError, rf"left processes \[{pid}\] and still mounted \[\]"):
+        with self.assertRaisesRegex(RuntimeError, r"left processes \[[\d, ]*\] and still mounted \[\]") as raised:
             self.session.cleanup()
+        # The helper is among those left, not the only one: a process of this user that is not dumpable and started
+        # after the session, another test run's helper on the same machine, is one that might be the session's too
+        # (#1399). Any other one left is not the session's.
+        left = [int(each) for each in re.findall(r"\d+", re.search(r"left processes \[([\d, ]*)\]", str(raised.exception))[1])]
+        self.assertIn(pid, left)
+        self.assertEqual([each for each in left if each != pid and self.session.is_session_process(each)], [])
         self.assertTrue(readable(), "the case is not made: the helper still runs the first program")
         self.assertTrue(self.session.tmp.exists(), "the folder was removed while one of the session's processes ran")
         self.assertFalse(self.ended(pid))

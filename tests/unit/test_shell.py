@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "build"))
@@ -306,6 +307,10 @@ class PrivilegedApiTest(unittest.TestCase):
             "name-taken",
             "no-window",
             "not-found",
+            # A folder at P.plaintext-migrating with a file system mounted inside it (#1493): the Vault's helper() says
+            # the helper's "storage-failed" for it so, and the profile panel's switchTo() refuses the same profile with
+            # it; its words name that folder and say to move nothing, which reads right for both.
+            "staging-mounted-inside",
             "unknown-provider",
         }
     )
@@ -323,14 +328,16 @@ class PrivilegedApiTest(unittest.TestCase):
         self.assertEqual(self.SHARED_ERROR_CODES - set(shared), set(), "an allowed code is no longer shared")
 
 
-# experiments/profiles/parent.js under Node, with stand-ins for the engine: ExtensionAPIPersistent as Firefox 161 has it
-# (ExtensionCommon.sys.mjs: registerEventListener for a live page's listener, primeListener for a suspended page's, both
-# through PERSISTENT_EVENTS), an EventManager that keeps what it was built with, and a module whose subscribers a test
-# calls as the engine's profile notifications do.
-PROFILES_EVENT_DRIVER = r"""
+# An experiment's parent.js with a persistent onChanged (profiles, #1376; personalise, #1378) under Node, with stand-ins
+# for the engine: ExtensionAPIPersistent as Firefox 161 has it (ExtensionCommon.sys.mjs: registerEventListener for a live
+# page's listener, primeListener for a suspended page's, both through PERSISTENT_EVENTS), an EventManager that keeps what
+# it was built with, and a module (exported under the name given) whose subscribers a test calls as the engine's
+# notifications do. Arguments: the parent.js, the API's global name, the module's export name.
+PERSISTENT_EVENT_DRIVER = r"""
 const vm = await import("node:vm");
 const { readFileSync } = await import("node:fs");
 const source = readFileSync(process.argv[1], "utf8");
+const [apiName, exportName] = process.argv.slice(2);
 const subscribers = new Set();
 const NulavioProfiles = {
   guardLaunches() {},
@@ -373,7 +380,7 @@ const sandbox = {
       }
     },
   },
-  ChromeUtils: { importESModule: () => ({ NulavioProfiles }) },
+  ChromeUtils: { importESModule: () => ({ [exportName]: NulavioProfiles }) },
 };
 vm.createContext(sandbox);
 vm.runInContext(source, sandbox);
@@ -382,7 +389,7 @@ const fireOf = () => {
   fire.async = () => { fire.calls += 1; return Promise.resolve(); };
   return fire;
 };
-const api = new sandbox.nulavioProfiles({ id: "shell@nulavio.net" });
+const api = new sandbox[apiName]({ id: "shell@nulavio.net" });
 const context = { envType: "addon_parent" };
 api.getAPI(context);
 const made = built.find(params => params.event === "onChanged" || String(params.name).endsWith(".onChanged"));
@@ -429,11 +436,13 @@ class ProfilesPersistentEventTest(unittest.TestCase):
     while the page is suspended (tests/integration/test_profiles.py test_09b checks it on the engine)."""
 
     PARENT = SHELL / "experiments" / "profiles" / "parent.js"
+    API = "nulavioProfiles"  # the manifest's experiment_apis key
+    EXPORT = "NulavioProfiles"
 
     @classmethod
     def setUpClass(cls):
         done = subprocess.run(
-            ["node", "--input-type=module", "-e", PROFILES_EVENT_DRIVER, str(cls.PARENT)],
+            ["node", "--input-type=module", "-e", PERSISTENT_EVENT_DRIVER, str(cls.PARENT), cls.API, cls.EXPORT],
             capture_output=True,
             text=True,
             timeout=60,
@@ -444,7 +453,7 @@ class ProfilesPersistentEventTest(unittest.TestCase):
     def test_the_event_is_named_by_module_and_event_for_the_engine_to_persist(self):
         self.assertTrue(self.out["persistentClass"], "the API is not an ExtensionAPIPersistent")
         manager = self.out["manager"]
-        self.assertEqual(manager["module"], "nulavioProfiles")
+        self.assertEqual(manager["module"], self.API)
         self.assertEqual(manager["event"], "onChanged")
         self.assertTrue(manager["extensionApiIsTheInstance"], manager)
         self.assertTrue(manager["sameContext"], manager)
@@ -476,6 +485,73 @@ class ProfilesPersistentEventTest(unittest.TestCase):
         self.assertEqual(primed["afterConvert"], {"primed": 1, "woken": 1})
         self.assertEqual(primed["afterUnregister"], 0)
         self.assertIsNone(self.out["unknownEvent"])
+
+
+@requires_node
+class PersonalisePersistentEventTest(ProfilesPersistentEventTest):
+    """#1378: nulavioPersonalise.onChanged, whose only background listener redraws the ink of the toolbar's profile
+    icon, was a plain EventManager too: a light/dark change made while the Shell's event page was suspended left the
+    icon in the other scheme's ink until something else woke the page. It is persistent now, as nulavioProfiles' is
+    (the same checks, on its own parent.js); PersonaliseSubscribeTest runs it over the real module
+    (tests/integration/test_profiles.py SuspendedShellInkTest checks it on the engine)."""
+
+    PARENT = SHELL / "experiments" / "personalise" / "parent.js"
+    API = "nulavioPersonalise"
+    EXPORT = "NulavioPersonalise"
+
+
+@requires_node
+class PersonaliseSubscribeTest(unittest.TestCase):
+    """#1378: NulavioPersonalise.subscribe called its listener once its pref observers were in place, to read again
+    whatever changed before. With onChanged persistent, the engine subscribes again each time the Shell's event page is
+    suspended (a primed listener), so that call would wake the page after every suspension. Subscribing calls nothing by
+    itself now; every subscriber reads state() for what is in effect (background.js at its start, lib/appearance.js
+    after adding its listener, the settings page's look source in the same turn). tests/lib/personalise_subscribe_driver.mjs
+    runs the real module, then the real parent.js over it, against stand-ins for the engine."""
+
+    @classmethod
+    def setUpClass(cls):
+        done = subprocess.run(
+            [
+                "node",
+                str(ROOT / "tests" / "lib" / "personalise_subscribe_driver.mjs"),
+                str(SHELL / "modules" / "NulavioPersonalise.sys.mjs"),
+                str(SHELL / "experiments" / "personalise" / "parent.js"),
+                str(SHELL / "shared" / "options.json"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        cls.out = json.loads(done.stdout)
+
+    def test_subscribing_calls_nothing_by_itself(self):
+        self.assertEqual(self.out["cold"]["callsAfterSubscribe"], 0, self.out["cold"])
+        self.assertEqual(self.out["warm"]["callsAfterSubscribe"], 0, self.out["warm"])
+
+    def test_a_state_read_after_subscribing_comes_after_the_observers(self):
+        # Nothing re-reads for a subscriber any more, so a change between its state() and the observers would be lost:
+        # one read of the options file serves both, and the observers come first.
+        self.assertEqual(self.out["cold"]["fetchesInFlight"], 1, self.out["cold"])
+        self.assertTrue(self.out["cold"]["observedBeforeRead"], self.out["cold"])
+        self.assertIn("nulavio.appearance.accent", self.out["cold"]["observed"])
+        # A failed read is not kept: the next caller reads the file again.
+        self.assertEqual(self.out["failedRead"], {"code": "options-missing", "fetches": 0})
+
+    def test_a_change_is_still_announced_and_unsubscribing_leaves_nothing(self):
+        self.assertEqual(self.out["prefChange"], 1)
+        # The system's appearance: now, and again once the windows have restyled (#368).
+        self.assertEqual(self.out["lookChange"], {"now": 1, "pending": 2, "after": 3})
+        self.assertEqual(self.out["afterUnsubscribe"], {"prefObservers": 0, "lookObservers": 0, "timers": 0, "calls": 0})
+
+    def test_a_suspended_pages_primed_listener_wakes_it_only_for_a_change(self):
+        primed = self.out["primed"]
+        # Each suspension primes the listener again: none of them wakes the page by itself.
+        self.assertEqual(primed["runs"], [{"handler": True, "wakes": 0}, {"handler": True, "wakes": 0}])
+        self.assertEqual((primed["prefObservers"], primed["lookObservers"]), (0, 0))
+        # A light/dark change while it is suspended does.
+        self.assertEqual(primed["lookWakes"], 1)
 
 
 class VaultMethodsPageErrorsTest(unittest.TestCase):
@@ -565,6 +641,167 @@ class VaultKeyringLeftTest(unittest.TestCase):
                 self.assertIn(f"“Nulavio profile key” {entry_words} nulavio-envelope $ENVELOPE$", entry["message"])
         self.assertIn("system keyring", locale("en")["methodsKeyringLeft"]["message"])
         self.assertIn("chaveiro do sistema", locale("pt_BR")["methodsKeyringLeft"]["message"])
+
+
+def vault_helper_refusals() -> dict:
+    """What tests/lib/vault_helper_refusal_driver.mjs prints: each case's answer through the Shell's way to the helper."""
+    from nulavio_launcher.vault import storage
+
+    done = subprocess.run(
+        [
+            "node",
+            str(ROOT / "tests" / "lib" / "vault_helper_refusal_driver.mjs"),
+            str(SHELL / "modules" / "NulavioTools.sys.mjs"),
+            str(SHELL / "modules" / "NulavioVault.sys.mjs"),
+            storage.MOUNTED_INSIDE,  # as the helper writes it, so that the Shell's copy cannot drift from it
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    return json.loads(done.stdout)
+
+
+@requires_node
+class VaultMountedInsideStagingTest(unittest.TestCase):
+    """#1493: the helper refuses a folder at P.plaintext-migrating with a file system mounted at a folder inside it as
+    "storage-failed" (#991), and the chooser and the Shell's pages said what they say for any "storage-failed", which
+    names neither that folder nor what to do. The helper now says the entry and what it is beside the code, as the
+    listing's JSON does, and the Shell's way to it (NulavioVault's helper, through the real NulavioTools callTool:
+    tests/lib/vault_helper_refusal_driver.mjs) says it as "staging-mounted-inside", which the chooser, the profile
+    panel, Settings, routing and the Vault's pages treat as the other refusals at the staging path. Any other
+    "storage-failed" stays as it is. The hold before an engine starts (holdForStart) too since #1532."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = vault_helper_refusals()
+
+    def test_the_helpers_storage_failed_for_a_mount_inside_the_staged_folder_has_a_code_of_its_own(self):
+        for name, op in (
+            ("mounted_inside", "status"),
+            ("mounted_inside_unlock", "unlock"),
+            ("mounted_inside_no_entry", "status"),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.cases[name], {"error": "staging-mounted-inside", "name": "VaultError", "asked": [op]})
+
+    def test_any_other_answer_stays_as_it_is(self):
+        for name, code in (
+            ("storage_failed", "storage-failed"),
+            ("other_what", "storage-failed"),
+            ("what_not_text", "storage-failed"),
+            ("what_of_another_code", "staging-refused"),
+            ("staging_refused", "staging-refused"),
+            ("hold_storage_failed", "storage-failed"),
+            ("hold_other_what", "storage-failed"),
+            ("hold_busy", "hold-busy"),
+            ("hold_locked", "locked"),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.cases[name]["error"], code, self.cases[name])
+        self.assertEqual(self.cases["answered"]["answer"], {"encrypted": True, "locked": True, "methods": []})
+        self.assertEqual(self.cases["hold_held"], {"answer": "held", "asked": ["hold-for-engine"]})
+
+    def test_the_hold_before_an_engine_starts_says_it_with_the_same_code(self):
+        """#1532: the hold before an engine starts on a profile read as unlocked (holdForStart, the helper's
+        `hold-for-engine`, #1108) meets the same refusal when it settles the profile, and the helper answers it with the
+        entry and what it is beside "storage-failed" now. The real holdForStart, through the real helper and callTool,
+        throws "staging-mounted-inside" for it, which the chooser's hold(), the profile menus and routing read as the
+        refusals at the staging path."""
+        said = {"error": "staging-mounted-inside", "name": "VaultError", "asked": ["hold-for-engine"]}
+        self.assertEqual(self.cases["hold_mounted_inside"], said)
+
+    def test_its_words_name_the_staged_folder_and_say_to_move_nothing_in_both_languages(self):
+        """The words follow `nulavio run`'s (vault.cli MOUNTED_INSIDE_WORDS) and the policy for an interrupted
+        protection (docs/architecture/vault-and-unlock.md, "What needs help"): nothing was deleted, the folder named,
+        move nothing, the mount included, and the docs; never a step to unmount it, move it away or try again, which
+        would let the "finished" branch delete files the mount had hidden (#991 second check, F1), nor "nothing was
+        changed" (the P.vault check may have made it 0700)."""
+        guide = "https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection"
+        pages = {name: locale(name)["err_staging_mounted_inside"]["message"] for name in ("en", "pt_BR")}
+        chooser = {}
+        for name in ("en-US", "pt-BR"):
+            lines = (SHELL / "l10n" / name / "nulavio" / "chooser.ftl").read_text(encoding="utf-8").splitlines()
+            chooser[name] = next(line for line in lines if line.startswith("nulavio-chooser-staging-mounted-inside ="))
+            self.assertTrue(any(line.startswith("nulavio-chooser-staging-mounted-inside-headline =") for line in lines))
+        english = (pages["en"], chooser["en-US"])
+        portuguese = (pages["pt_BR"], chooser["pt-BR"])
+        for text in english:
+            self.assertIn("Nothing was deleted.", text)
+            self.assertIn("a file system mounted at a folder inside it", text)
+            self.assertIn("Move nothing, the mount included, and see “An interrupted protection”", text)
+            for step in ("unmount", "try again", "move it away", "If no protection", "Nothing was changed"):
+                self.assertNotIn(step, text)
+        for text in portuguese:
+            self.assertIn("Nada foi apagado.", text)
+            self.assertIn("um sistema de arquivos montado em uma pasta dentro", text)
+            self.assertIn("Não mova nada, nem mesmo o sistema de arquivos montado, e veja “An interrupted protection”", text)
+            for step in ("desmonte", "tente de novo", "mova-o", "Se nenhuma proteção", "Nada foi alterado"):
+                self.assertNotIn(step, text)
+        for text in (*english, *portuguese):
+            self.assertIn(f"({guide})", text)
+        # The pages get the code alone: they name the folder by its name; the chooser names it as it is.
+        self.assertIn(".plaintext-migrating", pages["en"])
+        self.assertIn(".plaintext-migrating", pages["pt_BR"])
+        for name in ("en-US", "pt-BR"):
+            self.assertIn("{ $entry }", chooser[name])
+
+
+@requires_node
+class VaultFolderMountedForgetTest(unittest.TestCase):
+    """#991: the helper's `forget`, which Settings asks before it deletes a protected profile (NulavioProfiles.remove),
+    refuses a file system mounted at or in P.vault before it deletes anything. It answered "busy", which Settings said
+    as err_busy, "Try again in a moment": that fails until the person unmounts it, and named neither the folder nor the
+    step. It has a code of its own now, "vault-folder-mounted", which the Shell's way to the helper passes on as it is
+    (the real helper() and callTool, tests/lib/vault_helper_refusal_driver.mjs), with words in both languages that say
+    nothing was deleted, name the .vault folder and say to unmount it and delete the profile again. One mounted after
+    forget's look is still "busy" (what is left kept), and the helper's next `forget` meets it at the look and names
+    it; Settings asks `forget` only while P.vault/vault.json is there, which that first try may have deleted."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = vault_helper_refusals()
+
+    def test_the_shell_passes_the_code_on_and_any_other_busy_stays_busy(self):
+        said = {"error": "vault-folder-mounted", "name": "VaultError", "asked": ["forget"]}
+        self.assertEqual(self.cases["forget_vault_folder_mounted"], said)
+        self.assertEqual(self.cases["forget_busy"], {"error": "busy", "name": "VaultError", "asked": ["forget"]})
+        self.assertEqual(self.cases["forget_done"], {"answer": {"forgotten": True}, "asked": ["forget"]})
+
+    def test_settings_says_it_by_its_code(self):
+        module = module_text("NulavioProfiles.sys.mjs")
+        start = module.index("  async remove(id, { lastUnprotected = false } = {}) {")
+        remove = module[start : module.index("\n  }\n", start)]
+        # Not caught there: the helper's code reaches the pane, which says err_<code>.
+        self.assertIn('      await lazy.vaultHelper({ op: "forget", path: profile.path });\n', remove)
+        panes = (SHELL / "settings" / "native" / "panes.mjs").read_text(encoding="utf-8")
+        self.assertIn("shell.NulavioProfiles.remove(profile.id, { lastUnprotected: last })", panes)
+        self.assertIn('outcome = { busy: false, error: msg(`err_${code}`) || msg("err_unexpected") };', panes)
+        launcher = (ROOT / "launcher" / "nulavio_launcher" / "vault" / "cli.py").read_text(encoding="utf-8")
+        self.assertIn('"vault-folder-mounted", "a file system is mounted in the profile\'s vault folder', launcher)
+
+    def test_its_words_name_the_vault_folder_and_say_to_unmount_it_in_both_languages(self):
+        words_of = {
+            "en": (
+                ("Nothing was deleted.", ".vault", "the profile was not deleted", "unmount that file system",
+                 "delete the profile again"),
+                ("try again in a moment", "nothing was changed"),
+            ),
+            "pt_BR": (
+                ("Nada foi apagado.", ".vault", "o perfil não foi apagado", "desmonte esse sistema de arquivos",
+                 "apague o perfil de novo"),
+                ("tente de novo em instantes", "nada foi alterado"),
+            ),
+        }  # fmt: skip
+        for name, (said, never) in words_of.items():
+            with self.subTest(locale=name):
+                text = locale(name)["err_vault_folder_mounted"]["message"]
+                for part in said:
+                    self.assertIn(part, text)
+                for part in never:
+                    self.assertNotIn(part, text.lower())
+                self.assertNotEqual(text, locale(name)["err_busy"]["message"])
 
 
 class AssistantForgetKeyringWordsTest(unittest.TestCase):
@@ -798,7 +1035,8 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         phone = self.assert_errortext_only_in("phone.js", ["readText", "failure"])
         self.assertIn('t("phoneMethodGone")', phone)
         self.assertIn('t("vaultGone")', phone)
-        unlock = self.assert_errortext_only_in("unlock.js", ["showFailure", "unreadable"])
+        # refusedAfterUnlock: showFailure's words for a window refused after an unlock (#1389), and its "Check again".
+        unlock = self.assert_errortext_only_in("unlock.js", ["showFailure", "refusedAfterUnlock", "unreadable"])
         self.assertIn('t("vaultMethodGone")', unlock)
         create = self.assert_errortext_only_in("create.js", ["failureText"])
         self.assertIn('t("vaultCreateGone")', create)
@@ -811,14 +1049,17 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         # #1192: and a third, a folder there beside a profile folder that is a file, a link or another user's
         # ("profile-folder-refused"), whose words name that folder: its own words, the guide, and a new key refused
         # with it is refused before anything was made, as for the other two.
-        codes = ("staging-refused", "staging-unproven", "profile-folder-refused")
+        # #1493: and a fourth, a folder there with a file system mounted inside it ("staging-mounted-inside", the
+        # helper's "storage-failed" told apart by what it says beside it), whose words say to move nothing, the mount
+        # included: its own words, the guide, and a new key refused with it is refused before anything was made.
+        codes = ("staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside")
         for name in ("en", "pt_BR"):
             with self.subTest(locale=name):
                 messages = locale(name)
                 for code in codes:
                     self.assertIn(f"err_{code.replace('-', '_')}", messages)
         unlock = (SHELL / "vault" / "unlock.js").read_text(encoding="utf-8")
-        guided = '["staging-refused", "staging-unproven", "profile-folder-refused"]'
+        guided = '["staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside"]'
         self.assertIn(f"guide.hidden = !{guided}.includes(error?.message ?? error);", unlock)
         methods = (SHELL / "vault" / "methods.js").read_text(encoding="utf-8")
         start = methods.index("const REFUSED_BEFORE")
@@ -829,7 +1070,8 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         chooser = (SHELL / "chooser" / "chooser.mjs").read_text(encoding="utf-8")
         ids = chooser[chooser.index("const IDS = [") :]
         self.assertIn('"profile-folder-refused-headline"', ids[: ids.index("];")])
-        # #1132: one set of the three, which each of the chooser's helper handlers shows the notice for
+        self.assertIn('"staging-mounted-inside-headline"', ids[: ids.index("];")])
+        # #1132: one set of the four (three before #1493), which each of the chooser's helper handlers shows the notice for
         # (tests/unit/test_profiles_launch.py runs them).
         self.assertIn(f"const STAGING = new Set({guided});", chooser)
         self.assertIn("STAGING.has(e?.code)", chooser)
@@ -840,7 +1082,7 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         unlock = (SHELL / "vault" / "unlock.js").read_text(encoding="utf-8")
         start = unlock.index("const open = () =>")
         handler = unlock[start : unlock.index(";\n", start)]
-        self.assertIn("browser.nulavioProfiles.switchTo(profileId)", handler)
+        self.assertIn("browser.nulavioProfiles.switchTo(profileId, profilePath)", handler)  # bound to it (#1169)
         self.assertIn('async function showFailure(e, state = "error")', unlock)
         self.assertIn('setState(state, errorText(e), "error", e)', unlock)
         refused = r"e => showFailure\(e\)"
@@ -1090,8 +1332,8 @@ class RoutingTest(unittest.TestCase):
         forbidden = r"nsIProcess|Subprocess\.|/bin/sh|\bbash\b|Services\.cookies|nsICookie|SessionStore|sessionstore\.js"
         self.assertIsNone(re.search(forbidden, routing), "routing must not run commands or touch sessions")
         # Its launches start an engine only through the one start per profile that the menus use too (#1093), with
-        # an argument list.
-        self.assertIn('await lazy.NulavioProfiles.sendOrStart(profile.path, args, reach === "start")', routing)
+        # an argument list, its lock state read again just before an engine is started (#1106).
+        self.assertIn('await lazy.NulavioProfiles.sendOrStart(profile.path, args, reach === "start", relocked)', routing)
         self.assertNotIn("execProcess", routing)
         profiles = module_text("NulavioProfiles.sys.mjs")
         self.assertIn('this.#startHeld(path, () => service.execProcess(["--profile", path, ...args]));', profiles)
@@ -1284,6 +1526,176 @@ class GuardModuleTest(unittest.TestCase):
         self.assertEqual(review.count("guard.resolve("), 1)
 
 
+@requires_node
+class GuardSearchUndoTest(unittest.TestCase):
+    """#896: "Restore previous engine" put back each of the two previous engines (regular and private) still
+    installed and failed only when neither was, so with one gone the page said "Undone." and the change that stayed
+    was no longer reported. Each default that changed is now put back on its own; one that cannot be stays reported
+    and the page says which. A record without search defaults is not compared against (OpenCodeReview round 2 on
+    #876). tests/lib/guard_search_undo_driver.mjs runs the module against a stand-in search service."""
+
+    WAS: ClassVar[dict] = {"default": "A", "private": "B"}
+    NOW: ClassVar[dict] = {"default": "C", "private": "D"}
+
+    @classmethod
+    def setUpClass(cls):
+        done = subprocess.run(
+            [
+                "node",
+                str(ROOT / "tests" / "lib" / "guard_search_undo_driver.mjs"),
+                str(SHELL / "modules" / "NulavioGuard.sys.mjs"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        cls.out = json.loads(done.stdout)
+
+    def test_both_previous_engines_are_put_back(self):
+        case = self.out["both"]
+        self.assertEqual(case["found"], {"before": self.WAS, "after": self.NOW})
+        self.assertEqual(case["clicks"][0]["left"], 0)
+        self.assertEqual(case["clicks"][0]["engine"], self.WAS)
+        self.assertIsNone(case["clicks"][0]["finding"])
+
+    def test_the_regular_engine_gone_is_still_reported(self):
+        case = self.out["regularGone"]
+        self.assertEqual(case["found"], {"before": self.WAS, "after": self.NOW}, "the case was not set up")
+        first, second = case["clicks"]
+        # The private one is put back; the regular one stays as it was changed, and the page says so.
+        self.assertEqual(first["error"], "engine-gone-default")
+        self.assertEqual(first["engine"], {"default": "C", "private": "B"})
+        self.assertEqual(first["set"], [["private", "B", "user_private_split"]])
+        # The finding stays, saying only the change that is left, in the record as on the page.
+        left = {"before": self.WAS, "after": {"default": "C", "private": "B"}}
+        self.assertEqual(first["finding"], left)
+        self.assertEqual(first["saved"], left)
+        # Asked again: nothing more can be put back, and nothing is changed.
+        self.assertEqual(second["error"], "engine-gone")
+        self.assertEqual(second["set"], [])
+        self.assertEqual(second["finding"], left)
+
+    def test_the_private_engine_gone_is_still_reported(self):
+        case = self.out["privateGone"]
+        self.assertEqual(case["found"], {"before": self.WAS, "after": self.NOW}, "the case was not set up")
+        first, second = case["clicks"]
+        self.assertEqual(first["error"], "engine-gone-private")
+        self.assertEqual(first["engine"], {"default": "A", "private": "D"})
+        self.assertEqual(first["set"], [["default", "A", "user"]])
+        left = {"before": self.WAS, "after": {"default": "A", "private": "D"}}
+        self.assertEqual(first["finding"], left)
+        self.assertEqual(first["saved"], left)
+        self.assertEqual(second["error"], "engine-gone")
+        self.assertEqual(second["finding"], left)
+
+    def test_neither_engine_installed_changes_nothing(self):
+        click = self.out["neither"]["clicks"][0]
+        self.assertEqual((click["error"], click["set"], click["engine"]), ("engine-gone", [], self.NOW))
+        self.assertEqual(click["finding"], {"before": self.WAS, "after": self.NOW})
+
+    def test_only_the_default_that_changed_is_touched(self):
+        gone = self.out["privateOnlyGone"]["clicks"][0]
+        self.assertEqual((gone["error"], gone["set"]), ("engine-gone", []))
+        there = self.out["privateOnly"]["clicks"][0]
+        self.assertEqual((there["left"], there["set"]), (0, [["private", "B", "user_private_split"]]))
+
+    def test_a_record_without_search_defaults_is_not_compared_against(self):
+        for name in ("recordNull", "recordWithout"):
+            with self.subTest(name):
+                case = self.out[name]
+                self.assertIsNone(case["found"])
+                self.assertEqual(case["record"], self.NOW, "the record takes the defaults it can read now")
+
+    def test_defaults_that_cannot_be_read_leave_the_record_as_it_was(self):
+        case = self.out["unreadableNow"]
+        self.assertIsNone(case["found"])
+        self.assertEqual(case["record"], self.WAS)
+
+    def test_a_successful_setter_can_leave_a_different_effective_default(self):
+        click = self.out["fallback"]["clicks"][0]
+        self.assertEqual(click.get("error"), "search-restore-default")
+        self.assertEqual(click["engine"], {"default": "C", "private": "B"})
+        self.assertEqual(click["saved"], {"before": self.WAS, "after": click["engine"]})
+
+    def test_a_hidden_engine_is_not_set_even_when_it_can_be_found_by_name(self):
+        click = self.out["hidden"]["clicks"][0]
+        self.assertEqual(click["error"], "search-restore-default")
+        self.assertEqual(click["set"], [["private", "B", "user_private_split"]])
+        self.assertEqual(click["engine"], {"default": "C", "private": "B"})
+        self.assertEqual(click["saved"], {"before": self.WAS, "after": click["engine"]})
+
+    def test_a_missing_shared_engine_is_reported_without_splitting_the_defaults(self):
+        click = self.out["linkedMissing"]["clicks"][0]
+        self.assertEqual(click["error"], "engine-gone")
+        self.assertFalse(click["split"])
+        self.assertEqual(click["set"], [])
+        self.assertEqual(click["saved"], {"before": {"default": "A", "private": "A"}, "after": {"default": "C", "private": "C"}})
+
+    def test_linked_defaults_stay_linked(self):
+        click = self.out["linked"]["clicks"][0]
+        self.assertFalse(click["split"])
+        self.assertEqual(click["set"], [["default", "A", "user"]])
+        self.assertEqual(click["left"], 0)
+        self.assertEqual(click["engine"], {"default": "A", "private": "A"})
+
+    def test_a_disabled_feature_cannot_replace_the_regular_engine_with_the_private_one(self):
+        click = self.out["gated"]["clicks"][0]
+        self.assertEqual(click["engine"], {"default": "A", "private": "A"})
+        self.assertEqual(click["error"], "search-restore-private")
+        self.assertEqual(click["saved"], {"before": self.WAS, "after": click["engine"]})
+
+    def test_a_linked_regular_restore_preserves_an_already_correct_private_default(self):
+        click = self.out["coupledRegularOnly"]["clicks"][0]
+        self.assertEqual(click["engine"], {"default": "C", "private": "C"})
+        self.assertEqual(click["error"], "search-restore-default")
+        self.assertEqual(click["set"], [])
+
+    def test_a_second_external_change_preserves_the_original_target_in_each_context(self):
+        self.assertEqual(self.out["nextChange"], {"before": self.WAS, "after": {"default": "C", "private": "E"}})
+        self.assertEqual(self.out["nextClick"]["saved"], {"before": self.WAS, "after": {"default": "C", "private": "B"}})
+        self.assertIsNone(self.out["voluntary"])
+
+    def test_a_setter_failure_records_the_verified_defaults(self):
+        click = self.out["rejected"]["clicks"][0]
+        self.assertEqual(click["error"], "search-restore-private")
+        self.assertEqual(click["saved"], {"before": self.WAS, "after": {"default": "A", "private": "D"}})
+
+    def test_a_failed_record_write_recovers_from_the_last_durable_record(self):
+        for key, code, expected in [
+            ("diskPartial", "search-save-default", {"before": self.WAS, "after": {"default": "C", "private": "B"}}),
+            ("diskFullRestore", "search-save-restored", None),
+        ]:
+            with self.subTest(key=key):
+                failed = self.out[key]["failed"]
+                self.assertEqual(failed["error"], code)
+                self.assertEqual(failed["saved"], {"before": self.WAS, "after": self.NOW})
+                self.assertEqual(failed["finding"], expected)
+                self.assertEqual(self.out[key]["reopened"], expected)
+
+    def test_first_read_after_failed_start_compares_against_the_saved_baseline(self):
+        self.assertEqual(self.out["deferred"], {"before": self.WAS, "after": self.NOW})
+
+    def test_an_unavailable_service_keeps_a_recoverable_card(self):
+        case = self.out["unavailable"]
+        self.assertEqual(case["error"], "search-unreadable")
+        self.assertEqual(case["saved"], {"before": self.WAS, "after": self.NOW})
+
+    def test_a_legacy_card_without_a_previous_reading_is_retired(self):
+        self.assertEqual(self.out["legacy"], {"card": None, "record": self.NOW})
+
+    def test_the_card_names_the_private_default_and_the_page_shows_what_is_left(self):
+        review = (SHELL / "guard" / "review.js").read_text(encoding="utf-8")
+        self.assertIn('t("guardSearchPrivate", [change("private")])', review)
+        catch = review.split("async function act(", 1)[1].split("} catch (e) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(catch.index("await redraw();"), catch.index('announce(errorText(e), "error");'))
+        for name in ("en", "pt_BR"):
+            words = locale(name)
+            for key in ("err_engine_gone_default", "err_engine_gone_private", "guardSearchPrivate"):
+                with self.subTest(locale=name, key=key):
+                    self.assertTrue(words[key]["message"].strip())
+
+
 class LocaleKeysTest(unittest.TestCase):
     def test_no_message_is_defined_twice(self):
         """A key given twice keeps only the last one, so one feature shows another's words (#486: two features'
@@ -1400,6 +1812,10 @@ class LastTabCloseTest(unittest.TestCase):
         self.assertIn('(await browser.runtime.sendMessage({ type: "close-own-tab" })) !== true', body)
         self.assertIn('failed(t("tabCloseFailed"))', body.split("catch", 1)[1])
         self.assertNotIn("about:", body)
+        # The page asks once its own document has loaded: the background refuses a tab it finds loading (#1433).
+        wait = 'if (document.readyState !== "complete") {'
+        self.assertLess(body.index(wait), body.index("browser.runtime.sendMessage("))
+        self.assertIn('window.addEventListener("load", resolve, { once: true })', body)
         # A second click while the tab closes does nothing; a failure lets the page try again.
         self.assertLess(body.index("if (closing) {"), body.index("browser.runtime.sendMessage("))
         self.assertLess(body.index("closing = true;"), body.index("try {"))
@@ -1458,6 +1874,11 @@ class LastTabCloseTest(unittest.TestCase):
 # `beforeQuery` runs once, as a count starts, and `afterQuery` once, right after one. A window left with no visible
 # tab closes, whether its last one was removed or dragged out. The module is read as a data: address, which is always a module,
 # so a node that does not tell a .js file's kind by its syntax runs it too.
+# Tab events (#1394) travel as the engine's do, on one ordered channel with the answers: an event for a change made
+# before a call's answer was read reaches the listeners before that answer; one for a change made after it comes
+# a turn later, after the closer has acted on the answer. `startLoading` starts a navigation whose address has not
+# changed yet, and the tab reads as loading until `stopLoading` (a load that ended without a new page, as a 204
+# does); `reorder` moves a tab within its window.
 TAB_CLOSER = r"""
 const { readFileSync } = await import("node:fs");
 const source = readFileSync(process.argv[1], "utf8");
@@ -1472,8 +1893,21 @@ function world(windows) {
   const closed = [];
   const hold = new Map();
   const fail = new Set();
-  const w = { closed, hold, fail, beforeQuery: null, afterQuery: null, asCounted: null, afterCreate: null };
+  const w = { closed, hold, fail, beforeQuery: null, afterQuery: null, asCounted: null, afterCreate: null, looks: 0 };
   let next = 100;
+  const listeners = {};
+  const outbox = [];
+  const flush = () => {
+    for (const [name, args] of outbox.splice(0)) {
+      for (const listener of [...(listeners[name] ?? [])]) listener(...args);
+    }
+  };
+  const emit = (name, ...args) => { outbox.push([name, args]); setImmediate(flush); };
+  const event = name => ({
+    addListener(listener) { (listeners[name] ??= new Set()).add(listener); },
+    removeListener(listener) { listeners[name]?.delete(listener); },
+  });
+  w.listening = () => Object.values(listeners).reduce((n, set) => n + set.size, 0);
   const find = id => {
     for (const [windowId, list] of state) {
       const tab = list.find(t => t.id === id);
@@ -1482,16 +1916,25 @@ function world(windows) {
     throw new Error(`no tab ${id}`);
   };
   w.tabs = {
-    async get(id) { await later(); const f = find(id); return { id, windowId: f.windowId, url: f.tab.url }; },
+    onUpdated: event("onUpdated"), onAttached: event("onAttached"), onDetached: event("onDetached"),
+    onMoved: event("onMoved"), onRemoved: event("onRemoved"),
+    async get(id) {
+      await later();
+      flush();
+      const f = find(id);
+      return { id, windowId: f.windowId, url: f.tab.url, status: f.tab.status ?? "complete" };
+    },
     async query({ windowId, hidden }) {
       const first = w.beforeQuery;
       w.beforeQuery = null;
       first?.();
       await later();
+      w.looks++;
       w.asCounted?.(); // not cleared: lands after a tabs.get issued with this query has read, before this reads
+      flush();
       const found = (state.get(windowId) ?? [])
         .filter(t => hidden === undefined || Boolean(t.hidden) === hidden)
-        .map(t => ({ id: t.id, windowId, url: t.url, hidden: Boolean(t.hidden) }));
+        .map(t => ({ id: t.id, windowId, url: t.url, hidden: Boolean(t.hidden), status: t.status ?? "complete" }));
       const then = w.afterQuery;
       w.afterQuery = null;
       then?.();
@@ -1499,6 +1942,7 @@ function world(windows) {
     },
     async create({ windowId }) {
       await later();
+      flush();
       const list = state.get(windowId);
       if (!list) throw new Error(`no window ${windowId}`);
       const tab = { id: next++, url: "new", fresh: true };
@@ -1510,8 +1954,10 @@ function world(windows) {
       await later();
       await hold.get(id);
       if (fail.delete(id)) throw new Error("the engine refused");
+      flush();
       const { windowId, list, tab } = find(id);
       list.splice(list.indexOf(tab), 1);
+      emit("onRemoved", id, { windowId, isWindowClosing: false });
       emptied(windowId, list);
     },
   };
@@ -1521,12 +1967,42 @@ function world(windows) {
   };
   w.move = (id, to) => {
     const { windowId, list, tab } = find(id);
-    list.splice(list.indexOf(tab), 1);
+    const oldPosition = list.indexOf(tab);
+    list.splice(oldPosition, 1);
+    emit("onDetached", id, { oldWindowId: windowId, oldPosition });
     state.get(to).push(tab);
+    emit("onAttached", id, { newWindowId: to, newPosition: state.get(to).length - 1 });
     emptied(windowId, list);
   };
-  w.drop = id => { const { list, tab } = find(id); list.splice(list.indexOf(tab), 1); }; // the person closes it
-  w.navigate = (id, url) => { find(id).tab.url = url; };
+  w.drop = id => { // the person closes it
+    const { windowId, list, tab } = find(id);
+    list.splice(list.indexOf(tab), 1);
+    emit("onRemoved", id, { windowId, isWindowClosing: false });
+  };
+  const info = (id, windowId, tab) => ({ id, windowId, url: tab.url, hidden: Boolean(tab.hidden) });
+  w.navigate = (id, url) => {
+    const { windowId, tab } = find(id);
+    tab.url = url;
+    tab.status = "loading";
+    emit("onUpdated", id, { status: "loading", url }, info(id, windowId, tab));
+  };
+  w.startLoading = id => {
+    const { windowId, tab } = find(id);
+    tab.status = "loading";
+    emit("onUpdated", id, { status: "loading" }, info(id, windowId, tab));
+  };
+  w.stopLoading = id => {
+    const { windowId, tab } = find(id);
+    tab.status = "complete";
+    emit("onUpdated", id, { status: "complete" }, info(id, windowId, tab));
+  };
+  w.reorder = id => {
+    const { windowId, list, tab } = find(id);
+    const fromIndex = list.indexOf(tab);
+    list.splice(fromIndex, 1);
+    list.unshift(tab);
+    emit("onMoved", id, { windowId, fromIndex, toIndex: 0 });
+  };
   return w;
 }
 
@@ -1675,6 +2151,72 @@ const out = {};
   const answer = await tabCloser(w.tabs)(1, page(1)).then(String, e => String(e.message));
   out.refusedAfterReplacement = { answer, closed: w.closed, one: w.tabsOf(1) };
 }
+{ // #1394: a navigation started in the tab before the last count, its address not changed yet: never removed.
+  const w = world({ 1: [{ id: 1 }, { id: 3 }] });
+  let looks = 0;
+  w.asCounted = () => { if (++looks === 2) w.startLoading(1); };
+  const left = await tabCloser(w.tabs)(1, page(1)).then(() => "removed", e => String(e.message));
+  out.loadingAsCounted = { left, closed: w.closed, one: w.tabsOf(1), listening: w.listening() };
+}
+{ // #1394: a navigation started while the close waited behind the one before it in its window: never removed.
+  const w = world({ 1: [{ id: 1 }, { id: 2 }, { id: 3 }] });
+  let release;
+  w.hold.set(1, new Promise(resolve => (release = resolve)));
+  const close = tabCloser(w.tabs);
+  const first = close(1, page(1));
+  await pause(20);
+  const second = close(2, page(2));
+  await pause(20);
+  w.startLoading(2);
+  release();
+  await first;
+  const left = await second.then(() => "removed", e => String(e.message));
+  out.loadingWhileQueued = { left, closed: w.closed, one: w.tabsOf(1), listening: w.listening() };
+}
+{ // #1394: alone in its window, a navigation starts right after the closer opened a new tab for it: the tab stays,
+  // and the new tab goes again.
+  const w = world({ 1: [{ id: 1 }] });
+  w.afterCreate = () => w.startLoading(1);
+  const left = await tabCloser(w.tabs)(1, page(1)).then(() => "removed", e => String(e.message));
+  out.loadingAfterReplacement = { left, closed: w.closed, one: w.tabsOf(1) };
+}
+{ // #1433: a navigation started in the tab, its address not changed yet, reported before the close was asked (the
+  // page set its address and asked in one script): the look finds the tab loading, and it is never removed.
+  const w = world({ 1: [{ id: 1 }, { id: 3 }] });
+  w.startLoading(1);
+  await later(); // the event reached the background before the close did, with no close listening yet
+  const left = await tabCloser(w.tabs)(1, page(1)).then(() => "removed", e => String(e.message));
+  out.loadingBeforeAsked = { left, closed: w.closed, one: w.tabsOf(1), listening: w.listening() };
+}
+{ // #1433: a load that ended before the close was asked, with no new page (a 204): the tab closes.
+  const w = world({ 1: [{ id: 1 }, { id: 3 }] });
+  w.startLoading(1);
+  w.stopLoading(1);
+  await later();
+  const answer = await tabCloser(w.tabs)(1, page(1));
+  out.loadEndedBeforeAsked = { answer, closed: w.closed, one: w.tabsOf(1) };
+}
+{ // #1394: dragged within its tab strip as it was counted: looked at once more before it is removed.
+  const w = world({ 1: [{ id: 1 }, { id: 3 }] });
+  let looks = 0;
+  w.asCounted = () => { if (++looks === 2) w.reorder(1); };
+  const answer = await tabCloser(w.tabs)(1, page(1));
+  out.reorderedAsCounted = { answer, looks: w.looks, closed: w.closed, one: w.tabsOf(1), listening: w.listening() };
+}
+{ // #1394: the engine reports the window changing as the new tab is counted to be closed again: it stays.
+  const w = world({ 1: [{ id: 1 }] });
+  w.afterCreate = () => w.navigate(1, "https://work.example/");
+  let looks = 0;
+  w.asCounted = () => { if (++looks === 3) w.reorder(1); }; // the third count is takeBack's
+  const left = await tabCloser(w.tabs)(1, page(1)).then(() => "removed", e => String(e.message));
+  out.changedAsTakenBack = { left, looks: w.looks, closed: w.closed, one: w.tabsOf(1) };
+}
+{ // #1394: a tab moved again as every count is taken: the close is refused, and the tab stays.
+  const w = world({ 1: [{ id: 1 }, { id: 3 }] });
+  w.asCounted = () => w.reorder(1);
+  const answer = await tabCloser(w.tabs)(1, page(1)).then(String, e => String(e.message));
+  out.keptChanging = { answer, looks: w.looks, closed: w.closed, one: w.tabsOf(1), listening: w.listening() };
+}
 console.log(JSON.stringify(out));
 """
 
@@ -1757,6 +2299,43 @@ class TabCloserTest(unittest.TestCase):
     def test_a_new_tab_stays_once_the_removal_was_sent(self):
         expected = {"answer": "the engine refused", "closed": [], "one": [1, "new"]}
         self.assertEqual(self.out["refusedAfterReplacement"], expected)
+
+    def test_a_tab_whose_navigation_has_started_is_never_removed(self):
+        # #1394: the engine reports the load before the address changes, which no count can see yet.
+        left = "the page that asked left its tab"
+        self.assertEqual(self.out["loadingAsCounted"], {"left": left, "closed": [], "one": [1, 3], "listening": 0})
+        self.assertEqual(self.out["loadingWhileQueued"], {"left": left, "closed": [], "one": [2, 3], "listening": 0})
+        self.assertEqual(self.out["loadingAfterReplacement"], {"left": left, "closed": [], "one": [1]})
+
+    def test_a_tab_already_loading_when_its_close_is_asked_is_never_removed(self):
+        # #1433: on the engine, a page that sets its address and asks to close in one script starts the load before
+        # its message reaches the background, so the engine reports the load before the close listens: the look
+        # finds the tab loading. A load that ended before the close (no new page) does not keep the tab.
+        left = "the page that asked left its tab"
+        self.assertEqual(self.out["loadingBeforeAsked"], {"left": left, "closed": [], "one": [1, 3], "listening": 0})
+        self.assertEqual(self.out["loadEndedBeforeAsked"], {"answer": True, "closed": [], "one": [3]})
+
+    def test_a_tab_moved_as_it_was_counted_is_counted_again_before_it_is_removed(self):
+        # #1394: two counts to decide, and one more because the engine reported the move before the second answer.
+        expected = {"answer": True, "looks": 3, "closed": [], "one": [3], "listening": 0}
+        self.assertEqual(self.out["reorderedAsCounted"], expected)
+
+    def test_a_new_tab_is_left_open_when_the_window_changed_as_it_was_counted(self):
+        # #1394: the takeBack count (the third) came with a reported change, so the new tab is not closed again.
+        left = "the page that asked left its tab"
+        expected = {"left": left, "looks": 3, "closed": [], "one": [1, "new"]}
+        self.assertEqual(self.out["changedAsTakenBack"], expected)
+
+    def test_a_window_that_keeps_changing_refuses_the_close(self):
+        # #1394: two counts, then three more after reported changes (AGAIN), then refused with the tab kept.
+        expected = {
+            "answer": "the window kept changing while the tab closed",
+            "looks": 5,
+            "closed": [],
+            "one": [1, 3],
+            "listening": 0,
+        }
+        self.assertEqual(self.out["keptChanging"], expected)
 
 
 class PasswordsTest(unittest.TestCase):
@@ -2020,6 +2599,263 @@ class PendingButtonLookTest(unittest.TestCase):
         self.assertIn("opacity: 1;", rule.group(2))
 
 
+def run_unlock_page_driver() -> dict:
+    """The unlock page under Node on a stand-in document (tests/lib/vault_unlock_page_driver.mjs): every case's result."""
+    driver = ROOT / "tests" / "lib" / "vault_unlock_page_driver.mjs"
+    with tempfile.TemporaryDirectory() as tmp:
+        # A copy in a package that says its files are ES modules, as LookalikeContinueFocusTest's is.
+        root = Path(tmp)
+        (root / "package.json").write_text('{"type": "module"}\n')
+        for part in ("vault", "lib"):
+            shutil.copytree(SHELL / part, root / part)
+        (root / "modules").mkdir()
+        shutil.copy2(SHELL / "modules" / "NulavioAvatars.sys.mjs", root / "modules")  # ui.js imports it
+        page = root / "vault" / "unlock.js"
+        done = subprocess.run(["node", str(driver), str(page)], capture_output=True, text=True, timeout=60, check=True)
+    return json.loads(done.stdout)
+
+
+@requires_node
+class VaultUnlockPhoneStartTest(unittest.TestCase):
+    """#844: "Use phone" on a locked profile's unlock page, pressed again while the first start is pending. Each start
+    begins a helper whose request replaces the earlier one's, so the page showed whichever answer came last, maybe a
+    QR already replaced. Run under Node on a stand-in document (tests/lib/vault_unlock_page_driver.mjs); the real
+    engine runs the page in tests/integration/test_vault_ui.py."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.out = run_unlock_page_driver()
+
+    def test_a_second_press_while_a_start_is_pending_starts_nothing(self):
+        case = self.out["double_click"]
+        self.assertEqual(case["starts"], 1, case)
+        self.assertEqual(case["pending"], {"aria": "true", "disabled": False, "focused": True}, "pending, the focus kept")
+        self.assertEqual((case["qr"], case["panel"], case["timers"]), (["code-1"], True, 1), case)
+        self.assertEqual(case["polled"], ["s1"], "the page polls the session whose QR it shows")
+        self.assertIsNone(case["aria"], "usable again once the start answered")
+
+    def test_a_failed_start_leaves_the_button_usable(self):
+        case = self.out["failed_then_again"]
+        self.assertEqual(case["failed"], {"aria": None, "level": "error"})
+        self.assertEqual((case["starts"], case["qr"], case["timers"]), (2, ["code-2"], 1), case)
+
+
+@requires_node
+class VaultUnlockRefusedAfterUnlockTest(unittest.TestCase):
+    """#1389: after a right password or the phone's approval, the window that follows was refused (routing's openIn,
+    switchTo(): a refusal at the staging path, "migrating", an agent's window...). The page said only the refusal, as
+    if the unlock had failed, and kept the fields for a secret of a profile now unlocked. The Vault answers that refusal
+    now (`refused`), and the page says the profile is unlocked, then why its window was not opened; it reads the profile
+    again, so the fields go, its Open button is there, and the recovery guide is offered for the staging path's codes.
+    Run under Node on a stand-in document (tests/lib/vault_unlock_page_driver.mjs)."""
+
+    GUIDED = ("staging_refused", "staging_unproven", "profile_folder_refused", "staging_mounted_inside", "phone_staging_unproven")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = run_unlock_page_driver()["after_unlock"]
+
+    def test_the_page_says_the_profile_is_unlocked_and_why_its_window_was_not_opened(self):
+        for name, code in (
+            ("staging_refused", "staging_refused"),
+            ("staging_unproven", "staging_unproven"),
+            ("profile_folder_refused", "profile_folder_refused"),
+            ("staging_mounted_inside", "staging_mounted_inside"),  # #1493: the guide offered for it too
+            ("migrating", "migrating"),
+            ("agent_window", "agent_window"),
+            ("phone_staging_unproven", "staging_unproven"),
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["status"], f"vaultUnlockedNotOpened Cofre err_{code}", case)
+                self.assertEqual((case["state"], case["level"]), ("error", "error"), case)
+                # Shown as unlocked: no field for a secret, none marked as refused, its Open button.
+                self.assertEqual(case["headline"], "vaultNotLockedHeadline Cofre", case)
+                self.assertEqual((case["forms"], case["invalid"]), ([], []), case)
+                self.assertEqual(case["alternatives"], ["vaultOpenProfile Cofre"], case)
+                self.assertEqual(case["guide"], name in self.GUIDED, case)
+                # Not "already open or not protected"; the secret that worked is not kept; the keyboard is on "Open".
+                self.assertEqual((case["explain"], case["values"]), ("", []), case)
+                self.assertEqual(case["focused"], "vaultOpenProfile Cofre", case)
+
+    def test_what_the_unlock_settled_is_still_said(self):
+        self.assertEqual(
+            self.cases["settled"]["status"], "vaultUnlockedNotOpened Cofre err_migrating vaultRecoveryUndone err_not_recorded"
+        )
+        phone = self.cases["phone_migrating"]["status"]
+        self.assertEqual(phone, "vaultUnlockedNotOpened Cofre err_migrating vaultRecoveryFinished")
+
+    def test_a_refusal_with_no_words_of_its_own_does_not_say_nothing_was_changed(self):
+        """Review of #1389: the generic message ("Something went wrong. Nothing was changed.") after "is unlocked" said
+        the opposite of the unlock that had just changed the profile's state. A refusal with no words of its own (an
+        uncoded error, which the Vault answers as "unexpected", or a code the Shell has no message for) is said as the
+        window's failure instead."""
+        for name in ("unexpected", "no_words", "phone_unexpected"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["status"], "vaultUnlockedNotOpened Cofre vaultNotOpenedUnexpected", case)
+                self.assertNotIn("err_unexpected", case["status"], case)
+                self.assertEqual((case["state"], case["level"]), ("error", "error"), case)
+                self.assertEqual((case["headline"], case["forms"]), ("vaultNotLockedHeadline Cofre", []), case)
+                self.assertEqual(case["alternatives"], ["vaultOpenProfile Cofre"], case)
+                self.assertFalse(case["guide"], case)
+
+    def test_a_profile_that_reads_as_locked_again_is_not_said_to_be_unlocked(self):
+        case = self.cases["relocked"]
+        self.assertEqual((case["status"], case["headline"]), ("err_migrating", "vaultLockedHeadline"), case)
+        self.assertEqual(case["forms"], ["password-form"], case)
+        case = self.cases["gone"]
+        self.assertEqual((case["status"], case["headline"], case["forms"]), ("vaultGone", "vaultGoneHeadline", []), case)
+
+    def test_a_profile_that_cannot_be_read_again_is_not_said_to_be_unlocked(self):
+        """Review of #1389: when the profile's `status` failed after the window was refused (the same entry at the
+        staging path, which a lock request can go on past while it closes the profile), the page drew it as not locked,
+        with its Open button and words that it is unlocked, a state the engine did not report. It now says what is
+        true: the unlock went through, the window was refused (in the refusal's own words, with the recovery guide for
+        the staging path's codes), and the profile could not be read again; it offers to read it again, not "Open"."""
+        for name, lead, code, guided in (
+            ("status_refused", "vaultUnlockedNotReadAgain Cofre", "err_staging_refused", True),
+            ("phone_status_refused", "vaultUnlockedNotReadAgain Cofre", "err_staging_unproven", True),
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["status"], f"{lead} {code}", case)
+                self.assertNotIn("vaultUnlockedNotOpened", case["status"], case)
+                self.assertEqual((case["state"], case["level"]), ("error", "error"), case)
+                self.assertEqual((case["headline"], case["explain"]), ("vaultUnreadHeadline", ""), case)
+                self.assertEqual((case["forms"], case["invalid"], case["values"]), ([], [], []), case)
+                self.assertEqual(case["alternatives"], ["vaultReadAgain"], case)
+                self.assertNotIn("vaultOpenProfile Cofre", case["alternatives"], case)
+                self.assertEqual(case["guide"], guided, case)
+                self.assertEqual(case["focused"], "vaultReadAgain", case)
+
+    def test_reading_again_shows_what_the_profile_reads_as_then(self):
+        for name in ("again_unlocked", "again_locked", "again_refused", "again_gone"):
+            with self.subTest(name):
+                before = self.cases[name]["before"]
+                self.assertEqual(before["alternatives"], ["vaultReadAgain"], before)
+                self.assertEqual(before["reads"], 2, before)
+                self.assertEqual(self.cases[name]["after"]["reads"], 3, self.cases[name])
+                self.assertEqual(self.cases[name]["after"]["switches"], 0, self.cases[name])
+        after = self.cases["again_unlocked"]["after"]
+        self.assertEqual(after["status"], "vaultUnlockedNotOpened Cofre err_staging_refused", after)
+        self.assertEqual((after["headline"], after["forms"]), ("vaultNotLockedHeadline Cofre", []), after)
+        self.assertEqual((after["alternatives"], after["guide"]), (["vaultOpenProfile Cofre"], True), after)
+        after = self.cases["again_locked"]["after"]
+        self.assertEqual((after["status"], after["headline"]), ("err_staging_refused", "vaultLockedHeadline"), after)
+        self.assertEqual(after["forms"], ["password-form"], after)
+        after = self.cases["again_refused"]["after"]
+        self.assertEqual(after["status"], "vaultUnlockedNotReadAgain Cofre err_staging_refused", after)
+        self.assertEqual((after["headline"], after["forms"]), ("vaultUnreadHeadline", []), after)
+        self.assertEqual((after["alternatives"], after["focused"]), (["vaultReadAgain"], "vaultReadAgain"), after)
+        after = self.cases["again_gone"]["after"]
+        self.assertEqual((after["status"], after["headline"], after["forms"]), ("vaultGone", "vaultGoneHeadline", []), after)
+
+    def test_an_opened_window_and_a_failed_unlock_are_said_as_before(self):
+        for name in ("opened", "phone_opened"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["state"], case["status"], case["level"]), ("unlocked", "vaultUnlocked Cofre", "ok"), case)
+        case = self.cases["wrong_secret"]
+        shown = (case["status"], case["invalid"], case["forms"])
+        self.assertEqual(shown, ("vaultWrongPassword", ["password"], ["password-form"]), case)
+
+    def test_its_words_exist_in_both_languages(self):
+        for name in ("en", "pt_BR"):
+            with self.subTest(locale=name):
+                entry = locale(name)["vaultUnlockedNotOpened"]
+                self.assertEqual(set(entry["placeholders"]), {"profile"})
+                self.assertIn("$PROFILE$", entry["message"])
+                # Its words for a refusal that has none of its own: not the generic "Nothing was changed".
+                words = locale(name)["vaultNotOpenedUnexpected"]
+                self.assertNotIn("placeholders", words)
+                self.assertNotEqual(words["message"], locale(name)["err_unexpected"]["message"])
+                # When the profile could not be read again: not "is unlocked", and a button that reads it again.
+                entry = locale(name)["vaultUnlockedNotReadAgain"]
+                self.assertEqual(set(entry["placeholders"]), {"profile"})
+                self.assertIn("$PROFILE$", entry["message"])
+                self.assertNotEqual(entry["message"], locale(name)["vaultUnlockedNotOpened"]["message"])
+                self.assertNotIn("placeholders", locale(name)["vaultReadAgain"])
+
+
+@requires_node
+class VaultUnlockOpenButtonTest(unittest.TestCase):
+    """#1169: the unlock page the engine's menus open is bound to the directory whose lock they read, with no link too
+    (#1130), and its "Open" for a profile that reads as not locked switched by id alone, so a profile that got the id
+    between the page drawing and the click was started or brought forward. "Open" passes the directory now, switchTo()
+    refuses another profile with the id as "not-found" (tests/unit/test_routing_open_in.py runs the module), and the
+    page reads itself again and says the profile is gone, with nothing left to press. Run under Node on a stand-in
+    document (tests/lib/vault_unlock_page_driver.mjs)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = run_unlock_page_driver()["open_button"]
+
+    def test_open_passes_the_directory_the_page_is_bound_to(self):
+        for name in ("bound", "bound_gone"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["before"], "vaultOpenProfile Cofre", case)
+                self.assertEqual(case["switched"], [[3, "/profiles/three"]], case)
+                self.assertEqual(case["statusArgs"][0], [3, "/profiles/three"], case)
+
+    def test_a_profile_that_got_the_id_since_is_shown_as_gone(self):
+        case = self.cases["bound_gone"]
+        self.assertEqual((case["status"], case["headline"], case["level"]), ("vaultGone", "vaultGoneHeadline", "error"), case)
+        self.assertEqual((case["alternatives"], case["forms"]), ([], []), case)
+        self.assertEqual(case["reads"], 2, case)  # read again, bound to the same directory
+        self.assertEqual(case["statusArgs"][1], [3, "/profiles/three"], case)
+
+    def test_a_page_with_no_directory_opens_by_id_as_before(self):
+        """Only while no read has named a directory: the stand-in's read here names none."""
+        case = self.cases["unbound"]
+        self.assertEqual(case["switched"], [[3, None]], case)
+        self.assertEqual(case["headline"], "vaultNotLockedHeadline Cofre", case)
+        self.assertEqual(case["alternatives"], ["vaultOpenProfile Cofre"], case)
+
+    def test_a_bare_id_binds_the_page_to_the_directory_its_first_read_found(self):
+        """#1169 review: the popup, Settings and a new profile open the page with a bare `p`. Its first `status` is asked
+        by id alone; the page then binds itself to the directory that read found, so "Open" passes it, and a profile that
+        got the id since is shown as gone, with nothing left to press."""
+        case = self.cases["first_read"]
+        self.assertEqual(case["statusArgs"], [[3, None]], case)
+        self.assertEqual(case["switched"], [[3, "/profiles/three"]], case)
+        case = self.cases["first_read_gone"]
+        self.assertEqual(case["statusArgs"], [[3, None], [3, "/profiles/three"]], case)
+        self.assertEqual(case["switched"], [[3, "/profiles/three"]], case)
+        self.assertEqual((case["status"], case["headline"], case["level"]), ("vaultGone", "vaultGoneHeadline", "error"), case)
+        self.assertEqual((case["alternatives"], case["forms"]), ([], []), case)
+
+
+@requires_node
+class VaultUnlockReplacedWhileUnlockingTest(unittest.TestCase):
+    """#1169 review: on a page opened with a bare `p`, a profile deleted and its id given to a new profile at another
+    directory while the helper unlocked (or the phone was asked) was refused by the Vault's window ("not-found"), and
+    the page read the new profile again by id alone: it showed it as not locked, said "That way of unlocking is no longer
+    there" (vaultMethodGone) and offered "Open" for it, which switched by id. Bound to the directory its first read
+    found, the page sends that directory with the unlock, the phone's start and its window, reads again with it, and says
+    the profile is gone, with nothing to press. Run under Node on a stand-in document."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = run_unlock_page_driver()["replaced_while_unlocking"]
+
+    def test_the_unlock_and_the_phone_carry_the_directory_first_read(self):
+        self.assertEqual(self.cases["typed"]["unlockArgs"], [[3, "password", "secret", None, "/profiles/three"]])
+        phone = self.cases["phone"]
+        self.assertEqual(phone["phoneStartArgs"], [[3, "unlock", {"path": "/profiles/three"}]], phone)
+        self.assertEqual(phone["phoneOpenArgs"], [[3, None, "/profiles/three"]], phone)
+
+    def test_the_page_says_the_profile_is_gone(self):
+        for name in ("typed", "phone"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["statusArgs"], [[3, None], [3, "/profiles/three"]], case)
+                shown = (case["status"], case["headline"], case["level"])
+                self.assertEqual(shown, ("vaultGone", "vaultGoneHeadline", "error"), case)
+                self.assertEqual((case["alternatives"], case["forms"], case["switches"]), ([], [], 0), case)
+
+
 @requires_node
 class RequestPageRemovedTest(unittest.TestCase):
     """#863: an open permission request page notices that the bridge removed its request (the call that asked
@@ -2114,6 +2950,121 @@ class RequestWatcherTest(unittest.TestCase):
 
     def test_a_file_that_is_not_a_request_is_left_alone(self):
         self.assertEqual(self.out["foreign"], {"opened": [], "left": ["notes.json"]})
+
+
+AGENT = "ag-0123456789ab"
+# What a bridge driving one of the user's profiles writes in it (launcher/nulavio_launcher/ai/workspace.py ProfileTarget).
+PROFILE_MARKS = {
+    "remote.prefs.recommended": False,
+    "nulavio.ai.workspace": f"{AGENT}:4242",
+    "nulavio.ai.target": "profile",
+    "nulavio.ai.target.label": "Pessoal",
+}
+WORKSPACE_MARK_CASES = {
+    # A bridge killed while it drove the profile: its marks stayed in prefs.js, and an ordinary start reads them.
+    "stale": {"prefs": PROFILE_MARKS, "alive": False},
+    # The same, with another process under the bridge's old PID (audit A13).
+    "stale_reused_pid": {"prefs": PROFILE_MARKS, "alive": True},
+    # The engine a live bridge started in that profile: its environment names the agent.
+    "driven_profile": {"env": f"{AGENT}:4242", "prefs": PROFILE_MARKS, "alive": True},
+    # An AI Workspace: the agent's own profile, its mark in its user.js for good.
+    "workspace": {"prefs": {"remote.prefs.recommended": False, "nulavio.ai.workspace": AGENT, "nulavio.ai.target": "workspace"}},
+    "ordinary": {},
+    # remote.prefs.recommended without an agent's mark is not the Bridge's to take away.
+    "recommended_only": {"prefs": {"remote.prefs.recommended": False}},
+}
+
+
+@requires_node
+class WorkspaceMarkReadersTest(unittest.TestCase):
+    """#827: the Shell's readers of "an agent drives this window" go by NulavioAI's test of the mark (the engine's
+    environment first; an "agent:pid" mark in one of the user's profiles counts only in the engine that bridge started),
+    never by the nulavio.ai.workspace pref alone; and an ordinary start of a profile a killed bridge left its marks in
+    takes them out (R36). Run under Node against stand-ins for the engine (tests/lib/workspace_mark_driver.mjs); the
+    real engine runs the quick actions in tests/integration/test_ai_bridge.py."""
+
+    @classmethod
+    def setUpClass(cls):
+        driver = ROOT / "tests" / "lib" / "workspace_mark_driver.mjs"
+        cls.out = {}
+        for name, case in WORKSPACE_MARK_CASES.items():
+            done = subprocess.run(["node", str(driver), str(SHELL / "modules"), json.dumps(case)],
+                                  capture_output=True, text=True, timeout=60, check=True)  # fmt: skip
+            cls.out[name] = json.loads(done.stdout)
+
+    STALE = ("stale", "stale_reused_pid")
+
+    def test_a_killed_bridges_mark_names_no_agent_and_no_target(self):
+        """NulavioAI.workspaceAgent() and workspaceTarget(): the target goes by the same mark."""
+        for name in self.STALE:
+            with self.subTest(name):
+                seen = self.out[name]
+                self.assertEqual((seen["agent"], seen["target"]), ("", None))
+
+    def test_a_killed_bridges_mark_leaves_the_first_run_interactive(self):
+        """NulavioPrivacy.firstRun()."""
+        for name in self.STALE:
+            with self.subTest(name):
+                seen = self.out[name]
+                self.assertTrue(seen["firstRun"], "first run counted as non-interactive")
+
+    def test_a_killed_bridges_mark_leaves_the_layout_card_offered(self):
+        """NulavioLayout.state()."""
+        for name in self.STALE:
+            with self.subTest(name):
+                seen = self.out[name]
+                self.assertTrue(seen["choiceCard"], "the layout's one-time card withheld")
+
+    def test_a_killed_bridges_mark_leaves_the_layout_adoption_interactive(self):
+        """NulavioLayout.adoptInitialLayout()."""
+        for name in self.STALE:
+            with self.subTest(name):
+                seen = self.out[name]
+                self.assertEqual((seen["adoption"], seen["adoptionCard"]), ("adopted", True))
+
+    def test_a_killed_bridges_mark_leaves_the_quick_actions_offered(self):
+        """NulavioWindow's quick actions: the assistant's, Nulavio settings and the others through workspace()."""
+        for name in self.STALE:
+            with self.subTest(name):
+                seen = self.out[name]
+                self.assertGreaterEqual(len(seen["quickActions"]), 7)
+                self.assertEqual([name for name, withheld in seen["quickActions"].items() if withheld], [])
+
+    def test_the_shells_start_takes_a_killed_bridges_marks_out(self):
+        """NulavioAI.clearStaleMarks(), at the Shell's start: all four, so the engine saves a prefs.js without them."""
+        for name in self.STALE:
+            with self.subTest(name):
+                seen = self.out[name]
+                self.assertEqual((seen["cleared"], seen["left"]), (True, []))
+
+    def assert_driven(self, seen: dict, target: dict) -> None:
+        self.assertEqual(seen["agent"], AGENT)
+        self.assertEqual(seen["target"], target)
+        self.assertFalse(seen["firstRun"])
+        self.assertFalse(seen["choiceCard"])
+        self.assertEqual((seen["adoption"], seen["adoptionCard"]), ("adopted", False))
+        self.assertGreaterEqual(len(seen["quickActions"]), 7)
+        self.assertEqual([name for name, withheld in seen["quickActions"].items() if not withheld], [])
+        self.assertFalse(seen["cleared"])
+
+    def test_an_engine_a_bridge_started_in_a_users_profile_is_the_agents(self):
+        seen = self.out["driven_profile"]
+        self.assert_driven(seen, {"kind": "profile", "profile": "Pessoal"})
+        self.assertEqual(seen["left"], list(PROFILE_MARKS))
+
+    def test_an_ai_workspace_is_the_agents_by_its_pref(self):
+        seen = self.out["workspace"]
+        self.assert_driven(seen, {"kind": "workspace", "profile": None})
+        self.assertEqual(seen["left"], ["remote.prefs.recommended", "nulavio.ai.workspace", "nulavio.ai.target"])
+
+    def test_an_ordinary_profile_stays_ordinary_and_keeps_what_is_not_an_agents_mark(self):
+        for name, left in (("ordinary", []), ("recommended_only", ["remote.prefs.recommended"])):
+            with self.subTest(name):
+                seen = self.out[name]
+                self.assertEqual((seen["agent"], seen["target"], seen["firstRun"], seen["choiceCard"]), ("", None, True, True))
+                self.assertEqual((seen["adoption"], seen["adoptionCard"]), ("adopted", True))
+                self.assertEqual([name for name, withheld in seen["quickActions"].items() if withheld], [])
+                self.assertEqual((seen["cleared"], seen["left"]), (False, left))
 
 
 class LayoutModuleTest(unittest.TestCase):

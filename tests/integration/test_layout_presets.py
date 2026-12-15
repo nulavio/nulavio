@@ -102,15 +102,15 @@ class LayoutPresetsTest(unittest.TestCase):
             [preset],
         )
 
-    def open_secondary_window(self, private=False):
-        options = "{private:true}" if private else ""
+    def open_secondary_window(self):
+        """An ordinary second window; a private one is harness.open_private_window's (#1418)."""
         result = chrome_async(
             self.m,
-            f"""
-          const w=OpenBrowserWindow({options});
-          await new Promise(resolve=>{{const obs=subject=>{{if(subject===w) {{
+            """
+          const w=OpenBrowserWindow();
+          await new Promise(resolve=>{const obs=subject=>{if(subject===w) {
             Services.obs.removeObserver(obs,'browser-delayed-startup-finished');resolve();
-          }}}};Services.obs.addObserver(obs,'browser-delayed-startup-finished');}});
+          }};Services.obs.addObserver(obs,'browser-delayed-startup-finished');});
           return String(w.browsingContext.id);
         """,
         )
@@ -156,6 +156,32 @@ class LayoutPresetsTest(unittest.TestCase):
                 self.assertEqual(self.state()["preset"], preset)
                 measured.append({"preset": preset, "native": native, "afterRestart": self.state()})
         (self.artifacts / "restart.json").write_text(json.dumps(measured, indent=2) + "\n")
+
+    def test_reapplying_lateral_refreshes_both_immersive_settings_pickers(self):
+        self.apply("lateral")
+        first = self.m.send("WebDriver:GetWindowHandle")["value"]
+        second, _ = self.open_secondary_window()
+        expansion = """return [SidebarController._state.launcherExpanded,
+                               SidebarController.getUIState().launcherExpanded];"""
+        for handle in (first, second):
+            self.m.switch_to(handle)
+            self.m.chrome("SidebarController._state.launcherExpanded = false;")
+            self.assertTrue(harness.wait_until(lambda: self.m.chrome(expansion) == [False, False], 8))
+        self.m.chrome("Services.prefs.setBoolPref('nulavio.layout.immersive', true);")
+        for handle in (first, second):
+            self.m.switch_to(handle)
+            self.assertTrue(harness.wait_until(lambda: self.m.chrome(expansion) == [True, False], 8))
+            self.settings()
+            self.assertTrue(harness.wait_until(lambda: self.ui_ready("custom"), 8))
+
+        # The launcher already shows titles. No visible attribute or profile preference
+        # needs to change when the explicit choice replaces the saved collapsed state.
+        self.m.switch_to(first)
+        self.pick("lateral")
+        for handle in (first, second):
+            self.m.switch_to(handle)
+            self.assertTrue(harness.wait_until(lambda: self.m.chrome(expansion) == [True, True], 8))
+            self.assertTrue(harness.wait_until(lambda: self.ui_ready("lateral"), 8), (handle, self.selected()))
 
     def test_native_controls_and_per_window_state_are_observed_and_cleanup_is_idempotent(self):
         self.apply("lateral")
@@ -689,7 +715,7 @@ class LayoutPresetsTest(unittest.TestCase):
         # window loading newtab must report choicePending=false and hide #layout-choice.
         self.assertTrue(self.state()["choicePending"])
         first = self.m.send("WebDriver:GetWindowHandle")["value"]
-        _, _ = self.open_secondary_window(private=True)
+        harness.open_private_window(self.m)  # ready and private, Marionette in its tab (#1364, #1418)
         self.assertTrue(self.m.chrome("return PrivateBrowsingUtils.isWindowPrivate(window);"))
         self.assertFalse(self.state()["choicePending"])
         self.newtab()

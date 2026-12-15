@@ -122,13 +122,6 @@ globalThis.Services = {
   dirsvc: { get: key => ({ path: `/${key}` }) },
   appinfo: { appBuildID: "20261126000000" },
   policies: { status: 0 },
-  search: {
-    init: async () => {
-      await searchInit?.();
-    },
-    getDefault: async () => null,
-    getDefaultPrivate: async () => null,
-  },
 };
 
 // What the fingerprinting module tells the Guard, recorded and passed on to the real one.
@@ -136,6 +129,13 @@ const told = [];
 let guard = null;
 let target = null; // the Guard that takes it: the module's own, or the fresh one a `checked` case runs
 const fakes = {
+  SearchService: {
+    init: async () => {
+      await searchInit?.();
+    },
+    getDefault: async () => null,
+    getDefaultPrivate: async () => null,
+  },
   NulavioGuard: {
     ownPrefValue(name, value, from) {
       told.push({ name, value, from });

@@ -119,7 +119,8 @@ DRM_BAR = """
 const n = gBrowser.getNotificationBox(gBrowser.selectedBrowser).getNotificationWithValue("drmContentDisabled");
 if (!n) return null;
 const label = b => b.label || b.textContent.trim() || b.getAttribute("aria-label") || "";
-return { text: n.messageText?.textContent ?? "", buttons: [...n.buttonContainer.querySelectorAll("button")].map(label) };
+const buttons = [...n.buttonContainer.querySelectorAll(".notification-button")].map(label);
+return { text: n.messageText?.textContent ?? "", buttons };
 """
 DRM_SETTING = """
 const box = document.getElementById("playDRMContent");
