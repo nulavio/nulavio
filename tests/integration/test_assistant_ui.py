@@ -333,6 +333,17 @@ class AssistantUiTest(unittest.TestCase):
         self.addCleanup(change, "clear-grant", {"capability": capability})
         change("grant", {"capability": capability, "mode": mode})
 
+    def ensure_configured(self) -> None:
+        """What test_01 leaves through Settings (the stand-in provider, its key, this profile allowed), for a test that
+        runs alone (#1563). In the whole module test_01 has set it, and this changes nothing."""
+        state = chrome_async(self.m, f"return await {AI}.assistantState(window);")["ok"]
+        self.assertIsNone(state.get("blocked"), "the assistant is stopped or paused: an earlier test left it so")
+        if state["configured"] and state["profileAllowed"]:  # the two conditions test_01 sets
+            return
+        provider = {"kind": "openai", "baseUrl": self.provider.base, "model": "test-model", "key": KEY}
+        self.assertNotIn("error", chrome_async(self.m, f"return await {AI}.assistantConfigure(args[0]);", [provider]))
+        self.assertNotIn("error", chrome_async(self.m, f"return await {AI}.assistantAllow(true);"))
+
     # -- settings and the module ------------------------------------------------------------
 
     def test_01_settings_store_the_key_in_the_keyring_only(self):
@@ -1488,6 +1499,7 @@ class AssistantUiTest(unittest.TestCase):
 
     def test_29_the_selection_menu_opens_the_panel_with_the_selection_and_sends_nothing(self):
         url = self.server.url("/long-page?n=200")
+        self.ensure_configured()
         self.close_other_tabs()
         self.m.switch_to(self.m.window_handles()[0])
         self.m.navigate(url)  # in the tab Marionette drives, so the right click lands on it

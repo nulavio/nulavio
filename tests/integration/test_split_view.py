@@ -144,6 +144,9 @@ class SplitViewTest(unittest.TestCase):
     def menu_labels(self) -> list[str | None]:
         """Opens the tab's menu with a right click on the selected tab and reads the split items' labels as the window's
         localization gives them (their words are only set once the menu opens), then closes it."""
+        # Not `Marionette.context_click` (#1563): it only clicks in the page of the selected tab and brings the pointer
+        # back when the page's menu closes, and this is a tab in the window. If the menu closes at once in a headful run,
+        # suspect the pointer first: it stays at the screen's centre (the skill's notes on a bare Xvfb).
         self.m.chrome(
             "const b = gBrowser.selectedTab.getBoundingClientRect();"
             "window.synthesizeMouseEvent('contextmenu', b.left + b.width / 2, b.top + b.height / 2, { button: 2 }, {});"

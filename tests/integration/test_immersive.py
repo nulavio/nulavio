@@ -1338,6 +1338,10 @@ class ImmersiveTest(unittest.TestCase):
             "const b = gBrowser.selectedTab.getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2];"
         )
         spot = (round(tab[0]), round(tab[1]))
+        # Not `Marionette.context_click` (#1563): it only clicks in the page of the selected tab and brings the pointer
+        # back when the page's menu closes, and this is a tab in the window. Its native pointer moves would also reach
+        # the window as real input, in the middle of the pointer path this test traces. If the menu closes at once in a
+        # headful run, suspect the pointer first: it stays at the screen's centre (the skill's notes on a bare Xvfb).
         right = [{"type": "pointerDown", "button": 2}, {"type": "pointerUp", "button": 2}]
         act(pointer([*pointer_path([(100, h // 2), spot], 100), *right]))
         menu = "return document.getElementById('tabContextMenu').state;"
