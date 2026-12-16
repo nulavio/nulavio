@@ -1991,9 +1991,9 @@ def _descends_from(pid: int, ancestor: int) -> bool:
 
 
 class StartHold:
-    """The protection's lock beside P, held by a confined start's launcher from before it looks at P until its engine
-    holds P's own lock (#1561). Inside bubblewrap the engine's parent folder is an in-memory one, so the engine (with
-    engine patch 0018 or not) cannot see or take the host's lock itself.
+    """The protection's lock beside P, held by a confined start's launcher from before it looks inside P until its
+    engine holds P's own lock (#1561). Inside bubblewrap the engine's parent folder is an in-memory one, so the
+    engine (with engine patch 0018 or not) cannot see or take the host's lock itself.
 
     `fd` is None when no lock was taken (P's parent cannot be written, as engine patch 0018 allows, or is not there).
     `child` is bubblewrap's process once confine.start() has started it with a copy of the lock (`--sync-fd`), which
@@ -2488,10 +2488,11 @@ def recover_interrupted(path: Path, *, removed: list | None = None, wait: float 
     too, as one that may name an engine (#1043 review), except through the protection's own volume left with no daemon
     (ENOTCONN), which nothing can use: undone, as on main. One that starts after this look is not seen (#1037), unless
     it carries engine patch 0018, or `nulavio run --confined` starts it (any engine): a 0018 engine cannot lock P while
-    this lock is held, and a confined start's launcher holds it on the host from before it looks at P until its engine
-    holds P's lock (#1561), since inside bubblewrap the engine sees only an in-memory folder beside P. A missing P is
-    refused at once;
-    an existing P is tried again for up to 5 seconds, then the settled P is opened or refused.
+    this lock is held, and a confined start's launcher holds it on the host from before it looks inside P until its
+    engine holds P's lock (#1561), since inside bubblewrap the engine sees only an in-memory folder beside P. A restart
+    that the browser makes inside the sandbox is not coordinated so: the new engine takes only that in-memory lock
+    (R97). A missing P is refused at once; an existing P is tried again for up to 5 seconds, then the settled P is
+    opened or refused.
     Finishing deletes only the staged copy, which no engine uses.
 
     Only a real folder of the user's at P.plaintext-migrating is settled, finished or undone (#1032): the undo took a
