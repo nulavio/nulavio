@@ -392,11 +392,13 @@ def _start(args: argparse.Namespace, eng, prof, supervise: bool, box, hold) -> i
             if hold is not None and not supervise:
                 # A Ctrl+C, or a closed terminal (SIGHUP, which bubblewrap and the engine do not get: each is in a
                 # session of its own), before the hand-over waits for it, so the lock is let go under our engine rather
-                # than left with bubblewrap until the browser closes (R97). A second one stops waiting, unless the
-                # hand-over is done and the lock is being let go. One the launcher was started with ignored (nohup)
-                # stays ignored. A Python handler: the engine does not inherit it.
+                # than left with bubblewrap until the browser closes (R97). Only a second Ctrl+C before the hand-over
+                # stops waiting (not one while the handed-over lock is let go). A SIGHUP never does: a closed terminal
+                # can send it twice (bash resends it to its jobs, and the kernel sends one when the session leader
+                # exits). The status is 128 plus the first signal's number. One the launcher was started with ignored
+                # (nohup) stays ignored. A Python handler: the engine does not inherit it.
                 def wait_for_hand_over(signum, _frame):
-                    if interrupted and not hold.handed:
+                    if signum == signal.SIGINT and signal.SIGINT in interrupted and not hold.handed:
                         raise KeyboardInterrupt
                     interrupted.append(signum)
 

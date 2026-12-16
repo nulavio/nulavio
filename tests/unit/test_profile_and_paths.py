@@ -2278,6 +2278,19 @@ class ConfinedStartHoldTest(TempHome):
         self.assert_let_go()
         self.assertIs(signal.getsignal(signal.SIGHUP), before)
 
+    def test_a_closed_terminal_that_sends_sighup_twice_still_waits_for_the_hand_over(self):
+        # bash resends SIGHUP to its jobs and the kernel sends one more when the session leader exits: a SIGHUP is
+        # never a second Ctrl+C, so the lock is still let go under our engine.
+        before = signal.getsignal(signal.SIGHUP)
+        status, said, seen = self.started(0, interrupts=2, signum=signal.SIGHUP)
+        self.assertEqual(status, 129, said)
+        self.assertEqual(seen["pressed"], 2)
+        self.assertEqual(seen["reads"], 3, "the hand-over was not waited for")
+        self.assertGreaterEqual(seen["released"], 1)
+        self.assertNotIn("at_wait", seen)
+        self.assert_let_go()
+        self.assertIs(signal.getsignal(signal.SIGHUP), before)
+
     def test_a_signal_the_launcher_was_started_with_ignored_stays_ignored(self):
         before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
         self.addCleanup(signal.signal, signal.SIGHUP, before)
