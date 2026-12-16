@@ -1536,7 +1536,7 @@ class VaultUiTest(unittest.TestCase):
 
         self.addCleanup(lock)
         self.addCleanup(self.tidy_staging, staging)
-        self.addCleanup(self.gate_off)  # first: nothing that began at the gate goes on once the folder is gone
+        self.addCleanup(self.gate_off)  # before tidy_staging: nothing that began at the gate goes on without the folder
         # Unlocked as the Vault's unlock page does, without its watcher (test_profile_chooser's starts_unlocked): nothing
         # locks it again during the test.
         unlocked = self.call(
@@ -1647,7 +1647,7 @@ class VaultUiTest(unittest.TestCase):
         msg = lambda key: self.m.execute("return browser.i18n.getMessage(arguments[0]);", [key])  # noqa: E731
         made_here: dict[str, Path] = {}
         self.addCleanup(lambda: made_here and self.tidy_staging(made_here["staging"]))
-        self.addCleanup(self.gate_off)  # first: a profile made at the gate is removed, and nothing goes on
+        self.addCleanup(self.gate_off)  # before the folder is tidied: a profile made at the gate is removed
         self.call(GATE_CREATE, "Criado montado")
         self.open_page("vault/create.html")
         self.wait_state("profile", "step")
