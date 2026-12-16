@@ -640,6 +640,25 @@ BAND = (
     " if (!shown(e) || out.some(o => o.contains(e))) continue; out.push(e); }"
     "return out.map(e => e.textContent.trim().replace(/\\s+/g, ' ')).filter(Boolean);"
 )
+# The session's own profile is the first of the group, and the engine draws its avatar at random when the group store is
+# set up: a briefcase beside the work profile's would say both are one part of life. Each scene gives it the personal
+# template's avatar and colour (TEMPLATES in browser/shell/modules/NulavioProfiles.sys.mjs) before its first frame.
+PERSONAL_LOOK = ("heart", "lima")
+PERSONAL_NOTE = (
+    "the personal profile's avatar and colour were set by the script to the personal template's (heart, lima) before"
+    " the scene (NulavioProfiles.update): the engine gives the first profile of a group a random avatar"
+)
+# The store first, as create() does: before it, the current profile has no id.
+PERSONAL_SET = (
+    "await P.ensureStore(); const here = await P.current(); if (here?.id == null) return null;"
+    "await P.update(here.id, {avatar: args[0], color: args[1]}); return here.id;"
+)
+PERSONAL_SHOWN = (
+    f'const A = ChromeUtils.importESModule("{SHELL}/NulavioAvatars.sys.mjs").AVATAR_GLYPHS;'
+    "const row = document.querySelector('#nulavio-band .nv-band-row'); if (!row) return false;"
+    "return row.querySelector('.nv-band-flag svg')?.dataset.d === A[args[0]]"
+    " && !!row.querySelector('.nv-band-identity')?.style.getPropertyValue('--profile-fill').includes(`identity-${args[1]}`);"
+)
 
 
 def chrome_async(m, body: str, *args):
@@ -655,6 +674,16 @@ def chrome_async(m, body: str, *args):
     if "error" in result:
         raise RuntimeError(result["error"])
     return result["ok"]
+
+
+def personal_look(rec: Recorder, m) -> None:
+    """The current profile, the session's own, gets the personal template's avatar and colour (PERSONAL_LOOK) through
+    the Shell's own API, and the band shows them before anything is filmed. A current profile that cannot be found
+    fails the scene."""
+    if chrome_async(m, PERSONAL_SET, *PERSONAL_LOOK) is None:
+        raise RuntimeError("the current profile was not found, so its avatar and colour cannot be set")
+    wait(lambda: chrome_async(m, PERSONAL_SHOWN, *PERSONAL_LOOK), 30, "the personal profile's avatar and colour in the band")
+    rec.notes.append(PERSONAL_NOTE)
 
 
 def fixture_page(locale: str, path: str) -> bytes | None:
@@ -1155,6 +1184,7 @@ class Scenes:
         t, cap = TEXT[locale], self.caps(locale, "profile-opens")
         m = s.start()
         time.sleep(2)
+        personal_look(rec, m)  # before anything is shown or a window is prepared
         work = chrome_async(m, "return P.create({templateId: 'work', name: args[0]});", t["work"])
         path = Path(chrome_async(m, "return (await SPS.getProfile(args[0])).path;", work))
         prepare_profile(self.h, path, locale)
@@ -1191,6 +1221,7 @@ class Scenes:
         t, cap = TEXT[locale], self.caps(locale, "link-routed")
         m = s.start()
         time.sleep(2)
+        personal_look(rec, m)  # before anything is shown or a window is prepared
         work = chrome_async(m, "return P.create({templateId: 'work', name: args[0]});", t["work"])
         path = Path(chrome_async(m, "return (await SPS.getProfile(args[0])).path;", work))
         prepare_profile(self.h, path, locale)
@@ -1240,6 +1271,7 @@ class Scenes:
         t, cap = TEXT[locale], self.caps(locale, "protected-unlocks")
         m = s.start()
         time.sleep(2)
+        personal_look(rec, m)  # before anything is shown or a window is prepared
         caps = chrome_async(m, "return await V.capabilities();")
         if not (caps.get("storage") and caps.get("sodium")):
             raise RuntimeError(f"the Vault is not available here: {caps}")
