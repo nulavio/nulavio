@@ -3,12 +3,12 @@
   "firefox": "162.0",
   "source_sha256": "a153aa09209517df35a7adf2c74a2b91d10f0a7f39603387e6cd926c3074d635",
   "result": "passed",
-  "checked": "2026-12-12",
+  "checked": "2026-12-16",
   "how": "scripts/build/networking_check.py read libgkrust.a of a build with Rust's own link-time optimisation and no cross-language LTO or sanitiser: 277270 symbols, 7008 undefined names; by the engine's rule it imports none of the engine's 21 networking functions.",
   "library_sha256": "c12e863cc3783d63c53ed4ce4102940e4d9a96d62a64949b3a4eb91d5ce18cac",
   "built_with": {
     "mozconfig_sha256": "2e45964e937939f184ab80d921ffd36b857432838fb2b8e667999d5bc0287fdb",
     "variant_sha256": "913ccfc5fe248ffbaa52157c6c41f4d4aa56e32b22a4d2a4390c76d225762390",
-    "patch_stack_sha256": "b251e187203e308b62150ac93f2b2a94d51603ce275c04d9c0af1f901f1642d2"
+    "patch_stack_sha256": "d3cf9b4223a4f235fe672c085acdab66c74853419def1ae3608605209eabf4b0"
   }
 }
