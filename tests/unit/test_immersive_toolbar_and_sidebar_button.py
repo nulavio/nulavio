@@ -33,8 +33,15 @@ class ImmersiveSidebarButtonGuardTest(unittest.TestCase):
         )
         self.assertIn("#keepVerticalTabsOnButtonRemoval()", source)
         self.assertIn("this.#restoreSidebarRemoval?.();", source)
-        series = (ROOT / "browser" / "patches" / "series").read_text(encoding="utf-8")
-        self.assertNotIn("0018-", series)
+        # No engine patch changes SidebarManager or its onWidgetRemoved: the Shell guards it alone.
+        patches = ROOT / "browser" / "patches"
+        for line in (patches / "series").read_text(encoding="utf-8").splitlines():
+            name = line.strip()
+            if not name or name.startswith("#"):
+                continue
+            text = (patches / name).read_text(encoding="utf-8")
+            self.assertNotIn("SidebarManager", text, name)
+            self.assertNotIn("onWidgetRemoved", text, name)
 
     def test_guard_preserves_vertical_tabs_in_immersive_and_delegates_outside(self):
         source = WINDOW_MODULE.read_text(encoding="utf-8")
