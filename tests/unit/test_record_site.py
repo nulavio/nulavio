@@ -1049,7 +1049,7 @@ class SamplesTest(unittest.TestCase):
             if record_site.SETTINGS_BACK_NOTE in notes:
                 self.assertTrue(in_settings, key)
                 self.assertEqual(notes.count(record_site.SETTINGS_BACK_NOTE), 1, key)
-                self.assertEqual(notes.index(record_site.SETTINGS_BACK_NOTE), notes.index(record_site.SETTINGS_NOTE) + 1)
+                self.assertEqual(notes.index(record_site.SETTINGS_BACK_NOTE), notes.index(record_site.SETTINGS_NOTE) + 1, key)
             # Every scene sets the first profile's look right after its first start, before anything else (#1362).
             self.assertEqual(notes.count(record_site.PERSONAL_NOTE), 1, key)
             self.assertEqual(notes[0], record_site.PERSONAL_NOTE, key)
