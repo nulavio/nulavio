@@ -516,6 +516,64 @@ class DistributionTest(unittest.TestCase):
         lock = json.loads((ROOT / "browser" / "distribution" / "extensions.lock.json").read_text(encoding="utf-8"))
         self.assertIn("install_hash", lock["comment"])
 
+    def test_review_i5_says_what_each_extension_install_checks(self):
+        # #1553, #624: REVIEW.md I5 said every extension XPI was pinned "by SHA-256, size, AMO host and Mozilla
+        # signature", but each path that installs one checks a different part. I5 names each path and what it
+        # checks, and each claim is read here from the code it describes.
+        review = (ROOT / "REVIEW.md").read_text(encoding="utf-8")
+        i5 = review[review.index("**I5-supply-chain.**") : review.index("**I6-patch-policy.**")].splitlines()
+        start = next(n for n, line in enumerate(i5) if line.startswith("- extension XPIs"))
+        self.assertIn("with permission changes reviewed", i5[start])
+        self.assertIn("Mozilla signed", i5[start])
+        self.assertIn("ac_add_options MOZ_REQUIRE_SIGNING=1", MOZCONFIG.read_text(encoding="utf-8").splitlines())
+        paths = {}
+        for line in i5[start + 1 :]:
+            if not line.startswith("  - "):
+                break
+            key = next(k for k in ("`extensions.py`", "patch 0017", "`NulavioPasswords.sys.mjs`", "language pack") if k in line)
+            paths[key] = line
+        self.assertEqual(len(paths), 4, paths)
+
+        launcher = (ROOT / "launcher" / "nulavio_launcher" / "extensions.py").read_text(encoding="utf-8")
+        for said, code in (
+            ("SHA-256", "digest.hexdigest() != entry.sha256"),
+            ("size", "received != entry.size"),
+            ("host allow-list", "final.hostname not in ALLOWED_HOSTS"),
+            ("redirects", "class _NoCrossHostRedirect"),
+        ):
+            with self.subTest(path="launcher", said=said):
+                self.assertIn(said, paths["`extensions.py`"])
+                self.assertIn(code, launcher)
+
+        policy = make_distribution.policies()["policies"]["ExtensionSettings"][self.UBLOCK]
+        patch = self.PATCH_0017.read_text(encoding="utf-8")
+        for said, key, option in (("SHA-256", "install_hash", "hash"), ("version", "install_version", "version")):
+            with self.subTest(path="policy", said=said):
+                self.assertIn(said, paths["patch 0017"])
+                self.assertIn(key, policy)
+                self.assertIn(f"+                  {option}: extensionSettings[extensionID].{key},", patch)
+        self.assertIn("add-on ID", paths["patch 0017"])
+        self.assertIn(" id: extensionID,", patch)
+
+        source = (ROOT / "browser" / "shell" / "modules" / "NulavioPasswords.sys.mjs").read_text(encoding="utf-8")
+        call = source[source.index("AddonManager.getInstallForURL(pinned.url, {") :]
+        call = call[: call.index("});")]
+        self.assertIn("hash: `sha256:${pinned.sha256}`,", call)
+        self.assertIn("version: pinned.version,", call)
+        self.assertIn("addon.id !== pinned.id", source)
+        for said in ("SHA-256", "version", "add-on ID after the install"):
+            with self.subTest(path="shell", said=said):
+                self.assertIn(said, paths["`NulavioPasswords.sys.mjs`"])
+
+        # Neither engine path compares the size on its own (a file of another size has another SHA-256).
+        self.assertNotIn("size", call)
+        for key in ("patch 0017", "`NulavioPasswords.sys.mjs`"):
+            self.assertNotIn("size", paths[key])
+
+        engine = (ROOT / "launcher" / "nulavio_launcher" / "engine.py").read_text(encoding="utf-8")
+        self.assertIn('candidate = engine.path.parent / "langpacks" /', engine)
+        self.assertIn("not downloaded", paths["language pack"])
+
     def test_the_documents_agree_on_whether_the_pin_was_seen_on_a_build(self):
         # The engine's refusal of a file that differs was read in the Firefox source; test_content_filter_pin is
         # what sees it on a build. Each line that names that test says the same about whether it has run, so that
