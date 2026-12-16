@@ -27,6 +27,18 @@ With this patch (maintainer option A on #1037):
 - EnsureDirExists checks CanCreateProfileDir before creating a missing
   --profile directory so an engine start never recreates a folder just
   renamed to .plaintext-migrating.
+- A --profile path that is not there fails earlier, in XRE_GetFileFromPath
+  (realpath), so SelectStartupProfile asks CheckMissingProfileDir first: for
+  a missing last component it answers as CanCreateProfileDir does, and the
+  start is refused with the reason (an active migration, then staging)
+  instead of "Could not find profile folder.". Any other failure keeps
+  upstream's error.
+- RemoveProfileFiles (deleting a profile's files: the profile manager, the
+  Shell's removal through SelectableProfileService.deleteProfile, a reset's
+  old profile) locks through the same Init with MigrationLockPurpose::Remove.
+  It still refuses while a protection or an undo holds <profile>.migrating.lock,
+  but a <profile>.plaintext-migrating beside the profile does not stop it: the
+  deletion is not an opening, and the staged folder is not touched.
 - LockProfile and XRE_mainStartup release gStartupLock, report the refusal on
   stderr, and exit non-zero without calling ProfileLockedDialog or writing
   Telemetry.FailedProfileLocks.txt into the profile directory.
@@ -40,10 +52,10 @@ Upstream: not applicable (Nulavio Vault migration lock coordination).
 ---
 diff --git a/toolkit/profile/NulavioMigrationLock.cpp b/toolkit/profile/NulavioMigrationLock.cpp
 new file mode 100644
-index 0000000..c34b4b1
+index 0000000..70b1aa6
 --- /dev/null
 +++ b/toolkit/profile/NulavioMigrationLock.cpp
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,460 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -247,8 +259,10 @@ index 0000000..c34b4b1
 +
 +}  // namespace
 +
-+MigrationLockStatus MigrationLockGuard::AcquirePath(const char* aProfilePath) {
++MigrationLockStatus MigrationLockGuard::AcquirePath(
++    const char* aProfilePath, MigrationLockPurpose aPurpose) {
 +  Release();
++  const bool toOpen = aPurpose == MigrationLockPurpose::Open;
 +
 +  SiblingPaths paths;
 +  if (!BuildSiblingPaths(aProfilePath, paths)) {
@@ -270,7 +284,8 @@ index 0000000..c34b4b1
 +    if (fd < 0) {
 +      const int openErr = errno;
 +      if (openErr == EACCES || openErr == EPERM || openErr == EROFS) {
-+        const StagingStatus st = CheckAllStagingAbsent(paths);
++        const StagingStatus st =
++            toOpen ? CheckAllStagingAbsent(paths) : StagingStatus::Absent;
 +        if (st == StagingStatus::Present) {
 +          return MigrationLockStatus::Staged;
 +        }
@@ -325,7 +340,8 @@ index 0000000..c34b4b1
 +        }
 +        mOwnsLock = true;
 +
-+        const StagingStatus st = CheckAllStagingAbsent(paths);
++        const StagingStatus st =
++            toOpen ? CheckAllStagingAbsent(paths) : StagingStatus::Absent;
 +        if (st == StagingStatus::Present) {
 +          Release();
 +          return MigrationLockStatus::Staged;
@@ -416,9 +432,22 @@ index 0000000..c34b4b1
 +  return MigrationLockStatus::Acquired;
 +}
 +
++MigrationLockStatus CheckMissingProfileDirPath(const char* aProfilePath) {
++  if (!aProfilePath || !*aProfilePath) {
++    return MigrationLockStatus::Acquired;
++  }
++  struct stat st;
++  if (lstat(aProfilePath, &st) == 0 || errno != ENOENT) {
++    return MigrationLockStatus::Acquired;
++  }
++  // A missing parent folder is Acquired there too: nothing can be staged in it.
++  return CheckCanCreateProfileDirPath(aProfilePath);
++}
++
 +#else
 +
-+MigrationLockStatus MigrationLockGuard::AcquirePath(const char*) {
++MigrationLockStatus MigrationLockGuard::AcquirePath(const char*,
++                                                    MigrationLockPurpose) {
 +  return MigrationLockStatus::Acquired;
 +}
 +
@@ -427,6 +456,10 @@ index 0000000..c34b4b1
 +void MigrationLockGuard::Release() {}
 +
 +MigrationLockStatus CheckCanCreateProfileDirPath(const char*) {
++  return MigrationLockStatus::Acquired;
++}
++
++MigrationLockStatus CheckMissingProfileDirPath(const char*) {
 +  return MigrationLockStatus::Acquired;
 +}
 +
@@ -451,7 +484,8 @@ index 0000000..c34b4b1
 +
 +}  // namespace
 +
-+nsresult MigrationLockGuard::Acquire(nsIFile* aProfileDir) {
++nsresult MigrationLockGuard::Acquire(nsIFile* aProfileDir,
++                                     MigrationLockPurpose aPurpose) {
 +  if (!aProfileDir) {
 +    return NS_ERROR_INVALID_ARG;
 +  }
@@ -460,7 +494,7 @@ index 0000000..c34b4b1
 +  if (NS_FAILED(rv)) {
 +    return rv;
 +  }
-+  return StatusToNsResult(AcquirePath(nativePath.get()));
++  return StatusToNsResult(AcquirePath(nativePath.get(), aPurpose));
 +}
 +
 +nsresult CanCreateProfileDir(nsIFile* aProfileDir) {
@@ -475,15 +509,19 @@ index 0000000..c34b4b1
 +  return StatusToNsResult(CheckCanCreateProfileDirPath(nativePath.get()));
 +}
 +
++nsresult CheckMissingProfileDir(const char* aProfilePath) {
++  return StatusToNsResult(CheckMissingProfileDirPath(aProfilePath));
++}
++
 +#endif  // NULAVIO_MIGRATION_LOCK_STANDALONE
 +
 +}  // namespace mozilla::nulavio
 diff --git a/toolkit/profile/NulavioMigrationLock.h b/toolkit/profile/NulavioMigrationLock.h
 new file mode 100644
-index 0000000..d9d1799
+index 0000000..ef211f6
 --- /dev/null
 +++ b/toolkit/profile/NulavioMigrationLock.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,92 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -514,6 +552,15 @@ index 0000000..d9d1799
 +  Failed,
 +};
 +
++// Why the profile lock is taken. Open refuses while protection or undo runs
++// and while <profile>.plaintext-migrating is present. Remove (when
++// RemoveProfileFiles deletes the profile's own files, never the staged folder)
++// refuses only while protection or undo runs: a staged folder is left as it is.
++enum class MigrationLockPurpose : uint8_t {
++  Open,
++  Remove,
++};
++
 +class MigrationLockGuard final {
 + public:
 +  MigrationLockGuard() = default;
@@ -523,9 +570,12 @@ index 0000000..d9d1799
 +  MigrationLockGuard& operator=(const MigrationLockGuard&) = delete;
 +
 +  // Pure POSIX core: acquires <profile>.migrating.lock (non-blocking flock +
-+  // st_dev/st_ino verification) and confirms <profile>.plaintext-migrating is
-+  // absent. Holds the lock until Release() or destruction.
-+  MigrationLockStatus AcquirePath(const char* aProfilePath);
++  // st_dev/st_ino verification) and, to open, confirms
++  // <profile>.plaintext-migrating is absent. Holds the lock until Release() or
++  // destruction.
++  MigrationLockStatus AcquirePath(
++      const char* aProfilePath,
++      MigrationLockPurpose aPurpose = MigrationLockPurpose::Open);
 +
 +  // Leave a Bridge descriptor in place for LockProfile's next attempt.
 +  void KeepForProfileRetry();
@@ -534,7 +584,8 @@ index 0000000..d9d1799
 +  bool HoldsLockFile() const { return mFd >= 0 && mOwnsLock; }
 +
 +#ifndef NULAVIO_MIGRATION_LOCK_STANDALONE
-+  nsresult Acquire(nsIFile* aProfileDir);
++  nsresult Acquire(nsIFile* aProfileDir,
++                   MigrationLockPurpose aPurpose = MigrationLockPurpose::Open);
 +#endif
 +
 + private:
@@ -548,8 +599,16 @@ index 0000000..d9d1799
 +// active/unsafe so an engine start never recreates a moved profile folder.
 +MigrationLockStatus CheckCanCreateProfileDirPath(const char* aProfilePath);
 +
++// A --profile <path> that is not there fails in XRE_GetFileFromPath (realpath)
++// before EnsureDirExists runs. For a missing last component, give the same
++// answer as CheckCanCreateProfileDirPath, so a folder just renamed to
++// <profile>.plaintext-migrating is refused with the reason. Anything else
++// (the path exists, or another error) is Acquired: upstream's own error stays.
++MigrationLockStatus CheckMissingProfileDirPath(const char* aProfilePath);
++
 +#ifndef NULAVIO_MIGRATION_LOCK_STANDALONE
 +nsresult CanCreateProfileDir(nsIFile* aProfileDir);
++nsresult CheckMissingProfileDir(const char* aProfilePath);
 +#endif
 +
 +}  // namespace mozilla::nulavio
@@ -574,7 +633,7 @@ index db7baf6..bec8c79 100644
  
  if CONFIG["OS_ARCH"] == "Darwin" and CONFIG["NIGHTLY_BUILD"]:
 diff --git a/toolkit/profile/nsToolkitProfileService.cpp b/toolkit/profile/nsToolkitProfileService.cpp
-index 4f38180..bbfbc76 100644
+index 4f38180..5afd91e 100644
 --- a/toolkit/profile/nsToolkitProfileService.cpp
 +++ b/toolkit/profile/nsToolkitProfileService.cpp
 @@ -15,6 +15,7 @@
@@ -585,16 +644,53 @@ index 4f38180..bbfbc76 100644
  #include "nsStringFwd.h"
  
  #include <cstdio>
-@@ -607,6 +608,21 @@ nsresult nsToolkitProfileLock::Init(nsIFile* aDirectory,
+@@ -163,6 +164,22 @@ void RemoveProfileRecursion(const nsCOMPtr<nsIFile>& aDirectoryOrFile,
+   guardDeletion.release();
+ }
+ 
++#ifdef XP_UNIX
++// Nulavio (#1037): true while RemoveProfileFiles locks a profile on this
++// thread to delete its files. nsToolkitProfileLock::Init then still waits for
++// no protection or undo to hold <profile>.migrating.lock, but a
++// <profile>.plaintext-migrating beside the profile (which is not deleted)
++// does not stop the deletion: that refusal is for opening a profile.
++static thread_local bool sNulavioLockingToRemove = false;
++
++namespace {
++struct NulavioLockingToRemove {
++  NulavioLockingToRemove() { sNulavioLockingToRemove = true; }
++  ~NulavioLockingToRemove() { sNulavioLockingToRemove = false; }
++};
++}  // namespace
++#endif
++
+ /**
+  * `aLockTimeout` is the number of seconds to wait to obtain the profile lock
+  * before failing. Set to 0 to not wait at all and immediately fail if not lock
+@@ -178,6 +195,9 @@ nsresult RemoveProfileFiles(nsIFile* aRootDir, nsIFile* aLocalDir,
+   nsCOMPtr<nsIProfileLock> lock;
+   const mozilla::TimeStamp epoch = mozilla::TimeStamp::Now();
+   do {
++#ifdef XP_UNIX
++    NulavioLockingToRemove removing;
++#endif
+     rv = NS_LockProfilePath(aRootDir, aLocalDir, nullptr, getter_AddRefs(lock));
+     if (NS_SUCCEEDED(rv)) {
+       break;
+@@ -607,8 +627,27 @@ nsresult nsToolkitProfileLock::Init(nsIFile* aDirectory,
                                      nsIFile* aLocalDirectory,
                                      nsIProfileUnlocker** aUnlocker) {
    nsresult rv;
 +#ifdef XP_UNIX
 +  // Nulavio (#1037): coordinate with Vault protection and undo through
 +  // <profile>.migrating.lock until the profile lock (.parentlock and lock
-+  // symlink) is held, and refuse while <profile>.plaintext-migrating exists.
++  // symlink) is held, and refuse while <profile>.plaintext-migrating exists
++  // (unless RemoveProfileFiles is locking it to delete its files).
++  const auto purpose = sNulavioLockingToRemove
++                           ? mozilla::nulavio::MigrationLockPurpose::Remove
++                           : mozilla::nulavio::MigrationLockPurpose::Open;
 +  mozilla::nulavio::MigrationLockGuard migrationLock;
-+  rv = migrationLock.Acquire(aDirectory);
++  rv = migrationLock.Acquire(aDirectory, purpose);
 +  if (NS_FAILED(rv)) {
 +    return rv;
 +  }
@@ -607,7 +703,9 @@ index 4f38180..bbfbc76 100644
 +  }
 +#endif
  
-@@ -1530,6 +1546,12 @@ nsresult EnsureDirExists(nsIFile* aPath) {
+   if (NS_SUCCEEDED(rv)) {
+     mDirectory = aDirectory;
+@@ -1530,6 +1569,12 @@ nsresult EnsureDirExists(nsIFile* aPath) {
    if (rv != NS_ERROR_FILE_NOT_FOUND) {
      return rv;
    }
@@ -620,7 +718,24 @@ index 4f38180..bbfbc76 100644
    return aPath->Create(nsIFile::DIRECTORY_TYPE, 0700);
  }
  
-@@ -1691,6 +1713,9 @@ nsresult nsToolkitProfileService::SelectStartupProfile(
+@@ -1686,11 +1731,26 @@ nsresult nsToolkitProfileService::SelectStartupProfile(
+   if (ar) {
+     nsCOMPtr<nsIFile> lf;
+     rv = XRE_GetFileFromPath(arg, getter_AddRefs(lf));
++#ifdef XP_UNIX
++    if (NS_FAILED(rv)) {
++      // Nulavio (#1037): realpath() fails for a folder that is not there, so
++      // one just renamed to <profile>.plaintext-migrating never reaches
++      // EnsureDirExists. Refuse it here with the reason, as EnsureDirExists
++      // would; any other failure keeps upstream's error.
++      nsresult migrationRv = mozilla::nulavio::CheckMissingProfileDir(arg);
++      if (NS_FAILED(migrationRv)) {
++        return migrationRv;
++      }
++    }
++#endif
+     NS_ENSURE_SUCCESS(rv, rv);
+ 
      // Make sure that the profile path exists and it's a directory.
      rv = EnsureDirExists(lf);
      if (NS_FAILED(rv)) {
@@ -631,7 +746,7 @@ index 4f38180..bbfbc76 100644
                   "Error: argument --profile requires a path to a directory\n");
        return NS_ERROR_FAILURE;
 diff --git a/toolkit/xre/nsAppRunner.cpp b/toolkit/xre/nsAppRunner.cpp
-index acd570a..5de9a5b 100644
+index 6c033f0..e54e27e 100644
 --- a/toolkit/xre/nsAppRunner.cpp
 +++ b/toolkit/xre/nsAppRunner.cpp
 @@ -3241,10 +3241,26 @@ static nsresult LockProfile(nsINativeAppSupport* aNative, nsIFile* aRootDir,
@@ -661,7 +776,7 @@ index acd570a..5de9a5b 100644
    return ProfileLockedDialog(aRootDir, aLocalDir, unlocker, aNative, aResult);
  }
  
-@@ -5717,6 +5733,19 @@ int XREMain::XRE_mainStartup(bool* aExitFlag) {
+@@ -5721,6 +5737,19 @@ int XREMain::XRE_mainStartup(bool* aExitFlag) {
      return 0;
    }
  

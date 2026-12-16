@@ -71,7 +71,9 @@ HARNESS_CPP = r"""
 #include <string>
 
 using mozilla::nulavio::CheckCanCreateProfileDirPath;
+using mozilla::nulavio::CheckMissingProfileDirPath;
 using mozilla::nulavio::MigrationLockGuard;
+using mozilla::nulavio::MigrationLockPurpose;
 using mozilla::nulavio::MigrationLockStatus;
 
 static const char* StatusName(MigrationLockStatus s) {
@@ -168,8 +170,23 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  if (cmd == "acquire-to-remove") {
+    MigrationLockGuard guard;
+    MigrationLockStatus s =
+        guard.AcquirePath(path, MigrationLockPurpose::Remove);
+    printf("status=%s holds=%d\n", StatusName(s),
+           guard.HoldsLockFile() ? 1 : 0);
+    return 0;
+  }
+
   if (cmd == "can-create") {
     MigrationLockStatus s = CheckCanCreateProfileDirPath(path);
+    printf("status=%s\n", StatusName(s));
+    return 0;
+  }
+
+  if (cmd == "missing") {
+    MigrationLockStatus s = CheckMissingProfileDirPath(path);
     printf("status=%s\n", StatusName(s));
     return 0;
   }
@@ -305,10 +322,22 @@ class EngineMigrationLockPatchPinTest(unittest.TestCase):
         # MigrationLockGuard is held across the entire mLock.Lock call in nsToolkitProfileLock::Init.
         tps_hunk = self.patch_text.split("nsToolkitProfileLock::Init(nsIFile* aDirectory", 1)[1].split("EnsureDirExists", 1)[0]
         self.assertLess(
-            tps_hunk.index("migrationLock.Acquire(aDirectory)"), tps_hunk.index("rv = mLock.Lock(aDirectory, aUnlocker);")
+            tps_hunk.index("migrationLock.Acquire(aDirectory, purpose)"),
+            tps_hunk.index("rv = mLock.Lock(aDirectory, aUnlocker);"),
         )
         self.assertNotIn("migrationLock.Release()", tps_hunk)
         self.assertIn("if (NS_FAILED(rv)) {\n+    migrationLock.KeepForProfileRetry();", tps_hunk)
+        # Only RemoveProfileFiles locks to remove: it marks its own NS_LockProfilePath call, and nothing else does.
+        tps_text = self.patch_text.split("+++ b/toolkit/profile/nsToolkitProfileService.cpp", 1)[1].split("diff --git", 1)[0]
+        self.assertEqual(tps_text.count("NulavioLockingToRemove removing;"), 1)
+        remove_hunk = tps_text.split("NulavioLockingToRemove removing;", 1)[1]
+        self.assertTrue(remove_hunk.lstrip("+# \nendif").startswith("rv = NS_LockProfilePath(aRootDir, aLocalDir, nullptr"))
+        self.assertEqual(tps_text.count("MigrationLockPurpose::Remove"), 1)
+        # A --profile path realpath() cannot resolve is checked for a migration before upstream's error.
+        select_hunk = tps_text.split("rv = XRE_GetFileFromPath(arg, getter_AddRefs(lf));", 1)[1]
+        self.assertLess(
+            select_hunk.index("mozilla::nulavio::CheckMissingProfileDir(arg)"), select_hunk.index("NS_ENSURE_SUCCESS(rv, rv);")
+        )
         # LockProfile and XRE_mainStartup release gStartupLock and skip ProfileLockedDialog on migration refusal.
         app_hunk = self.patch_text.split("+++ b/toolkit/xre/nsAppRunner.cpp", 1)[1]
         self.assertEqual(app_hunk.count("rv == NS_ERROR_FILE_IS_LOCKED || rv == NS_ERROR_FILE_CORRUPTED"), 2)
@@ -711,6 +740,69 @@ class EngineMigrationLockBehaviourTest(unittest.TestCase):
             self.assertEqual(self._run("can-create", absent), {"status": "busy"})
         finally:
             storage._release(absent, fd)
+
+    def test_a_missing_profile_path_is_refused_with_its_migration_state(self):
+        """realpath() fails for a --profile folder that is not there before EnsureDirExists runs (#1037): the check
+        that SelectStartupProfile makes then gives the reason, as CanCreateProfileDir would, and leaves anything else
+        to upstream's error."""
+        # There, or not there with nothing beside it: nothing to refuse here.
+        self.assertEqual(self._run("missing", self.profile_dir), {"status": "acquired"})
+        absent = self.tmp / "absent"
+        self.assertEqual(self._run("missing", absent), {"status": "acquired"})
+        self.assertEqual(self._run("missing", self.tmp / "no-parent" / "fresh"), {"status": "acquired"})
+        dangling = self.tmp / "dangling"
+        dangling.symlink_to(self.tmp / "nowhere")
+        self.assertEqual(self._run("missing", dangling), {"status": "acquired"})
+
+        # Renamed away by a protection that still holds the lock: busy, before and above the staged folder.
+        fd = storage._migration_lock(self.profile_dir, wait=False)
+        self.assertIsNotNone(fd)
+        try:
+            os.rename(self.profile_dir, self.staging)
+            self.assertEqual(self._run("missing", self.profile_dir), {"status": "busy"})
+            self.assertEqual(self._run("missing", str(self.profile_dir) + "/"), {"status": "busy"})
+        finally:
+            storage._release(self.profile_dir, fd)
+        # The protection stopped there: staged.
+        self.assertEqual(self._run("missing", self.profile_dir), {"status": "staged"})
+        self.assertFalse(self.profile_dir.exists())
+        self.assertFalse(self.lock_file.exists())
+        # An unsafe lock entry beside a missing folder refuses too, and is left as it is.
+        self.staging.rmdir()
+        self.lock_file.symlink_to(self.tmp / "victim")
+        self.assertEqual(self._run("missing", self.profile_dir), {"status": "failed"})
+        self.assertTrue(self.lock_file.is_symlink())
+
+    def test_removing_waits_for_a_migration_but_not_for_a_staged_folder(self):
+        """RemoveProfileFiles deletes the profile's own files, never the staged folder: it locks with
+        MigrationLockPurpose::Remove, which a running protection or undo still refuses, and a staged folder does not."""
+        self.staging.mkdir(mode=0o700)
+        (self.staging / "kept").write_text("keep", encoding="utf-8")
+        self.assertEqual(self._run("acquire", self.profile_dir), {"status": "staged", "holds": "0"})
+        self.assertEqual(self._run("acquire-to-remove", self.profile_dir), {"status": "acquired", "holds": "1"})
+        self.assertEqual((self.staging / "kept").read_text(encoding="utf-8"), "keep")
+        self.assertFalse(self.lock_file.exists())
+
+        fd = storage._migration_lock(self.profile_dir, wait=False)
+        self.assertIsNotNone(fd)
+        try:
+            ino = os.lstat(self.lock_file).st_ino
+            self.assertEqual(self._run("acquire-to-remove", self.profile_dir), {"status": "busy", "holds": "0"})
+            self.assertEqual(os.lstat(self.lock_file).st_ino, ino)
+        finally:
+            storage._release(self.profile_dir, fd)
+
+        self.lock_file.symlink_to(self.tmp / "victim")
+        self.assertEqual(self._run("acquire-to-remove", self.profile_dir), {"status": "failed", "holds": "0"})
+        self.assertTrue(self.lock_file.is_symlink())
+        self.lock_file.unlink()
+
+        if os.geteuid() != 0:
+            os.chmod(self.tmp, 0o500)
+            try:
+                self.assertEqual(self._run("acquire-to-remove", self.profile_dir), {"status": "acquired", "holds": "0"})
+            finally:
+                os.chmod(self.tmp, 0o700)
 
     def test_concurrent_startup_already_in_progress_serializes_cleanly(self):
         """Two engines starting on the same profile serialize on .migrating.lock, then the second sees .parentlock."""
