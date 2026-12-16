@@ -2300,6 +2300,15 @@ class ConfinedStartHoldTest(TempHome):
         self.assertIsNot(seen["handlers"][signal.SIGINT], signal.default_int_handler)
         self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
 
+    def test_a_launcher_started_with_sigint_ignored_keeps_it_ignored(self):
+        before = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGINT, before)
+        status, said, seen = self.started(0)
+        self.assertEqual(status, 0, said)
+        self.assertIs(seen["handlers"][signal.SIGINT], signal.SIG_IGN)  # a Ctrl+C still does nothing
+        self.assertIs(seen["handler_at_wait"], signal.SIG_IGN)
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+
     def test_a_supervised_confined_start_returns_0_and_restores_the_signal_handlers(self):
         args = cli.build_parser().parse_args(["run", "--confined", "--profile", "work"])
         eng = engine_mod.Engine(path=self.home / "engine" / "nulavio", version="160.0.1", vendor="Nulavio")
