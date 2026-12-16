@@ -1712,8 +1712,9 @@ class PortugueseWordPairsTest(unittest.TestCase):
     """#1552: the engine may break a line at the hyphen of a Portuguese pair: at the narrow window the Guard's intro
     ended «desfaça-» with «as.» alone below. A word joiner (U+2060) after the hyphen keeps the pair together; it is
     not drawn, and find in the page still matches the plain pair. It goes in the strings of the Shell's pages, panels
-    and cards, not in the settings panes, whose search matches the text as written, not in the error messages, which
-    any surface shows and the tests quote, and not in the Fluent files."""
+    and cards, not on the settings pages (Firefox's panes and the Shell's own settings page), whose search matches
+    the text as written, not in the error messages, which any surface shows and the tests quote, and not in the
+    Fluent files."""
 
     JOINED: ClassVar[dict[str, list[str]]] = {
         "guardIntro": ["desfaça-as"],
@@ -1737,6 +1738,17 @@ class PortugueseWordPairsTest(unittest.TestCase):
         "whatsNewOffline": ["lê-las"],
         "tabCloseFailed": ["Feche-a"],
     }
+    # Strings that keep a plain pair although no settings page draws them, each with its reason.
+    PLAIN: ClassVar[dict[str, str]] = {
+        "bandSurfaceWelcome": "the band is one line (nowrap, ellipsis)",
+        "aiWorkspaceBarPaused": "a Firefox notification bar, not a Shell page",
+        "gallerySendLine": "«modelo-exemplo» is a model name",
+    }
+    # Names written as they are typed, never prose.
+    IDENTIFIERS: ClassVar[set[str]] = {"nulavio-envelope"}
+    # Built from a prefix: `err_*` (any surface shows them, and tests quote them), `connect_*` (settings.js) and
+    # `aiConfigIntro_*` (settings/ai.js), both on the Shell's own settings page.
+    PLAIN_PREFIXES: ClassVar[tuple[str, ...]] = ("err_", "connect_", "aiConfigIntro_")
 
     def test_the_chosen_pairs_keep_their_joiner_and_no_other_string_has_one(self):
         messages = {k: v["message"] for k, v in locale("pt_BR").items()}
@@ -1752,6 +1764,23 @@ class PortugueseWordPairsTest(unittest.TestCase):
                 # every engine.
                 self.assertEqual(re.findall(r"(?<![^\W\d_]-)\u2060|\u2060(?![^\W\d_])", message), [])
                 self.assertNotIn("\u2011", message)
+
+    def test_every_other_pair_is_on_a_settings_page_or_listed(self):
+        # A new page, panel or card string with a plain pair fails here: join it, or say why it stays plain.
+        messages = {k: v["message"] for k, v in locale("pt_BR").items()}
+        settings = "\n".join(p.read_text(encoding="utf-8") for p in sorted((SHELL / "settings").rglob("*")) if p.is_file())
+        on_settings = {key for key in messages if re.search(rf"\b{key}\b", settings)}
+        self.assertEqual(sorted(on_settings & set(self.JOINED)), [])
+        self.assertEqual(sorted(set(self.PLAIN) & (on_settings | set(self.JOINED))), [])
+        for key, message in messages.items():
+            if key in on_settings or key in self.PLAIN or key.startswith(self.PLAIN_PREFIXES):
+                continue
+            with self.subTest(key=key):
+                plain = re.findall(r"[^\W\d_]+-(?!\u2060)[^\W\d_]+", message)
+                self.assertEqual([pair for pair in plain if pair not in self.IDENTIFIERS], [])
+        for key in self.PLAIN:
+            with self.subTest(key=key):
+                self.assertRegex(messages[key], r"[^\W\d_]-[^\W\d_]")
 
     def test_english_the_fluent_files_and_the_settings_panes_have_none(self):
         for key, entry in locale("en").items():
