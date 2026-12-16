@@ -2048,17 +2048,43 @@ class StartHold:
                 _release(self.path, again)
 
 
+def _start_lock_base(path: Path) -> Path:
+    """The folder whose protection lock a confined start of P takes: P itself, or, when P is a link (which `nulavio
+    run` follows), the folder it leads to. A protection never runs through a link at P (encrypt_existing refuses it);
+    the one that can move that folder is the folder's own, by its profile name or by `nulavio vault --path`, which
+    resolves it, and it locks beside the folder itself, as engine patch 0018 does (realpath). A link that leads nowhere,
+    nowhere this user can reach, or into a loop is kept as named, as before: nothing can be started on it, and `nulavio
+    run` says so."""
+    try:
+        if not stat.S_ISLNK(os.lstat(path).st_mode):
+            return path
+    except FileNotFoundError:
+        return path
+    except OSError as exc:
+        raise StorageError("storage-failed", f"{printable(str(path))} cannot be looked up ({type(exc).__name__})") from None
+    try:
+        return resolved_folder(path, strict=True)
+    except (OSError, UnresolvedFolder):
+        return path
+
+
 def hold_for_start(path: Path, *, protected: bool, wait: float | None = None) -> StartHold:
     """The protection's lock beside P for a confined start (#1561), asked for every 50 ms for up to `wait` seconds
     (MIGRATION_WAIT), then refused (MigrationBusy, "migration-busy"). Under it, what `nulavio run` saw is read again:
     a staged folder that appeared since, or P.vault's key file come or gone (`protected`: there when it looked), is
     ChangedWhileStarting ("changed-while-starting"), and the lock is let go. A look that fails is "storage-failed".
 
+    A P that is a link is locked beside the folder it leads to (_start_lock_base), the hold's `path`; a staged entry
+    is looked for beside both, as patch 0018 does, and the key file beside P as named, where `nulavio run` looked. The
+    link is read once: one changed to lead elsewhere during the start is the user's own doing, and a process in the
+    sandbox cannot reach the profiles folder.
+
     As engine patch 0018 does, a parent folder that cannot be written (EACCES, EPERM, EROFS) gives a hold with no
     lock when neither the lock file nor a staged entry is there: no protection can run in it. So does a parent that
     is not there: P is not either, and `nulavio run` says so."""
-    path = Path(path)
-    staging = path.with_name(path.name + ".plaintext-migrating")
+    named = Path(path)
+    path = _start_lock_base(named)
+    stagings = {entry.with_name(entry.name + ".plaintext-migrating") for entry in (path, named)}
     deadline = time.monotonic() + (MIGRATION_WAIT if wait is None else wait)
     while True:
         try:
@@ -2068,7 +2094,7 @@ def hold_for_start(path: Path, *, protected: bool, wait: float | None = None) ->
                 return StartHold(path, None)
             if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS) and not os.access(path.parent, os.W_OK):
                 name = path.with_name(path.name + ".migrating.lock")
-                if not _present(name) and not _present(staging):
+                if not _present(name) and not any(_present(entry) for entry in stagings):
                     return StartHold(path, None)
             raise StorageError(
                 "storage-failed",
@@ -2098,15 +2124,15 @@ def hold_for_start(path: Path, *, protected: bool, wait: float | None = None) ->
     hold = StartHold(path, fd)
     try:
         try:
-            os.stat(Container(path).vault_path)
+            os.stat(Container(named).vault_path)
             keyed = True
         except (FileNotFoundError, NotADirectoryError):
             keyed = False
         except OSError as exc:
             raise StorageError(
-                "storage-failed", f"{Container(path).vault_path} cannot be looked up ({type(exc).__name__})"
+                "storage-failed", f"{Container(named).vault_path} cannot be looked up ({type(exc).__name__})"
             ) from None
-        if _present(staging) or keyed != protected:
+        if any(_present(entry) for entry in stagings) or keyed != protected:
             raise ChangedWhileStarting()
     except BaseException:
         hold.release()

@@ -12642,6 +12642,50 @@ class StartHoldTest(unittest.TestCase):
         with denied, mock.patch.object(storage.os, "access", return_value=True), self.assertRaises(storage.StorageError):
             storage.hold_for_start(self.path, protected=False)  # a parent that can be written: refused, as any other
 
+    def test_a_linked_profile_folder_is_locked_beside_the_folder_it_leads_to(self):
+        # `nulavio run` follows a link at P; a protection of the folder it leads to (by that folder's own name, or by
+        # `nulavio vault --path`, which resolves it) and patch 0018 lock beside that folder, not beside the link.
+        link = self.tmp / "linked"
+        link.symlink_to(self.path)
+        hold = storage.hold_for_start(link, protected=False)
+        self.addCleanup(hold.release)
+        self.assertEqual(hold.path, self.path.resolve())
+        self.assertEqual(self.named_inode(), os.fstat(hold.fd).st_ino)
+        self.assertFalse(os.path.lexists(self.tmp / "linked.migrating.lock"))
+        self.assertFalse(self.free(), "a protection of the folder itself would not wait")
+        hold.release()
+        self.assertIsNone(self.named_inode())
+        self.assertTrue(self.free())
+        for staged in (self.staging, self.tmp / "linked.plaintext-migrating"):
+            with self.subTest(staged=staged.name):
+                staged.mkdir()
+                with self.assertRaises(storage.ChangedWhileStarting):
+                    storage.hold_for_start(link, protected=False)
+                staged.rmdir()
+                self.assertIsNone(self.named_inode())
+                self.assertTrue(self.free())
+        # The key file is looked for beside the name `nulavio run` looked at: the link's.
+        storage.Container(link).root.mkdir(mode=0o700)
+        storage.Container(link).vault_path.write_text("{}")
+        storage.hold_for_start(link, protected=True).release()
+        with self.assertRaises(storage.ChangedWhileStarting):
+            storage.hold_for_start(link, protected=False)
+        self.assertTrue(self.free())
+
+    def test_a_link_at_p_that_leads_nowhere_or_into_a_loop_is_kept_as_named(self):
+        # Nothing can be started on it, and `nulavio run` says so, as before.
+        loop = self.tmp / "loop"
+        loop.symlink_to(loop)
+        (self.tmp / "nowhere").symlink_to(self.tmp / "nothing")
+        for link in (self.tmp / "nowhere", loop):
+            with self.subTest(link=link.name):
+                hold = storage.hold_for_start(link, protected=False)
+                self.addCleanup(hold.release)
+                self.assertEqual(hold.path, link)
+                self.assertTrue(os.path.lexists(link.with_name(link.name + ".migrating.lock")))
+                hold.release()
+                self.assertFalse(os.path.lexists(link.with_name(link.name + ".migrating.lock")))
+
     def test_a_parent_that_is_not_there_gives_a_hold_without_a_lock(self):
         missing = self.tmp / "gone" / "work"
         hold = storage.hold_for_start(missing, protected=False)
