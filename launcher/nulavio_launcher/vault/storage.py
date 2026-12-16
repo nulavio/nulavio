@@ -2014,6 +2014,11 @@ class StartHold:
         self.spawning = False
         self._handed = False
 
+    @property
+    def handed(self) -> bool:
+        """Whether the hold was handed over: our engine held P when it was let go."""
+        return self._handed
+
     def hand_over(self, interval: float = 0.05) -> None:
         """Wait until P's lock names a process of our sandbox (real PIDs: confined mode has no PID namespace), or until
         bubblewrap exits, then let the hold go. No timer: an engine that takes long to start is waited for."""

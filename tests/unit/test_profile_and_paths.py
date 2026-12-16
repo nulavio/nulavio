@@ -2106,12 +2106,23 @@ class ConfinedStartHoldTest(TempHome):
                     code, said = self.run_cli(*extra)
                     self.assertEqual(code, 0, said)
 
-    def started(self, code: int, *, interrupts: int = 0, interrupt_wait: bool = False):
+    def started(
+        self,
+        code: int,
+        *,
+        interrupts: int = 0,
+        interrupt_wait: bool = False,
+        signum: int = signal.SIGINT,
+        in_release: int = 0,
+        exits_first: bool = False,
+    ):
         """A real start with stand-ins for bubblewrap's process and the engine's lock: the engine's lock names the
-        stand-in on the third read after the start. `interrupts`: Ctrl+C pressed that many times at the first wait for
-        the hand-over (the SIGINT handler then in place is called); `interrupt_wait`: Ctrl+C while waiting for the
-        browser. Returns (exit status, what was said, what the start saw)."""
-        seen: dict = {"reads": 0}
+        stand-in on the third read after the start. `interrupts`: Ctrl+C (`signum`) pressed that many times at the
+        first wait for the hand-over (the handler then in place is called); `in_release`: that many more as the lock
+        is let go (_release); `exits_first`: bubblewrap exits at that first wait, before the engine holds the profile;
+        `interrupt_wait`: Ctrl+C while waiting for the browser. Returns (exit status, what was said, what the start
+        saw)."""
+        seen: dict = {"reads": 0, "events": []}
         path = self.prof.path
 
         class Child:
@@ -2141,6 +2152,7 @@ class ConfinedStartHoldTest(TempHome):
 
         def popen(argv, **kwargs):
             seen["argv"], seen["kwargs"] = argv, kwargs
+            seen["handlers"] = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGHUP)}
             seen["held"] = not seen_free()
             seen["child"] = Child()
             return seen["child"]
@@ -2151,7 +2163,7 @@ class ConfinedStartHoldTest(TempHome):
             if "child" not in seen:
                 return real(prof, *args, **kwargs)
             seen["reads"] += 1
-            return Child.pid if seen["reads"] >= 3 else None
+            return Child.pid if seen["reads"] >= 3 and not exits_first else None
 
         real_sleep = time.sleep
 
@@ -2161,11 +2173,22 @@ class ConfinedStartHoldTest(TempHome):
             if seen.get("pressed") is None:
                 seen["pressed"] = 0
                 for _ in range(interrupts):
-                    signal.getsignal(signal.SIGINT)(signal.SIGINT, None)  # raises KeyboardInterrupt when it is not waited
+                    signal.getsignal(signum)(signum, None)  # raises KeyboardInterrupt when it is not waited
                     seen["pressed"] += 1
+                if exits_first:
+                    seen["child"].returncode = code
+
+        real_release = storage._release
+
+        def let_go(*args):
+            for _ in range(in_release):
+                signal.getsignal(signum)(signum, None)  # before _release's own try/finally, as in StartHold.release
+                seen["pressed"] += 1
+            return real_release(*args)
 
         sleep = mock.patch.object(storage.time, "sleep", side_effect=sleep)
-        release = mock.patch.object(storage, "_release", wraps=storage._release)
+        release = mock.patch.object(storage, "_release", side_effect=let_go)
+        real_event = cli.log.event
         with (
             mock.patch.object(confine, "wrap", side_effect=self.wrapped),
             mock.patch.object(confine.subprocess, "Popen", side_effect=popen),
@@ -2173,6 +2196,9 @@ class ConfinedStartHoldTest(TempHome):
             mock.patch.object(cli.os, "execve", side_effect=AssertionError("execve")),
             sleep,
             release as released,
+            mock.patch.object(
+                cli.log, "event", side_effect=lambda name, **kw: (seen["events"].append(name), real_event(name, **kw))
+            ),
         ):
             status, said = self.run_cli("--confined", dry_run=False)
         seen["released"] = released.call_count
@@ -2222,6 +2248,44 @@ class ConfinedStartHoldTest(TempHome):
         self.assertTrue(os.path.lexists(self.lock))  # the name stays with the lock bubblewrap's process holds (R97)
         self.assertTrue(self.free())  # here no copy was really made
         self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+    def test_a_second_ctrl_c_while_the_handed_over_lock_is_let_go_does_not_stop_that(self):
+        # Once the hand-over is done, the lock is let go through our copy, which bubblewrap's shares: a Ctrl+C then
+        # must not leave it held, with its name, until the browser closes.
+        before = signal.getsignal(signal.SIGINT)
+        status, said, seen = self.started(0, interrupts=1, in_release=1)
+        self.assertEqual(status, 130, said)
+        self.assertEqual(seen["pressed"], 2)
+        self.assertEqual(seen["reads"], 3)
+        self.assertNotIn("at_wait", seen)
+        self.assert_let_go()
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+    def test_a_ctrl_c_then_a_bubblewrap_that_exits_before_the_hand_over_gives_its_status(self):
+        status, said, seen = self.started(1, interrupts=1, exits_first=True)
+        self.assertEqual(status, 1, said)
+        self.assertIn("at_wait", seen)
+        self.assertIn("engine.exit", seen["events"])
+        self.assert_let_go()
+
+    def test_a_closed_terminal_before_the_hand_over_waits_for_it_too(self):
+        before = signal.getsignal(signal.SIGHUP)
+        status, said, seen = self.started(0, interrupts=1, signum=signal.SIGHUP)
+        self.assertEqual(status, 129, said)
+        self.assertEqual(seen["pressed"], 1)
+        self.assertEqual(seen["reads"], 3, "the hand-over was not waited for")
+        self.assertNotIn("at_wait", seen)
+        self.assert_let_go()
+        self.assertIs(signal.getsignal(signal.SIGHUP), before)
+
+    def test_a_signal_the_launcher_was_started_with_ignored_stays_ignored(self):
+        before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGHUP, before)
+        status, said, seen = self.started(0)
+        self.assertEqual(status, 0, said)
+        self.assertIs(seen["handlers"][signal.SIGHUP], signal.SIG_IGN)  # nohup: a closed terminal still does nothing
+        self.assertIsNot(seen["handlers"][signal.SIGINT], signal.default_int_handler)
+        self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
 
     def test_a_supervised_confined_start_returns_0_and_restores_the_signal_handlers(self):
         args = cli.build_parser().parse_args(["run", "--confined", "--profile", "work"])
