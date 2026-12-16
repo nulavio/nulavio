@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import sys
 import time
 import unittest
@@ -51,6 +52,17 @@ PRELUDE = (
     ".SelectableProfileService;"
 )
 
+# #1559: Trabalho's half of the trace (RECEIVER_TRACE_INSTALL below) is put in with a Marionette call into Trabalho just
+# before the move. The original test makes none there, and that call waits out a stop of Trabalho's main thread already
+# under way, so the double delivery could then not come: it is off unless NULAVIO_TEST_TRACE_1559_RECEIVER=1 (a direct
+# tests/run.py run; scripts/release/run_integration.sh does not pass it into its container). Without it the D-Bus
+# monitor, Pessoal's records and the fixture's requests still tell one OpenURL from two and who sent each.
+TRACE_RECEIVER = os.environ.get("NULAVIO_TEST_TRACE_1559_RECEIVER") == "1"
+RECEIVER_OFF = (
+    "not traced: off by default, since the call that puts it in before the move waits out a stall"
+    " (NULAVIO_TEST_TRACE_1559_RECEIVER=1 puts it in)"
+)
+
 # The trace of test_06b's move (#1559, tests/lib/routing_trace.py). Passive: each wrapper calls the method it stands in
 # for with the same arguments and `this`, returns what it returns and throws what it throws (the Shell reads a throw of
 # sendCommandLine as "not delivered"), and its own bookkeeping is in a try of its own. The records hang on the singleton
@@ -62,9 +74,11 @@ SENDER_TRACE_INSTALL = """
 const SPS = ChromeUtils.importESModule("resource:///modules/profiles/SelectableProfileService.sys.mjs")
   .SelectableProfileService;
 if (SPS.__nulavioTrace1559) { return "already there"; }
+// The marker first, and each method's own descriptor kept before it is wrapped: SENDER_TRACE_REMOVE undoes whatever
+// was done, even when this script stopped partway.
 const trace = {records: [], saved: {}};
+Object.defineProperty(SPS, "__nulavioTrace1559", {value: trace, configurable: true});
 for (const name of ["sendCommandLine", "execProcess"]) {
-  trace.saved[name] = Object.getOwnPropertyDescriptor(SPS, name) ?? null;
   const original = SPS[name];
   const wrapper = function (...args) {
     let record = null;
@@ -86,9 +100,9 @@ for (const name of ["sendCommandLine", "execProcess"]) {
     try { record.took = ChromeUtils.now() - record.mono; } catch {}
     return value;
   };
+  trace.saved[name] = Object.getOwnPropertyDescriptor(SPS, name) ?? null;
   Object.defineProperty(SPS, name, {value: wrapper, configurable: true, writable: true});
 }
-Object.defineProperty(SPS, "__nulavioTrace1559", {value: trace, configurable: true});
 return "installed";
 """
 SENDER_TRACE_READ = """
@@ -117,8 +131,10 @@ const {setInterval} = ChromeUtils.importESModule("resource://gre/modules/Timer.s
 if (R.__nulavioTrace1559) { return "already there"; }
 const trace = {
   lines: [], tabs: [], windows: [], gaps: [], watched: [], ids: new WeakMap(), next: 1,
-  saved: Object.getOwnPropertyDescriptor(R, "handleCommandLine") ?? null,
+  saved: Object.getOwnPropertyDescriptor(R, "handleCommandLine") ?? null, timer: null,
 };
+// The marker first: RECEIVER_TRACE_COLLECT undoes whatever was done, even when this script stopped partway.
+Object.defineProperty(R, "__nulavioTrace1559", {value: trace, configurable: true});
 const idOf = win => {
   if (!trace.ids.has(win)) { trace.ids.set(win, trace.next++); }
   return trace.ids.get(win);
@@ -161,7 +177,6 @@ trace.timer = setInterval(() => {
   if (now - last > 1000) { trace.gaps.push({at: Date.now(), gap: now - last}); }
   last = now;
 }, 200);
-Object.defineProperty(R, "__nulavioTrace1559", {value: trace, configurable: true});
 return "installed";
 """
 # Reads Trabalho's trace and removes all of it (the wrapper, the listeners, the observer, the timer); null when there is
@@ -171,11 +186,12 @@ const R = ChromeUtils.importESModule(arguments[0] + "/NulavioRouting.sys.mjs").N
 const {clearInterval} = ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs");
 const trace = R.__nulavioTrace1559;
 if (!trace) { return null; }
-clearInterval(trace.timer);
+if (trace.timer !== null) { clearInterval(trace.timer); }
 try { Services.obs.removeObserver(trace.observer, "browser-delayed-startup-finished"); } catch {}
 for (const ref of trace.watched) {
   try { ref.deref()?.gBrowser?.tabContainer.removeEventListener("TabOpen", trace.onTabOpen); } catch {}
 }
+// Defined before the wrapper, so restoring it undoes the wrapper or changes nothing.
 if (trace.saved) { Object.defineProperty(R, "handleCommandLine", trace.saved); } else { delete R.handleCommandLine; }
 delete R.__nulavioTrace1559;
 const tabs = trace.tabs.map(({ref, record}) => {
@@ -220,8 +236,8 @@ class RoutingTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.stop_trace()
         try:
+            cls.stop_trace()
             for client in cls.others.values():
                 try:
                     client.quit()
@@ -279,12 +295,12 @@ class RoutingTest(unittest.TestCase):
         self.note_times({"test": self._testMethodName, "start": self.began[0], "end": ended[0], "took": ended[1] - self.began[1]})
 
     def trace_move(self, receiver) -> dict:
-        """Puts the trace in Pessoal (the sender) and in `receiver`, Trabalho's running instance, before a move; each one
-        removed at the end of the test whatever happens. The notes say what could not be put, and how long each instance
-        took to answer the call that put it (`installs`): the original test calls neither of them here, and a call into
-        an instance whose main thread is stopped waits until it runs again, so a long one is itself the finding (the move
+        """Puts the trace in Pessoal (the sender) and in `receiver`, Trabalho's running instance (None: not there, see
+        TRACE_RECEIVER), before a move; each one removed at the end of the test whatever happens. The notes say what
+        could not be put, and how long each instance took to answer the call that put it (`installs`): a call into an
+        instance whose main thread is stopped waits until it runs again, so a long one is itself the finding (the move
         after it may then find Trabalho answering, and the double delivery not come)."""
-        notes: dict = {"installs": {}}
+        notes: dict = {"installs": {}, "receiver": RECEIVER_OFF}
         began = time.monotonic()
         try:
             notes["sender"] = self.m.chrome(SENDER_TRACE_INSTALL)
@@ -314,20 +330,30 @@ class RoutingTest(unittest.TestCase):
             return f"not read ({e!r})"
         return found if found is not None else "not traced (no trace in this instance)"
 
-    def move_report(self, half: str, path: str, t0: tuple[float, float], notes: dict, receiver) -> str:
-        """The summary of a move begun at `t0` (time.time(), time.monotonic()), read once its tab appeared: written to
-        the artifacts as 06b-trace-<half>.txt, with the raw records (each TabOpen's stack among them), and returned
-        for the assertion's message. Whatever it could not read, it says so."""
+    @contextlib.contextmanager
+    def reported_if_raised(self, half: str, path: str, t0: tuple[float, float], notes: dict, receiver, why: str):
+        """Around a move and the wait for its tab: when either raises (the tab never came, an instance stopped
+        answering), the move's report is written all the same and its summary added to the error, which goes on as it
+        was."""
+        try:
+            yield
+        except Exception as e:
+            with contextlib.suppress(Exception):
+                e.add_note(self.move_report(half, path, t0, notes, receiver, why))
+            raise
+
+    def move_report(self, half: str, path: str, t0: tuple[float, float], notes: dict, receiver, why: str) -> str:
+        """The summary of a move begun at `t0` (time.time(), time.monotonic()), read once its tab appeared (or once
+        waiting for it raised): written to the artifacts as 06b-trace-<half>.txt, with the raw records (each TabOpen's
+        stack among them), and returned for the assertion's message. `why`: Trabalho's line when `receiver` is None.
+        Whatever it could not read, it says so."""
         wall, mono = t0
         try:
             sender = self.m.chrome(SENDER_TRACE_READ)
             sender = notes.get("sender") if sender is None else [r for r in sender if (r.get("at") or 0) / 1000 >= wall - 0.1]
         except Exception as e:
             sender = f"not read ({e!r})"
-        if receiver is None:
-            got = "not traced: the move started it (a trace is put in a running instance, before the move)"
-        else:
-            got = self.collect_receiver_trace(receiver)
+        got = why if receiver is None else self.collect_receiver_trace(receiver)
         try:
             messages = self.monitor.messages()
         except Exception as e:
@@ -809,28 +835,32 @@ class RoutingTest(unittest.TestCase):
         # Running: localhost has the bank rule (open in Bancos).
         self.assertEqual(self.call("return R.ruleFor(args[0]);", self.local("/page/moved-running"))["rule"]["id"], self.bank_rule)
         # #1559: which way the line went (the trace above, tests/lib/routing_trace.py), read once the tab is there.
-        notes = self.trace_move(work)
+        traced = work if TRACE_RECEIVER else None
+        notes = self.trace_move(traced)
         t0 = (time.time(), time.monotonic())
-        self.m.chrome(move, [self.ids["Trabalho"], self.local("/page/moved-running")])
-        self.assertTrue(
-            harness.wait_until(lambda: any(u.endswith("/page/moved-running") for u in self.tabs(work)), timeout=20),
-            self.tabs(work),
-        )
+        with self.reported_if_raised("running", "/page/moved-running", t0, notes, traced, RECEIVER_OFF):
+            self.m.chrome(move, [self.ids["Trabalho"], self.local("/page/moved-running")])
+            self.assertTrue(
+                harness.wait_until(lambda: any(u.endswith("/page/moved-running") for u in self.tabs(work)), timeout=20),
+                self.tabs(work),
+            )
         time.sleep(1)
-        summary = self.move_report("running", "/page/moved-running", t0, notes, work)
+        summary = self.move_report("running", "/page/moved-running", t0, notes, traced, RECEIVER_OFF)
         self.assert_requested_once_traced("/page/moved-running", "the moved tab", summary)
         self.assertFalse(any("/page/moved-running" in u for u in self.tabs(bank)), "the rule moved it back to Bancos")
         # Cold: Trabalho is not running, so the engine starts it with the address.
         self.stop("Trabalho")
         t0 = (time.time(), time.monotonic())
-        self.m.chrome(move, [self.ids["Trabalho"], self.local("/page/moved-cold")])
-        work = self.instance("Trabalho")
-        self.assertTrue(
-            harness.wait_until(lambda: any(u.endswith("/page/moved-cold") for u in self.tabs(work)), timeout=30),
-            self.tabs(work),
-        )
+        started = "not traced: the move started it (a trace is put in a running instance, before the move)"
+        with self.reported_if_raised("cold", "/page/moved-cold", t0, notes, None, started):
+            self.m.chrome(move, [self.ids["Trabalho"], self.local("/page/moved-cold")])
+            work = self.instance("Trabalho")
+            self.assertTrue(
+                harness.wait_until(lambda: any(u.endswith("/page/moved-cold") for u in self.tabs(work)), timeout=30),
+                self.tabs(work),
+            )
         time.sleep(1)
-        summary = self.move_report("cold", "/page/moved-cold", t0, notes, None)  # Pessoal's records only: the control
+        summary = self.move_report("cold", "/page/moved-cold", t0, notes, None, started)  # Pessoal's records: the control
         self.assert_requested_once_traced("/page/moved-cold", "the moved tab", summary)
         self.assertFalse(any("/page/moved-cold" in u for u in self.tabs(bank)), "the rule moved it back to Bancos")
 

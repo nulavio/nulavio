@@ -266,8 +266,10 @@ class Owners:
 
 def open_urls(messages: list[dict], since: float | None = None, others: bool = False) -> list[dict]:
     """Each OpenURL call (at `since` or after), with its decoded command line and its reply: `reply` is "return",
-    the error's name, or None when none came; `took` its seconds after the call. `others`: instead, each other call to
-    an object under /org/mozilla/ (`member` says which), with no line."""
+    the error's name, or None when none came; `took` its seconds after the call (None when a time did not parse).
+    `others`: instead, each other call to an object under /org/mozilla/ (`member` says which), with no line. The line
+    keeps only `argv`: its working directory is the test runner's (the harness starts each engine in it), often a home
+    path, and nothing here needs it."""
     replies = {}
     for m in messages:
         if m["kind"] in ("method return", "error") and m.get("reply_serial") is not None:
@@ -288,12 +290,16 @@ def open_urls(messages: list[dict], since: float | None = None, others: bool = F
                 "destination": m.get("destination"),
                 "serial": m.get("serial"),
                 "member": m.get("member"),
-                "line": None if others else decode_command_line(m.get("payload")),
+                "line": None if others else _argv_only(decode_command_line(m.get("payload"))),
                 "reply": None if reply is None else ("return" if reply["kind"] == "method return" else reply.get("error_name")),
                 "took": None if reply is None or reply["time"] is None or m["time"] is None else reply["time"] - m["time"],
             }
         )
     return calls
+
+
+def _argv_only(line: dict | None) -> dict | None:
+    return None if line is None else {"argv": line["argv"]}
 
 
 def bus_snapshot(address: str | None, which: Callable[[str], str | None] = shutil.which) -> tuple[dict, dict, str | None]:
@@ -353,6 +359,38 @@ def _at(when: float | None, t0: float) -> str:
     return "?" if when is None else f"{when - t0:+.3f} s"
 
 
+def _given_up(call: dict, sender: object) -> float | None:
+    """When Pessoal's sendCommandLine that was waiting on `call` gave up (the epoch's seconds), if it did before the
+    call's reply came: a record that threw, began by the call's time and ended after it, and ended before the reply
+    (or no reply came; a reply whose time is not known is not taken for a late one). A client's own timeout puts
+    nothing on the bus, so a late return there reads like success, and only this tells it apart. None when no record
+    fits."""
+    if not isinstance(sender, list) or call.get("time") is None:
+        return None
+    for r in sender:
+        try:
+            if r.get("what") != "sendCommandLine" or not r.get("threw") or r.get("took") is None:
+                continue
+            began, ended = r["at"] / 1000, (r["at"] + r["took"]) / 1000
+        except (KeyError, TypeError):
+            continue
+        during = began - 0.05 <= call["time"] <= ended
+        if during and (call["reply"] is None or (call["took"] is not None and call["time"] + call["took"] > ended)):
+            return ended
+    return None
+
+
+def _reply(call: dict, t0: float, sender: object = None) -> str:
+    if call["reply"] is None:
+        text = "no reply"
+    else:
+        text = f"{call['reply']} after " + ("? s" if call["took"] is None else f"{call['took']:.3f} s")
+    gave_up = _given_up(call, sender)
+    if gave_up is not None:
+        text += f" (Pessoal's sendCommandLine had given up at {_at(gave_up, t0)})"
+    return text
+
+
 def _who(unique: str | None, when: float | None, t0: float, owners: Owners, profiles: dict, pids: dict, pid_labels: dict) -> str:
     if not unique:
         return "?"
@@ -390,7 +428,9 @@ def summarize(
     lines, opened tabs and windows and main-thread gaps (`receiver`, a dict, or what was read instead), and the
     fixture's requests of `path` (`hits`), all in seconds after `t0` (the epoch's, as the monitor's and Date.now()); and
     how long each instance took to answer the call that put its trace in before the move (`installs`, seconds): one that
-    waited out a stopped main thread shows there, since the trace itself began after it."""
+    waited out a stopped main thread shows there, since the trace itself began after it. An OpenURL that Pessoal's
+    sendCommandLine had given up on before its reply came says so: the client's timeout is its own, and the return
+    the bus shows once the receiver answers would otherwise read as a delivery Pessoal saw."""
     profiles, pid_labels = profiles or {}, pid_labels or {}
     owners_snapshot, pids, snapshot_note = snapshot
     lines = [f"trace of {path} (#1559), seconds after the move's start:"]
@@ -404,7 +444,7 @@ def summarize(
         lines.append(f"  D-Bus: {len(carrying)} OpenURL with {path}, {len(calls)} OpenURL in all ({bus_note}{note})")
         for c in calls:
             argv = c["line"]["argv"][1:] if c["line"] else "undecoded"
-            reply = "no reply" if c["reply"] is None else f"{c['reply']} after {c['took']:.3f} s"
+            reply = _reply(c, t0, sender)
             mark = "*" if c in carrying else " "
             who = _who(c["sender"], c["time"], t0, owners, profiles, pids, pid_labels)
             to = _who(c["destination"], c["time"], t0, owners, profiles, pids, pid_labels)
@@ -412,7 +452,7 @@ def summarize(
         other = open_urls(messages, since=t0 - 0.1, others=True)
         lines.append(f"  D-Bus: {len(other)} other calls to /org/mozilla/ objects")
         for c in other:
-            reply = "no reply" if c["reply"] is None else f"{c['reply']} after {c['took']:.3f} s"
+            reply = _reply(c, t0)
             who = _who(c["sender"], c["time"], t0, owners, profiles, pids, pid_labels)
             to = _who(c["destination"], c["time"], t0, owners, profiles, pids, pid_labels)
             lines.append(f"    {_at(c['time'], t0)} {who} -> {to}: {c['member']}; {reply}")

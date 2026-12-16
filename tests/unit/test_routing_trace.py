@@ -61,8 +61,11 @@ def reply(when: float, sender: str, destination: str, reply_serial: int) -> str:
 
 MOVED = "http://localhost:8000/page/moved-running"
 LINE = ["nulavio", "--nulavio-routed", "--nulavio-route-by", "explicit", "-new-tab", MOVED]
-# Trabalho's first instance (:1.3) quits and its second (:1.7) takes the name; Pessoal (:1.1) sends the move, gets no
-# reply in time (an error after 25 s), and an engine it started (:1.9) sends the same line again.
+# Trabalho's first instance (:1.3) quits and its second (:1.7) takes the name; Pessoal (:1.1) sends the move while
+# Trabalho's main thread is stopped, its client gives up (a client's timeout is its own: nothing on the bus), and an
+# engine it started (:1.9) asks for the Remote object's properties, which wait too. When Trabalho runs again (+25.3 s) it
+# answers the first OpenURL, late, then the properties and a line Pessoal sent after it gave up, and the engine sends
+# the same line again.
 MONITOR = "\n".join(
     [
         "signal time=1797429140.000000 sender=org.freedesktop.DBus -> destination=:1.0 serial=2 path=/org/freedesktop/DBus;"
@@ -71,16 +74,14 @@ MONITOR = "\n".join(
         owner_changed(1797429145.0, TRABALHO_NAME, ":1.3", "", 4),
         owner_changed(1797429146.0, TRABALHO_NAME, "", ":1.7", 5),
         open_url(T0 + 0.01, ":1.1", ":1.7", 41, LINE),
-        open_url(T0 + 0.5, ":1.1", ":1.7", 42, ["nulavio", "--profiles-updated"]),
-        reply(T0 + 0.6, ":1.7", ":1.1", 42),
-        "error time=1797429175.020000 sender=org.freedesktop.DBus -> destination=:1.1"
-        " error_name=org.freedesktop.DBus.Error.NoReply reply_serial=41\n"
-        '   string "Did not receive a reply."',
+        open_url(T0 + 25.05, ":1.1", ":1.7", 42, ["nulavio", "--profiles-updated"]),
         owner_changed(T0 + 25.1, ":1.9", "", ":1.9", 6),
         f"method call time={T0 + 25.2:.6f} sender=:1.9 -> destination=:1.7 serial=1 path=/org/mozilla/nulavio/Remote;"
         ' interface=org.freedesktop.DBus.Properties; member=GetAll\n   string "org.mozilla.nulavio"',
-        reply(T0 + 25.21, ":1.7", ":1.9", 1),
-        open_url(T0 + 25.3, ":1.9", ":1.7", 2, LINE),
+        reply(T0 + 25.3, ":1.7", ":1.1", 41),
+        reply(T0 + 25.301, ":1.7", ":1.9", 1),
+        reply(T0 + 25.302, ":1.7", ":1.1", 42),
+        open_url(T0 + 25.31, ":1.9", ":1.7", 2, LINE),
         reply(T0 + 25.32, ":1.7", ":1.9", 2),
         owner_changed(T0 + 25.4, ":1.9", ":1.9", "", 7),
         "method return time=1797429155.410000 sender=org.freedesktop.DBus -> destination=:1.3 serial=3 reply_serial=2\n"
@@ -99,11 +100,25 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(routing_trace.decode_command_line(call["payload"]), {"cwd": "/home/x", "argv": LINE})
         self.assertIsNone(messages[1]["destination"])  # "(null destination)"
         self.assertEqual(messages[1]["strings"], [TRABALHO_NAME, "", ":1.3"])
-        error = next(m for m in messages if m["kind"] == "error")
-        self.assertEqual((error["error_name"], error["reply_serial"]), ("org.freedesktop.DBus.Error.NoReply", 41))
+        late = next(m for m in messages if m["kind"] == "method return" and m["reply_serial"] == 41)
+        self.assertEqual((late["sender"], late["time"]), (":1.7", T0 + 25.3))
         # A string argument over several lines is body, not a header, and is not taken for a message.
         self.assertEqual(messages[-1]["reply_serial"], 2)
         self.assertEqual(len(messages), 15)
+
+    def test_an_error_is_paired_with_its_call(self):
+        text = "\n".join(
+            [
+                open_url(T0, ":1.1", ":1.7", 41, LINE),
+                f"error time={T0 + 30:.6f} sender=org.freedesktop.DBus -> destination=:1.1"
+                " error_name=org.freedesktop.DBus.Error.NoReply reply_serial=41\n"
+                '   string "Did not receive a reply."',
+            ]
+        )
+        messages = routing_trace.parse_monitor(text)
+        self.assertEqual((messages[1]["kind"], messages[1]["error_name"]), ("error", "org.freedesktop.DBus.Error.NoReply"))
+        [call] = routing_trace.open_urls(messages)
+        self.assertEqual((call["reply"], call["took"]), ("org.freedesktop.DBus.Error.NoReply", 30.0))
 
     def test_a_printable_byte_array_and_a_line_that_is_not_one(self):
         printable = routing_trace.parse_monitor(
@@ -118,12 +133,13 @@ class ParseTest(unittest.TestCase):
     def test_open_urls_pair_each_call_with_its_reply(self):
         calls = routing_trace.open_urls(routing_trace.parse_monitor(MONITOR), since=T0)
         self.assertEqual([(c["sender"], c["serial"], c["reply"]) for c in calls], [
-            (":1.1", 41, "org.freedesktop.DBus.Error.NoReply"),
+            (":1.1", 41, "return"),
             (":1.1", 42, "return"),
             (":1.9", 2, "return"),
         ])  # fmt: skip
-        self.assertAlmostEqual(calls[0]["took"], 25.01, places=3)
-        self.assertEqual(routing_trace.open_urls(routing_trace.parse_monitor(MONITOR), since=T0 + 1)[0]["sender"], ":1.9")
+        self.assertAlmostEqual(calls[0]["took"], 25.29, places=3)
+        self.assertEqual(calls[0]["line"], {"argv": LINE})  # the working directory (the runner's) is not kept
+        self.assertEqual(routing_trace.open_urls(routing_trace.parse_monitor(MONITOR), since=T0 + 25.1)[0]["sender"], ":1.9")
         other = routing_trace.open_urls(routing_trace.parse_monitor(MONITOR), since=T0, others=True)
         self.assertEqual([(c["member"], c["reply"], c["line"]) for c in other], [("GetAll", "return", None)])
 
@@ -163,10 +179,10 @@ class SummaryTest(unittest.TestCase):
         ]  # fmt: skip
         handled = {"state": 2, "args": LINE[1:]}
         receiver = {
-            "lines": [{"at": (T0 + 25.33) * 1000, **handled}, {"at": (T0 + 25.35) * 1000, **handled}],
+            "lines": [{"at": (T0 + 25.3) * 1000, **handled}, {"at": (T0 + 25.315) * 1000, **handled}],
             "tabs": [
-                {"at": (T0 + 25.34) * 1000, "window": 1, "url": MOVED},
-                {"at": (T0 + 25.36) * 1000, "window": 1, "url": MOVED},
+                {"at": (T0 + 25.305) * 1000, "window": 1, "url": MOVED},
+                {"at": (T0 + 25.32) * 1000, "window": 1, "url": MOVED},
             ],
             "windows": [],
             "gaps": [{"at": (T0 + 25.3) * 1000, "gap": 25200.0}],
@@ -181,21 +197,41 @@ class SummaryTest(unittest.TestCase):
             pid_labels={4242: "Pessoal"},
             sender=sender,
             receiver=receiver,
-            hits=[T0 + 25.36, T0 + 25.38],
+            hits=[T0 + 25.31, T0 + 25.33],
             installs={"Pessoal": 0.012, "Trabalho": 0.02},
         )
         self.assertIn("D-Bus: 2 OpenURL with /page/moved-running, 3 OpenURL in all", text)
         self.assertIn(":1.1 [pid 4242 Pessoal] -> :1.7 [Trabalho", text)
         self.assertIn(":1.9 [connected +25.100 s, gone +25.400 s] -> :1.7 [Trabalho]", text)
         self.assertIn("D-Bus: 1 other calls to /org/mozilla/ objects", text)
-        self.assertIn("org.freedesktop.DBus.Error.NoReply after 25.010 s", text)
+        # The late return of the first OpenURL is the one Pessoal gave up on; the line after it is not.
+        self.assertIn("return after 25.290 s (Pessoal's sendCommandLine had given up at +25.015 s)", text)
+        self.assertIn(":1.1 [pid 4242 Pessoal] -> :1.7 [Trabalho]: ['--profiles-updated']; return after 0.252 s\n", text)
+        self.assertIn(f"'-new-tab', {MOVED!r}]; return after 0.010 s\n", text)  # the engine's, after the stop: not marked
         self.assertIn("sendCommandLine(", text)
         self.assertIn("took 25.010 s, threw NS_ERROR_NOT_AVAILABLE", text)
         self.assertIn("Trabalho: 2 command lines with /page/moved-running, 2 in all", text)
-        self.assertIn("Trabalho: 2 TabOpen: +25.340 s w1", text)
+        self.assertIn("Trabalho: 2 TabOpen: +25.305 s w1", text)
         self.assertIn("main-thread gaps over 1 s: 25.200 s ending +25.300 s", text)
-        self.assertIn("requests: +25.360 s, +25.380 s", text)
+        self.assertIn("requests: +25.310 s, +25.330 s", text)
         self.assertIn("trace put in before the move: Pessoal 0.012 s, Trabalho 0.020 s", text)
+
+    def test_a_reply_whose_time_did_not_parse_is_still_summarized(self):
+        text = "\n".join(
+            [
+                open_url(T0 + 0.01, ":1.1", ":1.7", 41, LINE),
+                "method return time=bogus sender=:1.7 -> destination=:1.1 serial=9 reply_serial=41",
+                open_url(T0 + 0.02, ":1.1", ":1.7", 43, LINE),
+            ]
+        )
+        sender = [{"what": "sendCommandLine", "at": (T0 + 0.015) * 1000, "args": [], "took": 1000.0, "threw": "E"}]
+        summary = routing_trace.summarize(
+            "/page/moved-running", T0, bus_note="b", messages=routing_trace.parse_monitor(text), sender=sender
+        )
+        self.assertIn("D-Bus: 2 OpenURL with /page/moved-running, 2 OpenURL in all", summary)
+        self.assertIn("; return after ? s\n", summary)  # when it came is not known: not taken for a late one
+        self.assertIn("; no reply (Pessoal's sendCommandLine had given up at +1.015 s)", summary)
+        self.assertNotIn("not summarized", summary)
 
     def test_what_was_not_traced_is_said(self):
         text = routing_trace.summarize(
