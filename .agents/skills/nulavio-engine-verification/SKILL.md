@@ -43,13 +43,21 @@ a row in CONTRIBUTING's "Common changes" table: follow it.
   system pointer, which Marionette's actions never move. A menu drawn over it
   takes the focus and the engine closes the menu at once. Right-click with
   `Marionette.context_click`, which puts the pointer on the clicked point
-  first; a test's own pointer actions do not (#1559).
-- A clean-up error that names a process "might be the session's" keeps the
-  session's folder on purpose: a process of yours that cannot be read and
-  started during the class. It is often another test run's helper, such as
-  a unit suite's Vault helpers, which the integration lock does not hold
-  back. The error names the process and its parent. Rerun with no other test
-  run on the machine before diagnosing it (#1559).
+  first; a test's own pointer actions do not (#1559). It clicks only in the
+  page of the selected tab. The two right clicks on a tab, in
+  `test_immersive` and `test_split_view`, do without it and say why beside
+  the click (#1563).
+- The repository defines no integration lock. "One suite at a time" is a
+  rule; a lock file a machine uses for it is that machine's own. Unit runs
+  stay outside any such lock (#1563): holding them would serialize unrelated
+  work. The cost is accepted. A unit suite's helper that cannot be read (a
+  Vault helper) and starts during an integration class counts as a process
+  that "might be the session's". The clean-up waits for it, up to 30 s, and
+  never signals it. Gone within that wait, it leaves no trace; gone just
+  after, a warning. Still there at the clean-up's last look, it makes the
+  clean-up raise: the class fails, its folder is kept on purpose, and the
+  error names the process, its parent and its start. Rerun that class with
+  no other test run on the machine before diagnosing it (#1559).
 - The full build takes long and about 23 GB in `~/.cache/nulavio-build`; it
   needs your own Safe Browsing key. Do not start one when `dev_sync` (see the
   `nulavio-shell-change` skill) or an existing build answers the question, and
