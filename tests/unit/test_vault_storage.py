@@ -8610,6 +8610,23 @@ class InterruptedMigrationTest(StorageCase):
         (staging / "sub").mkdir(parents=True)
         (staging / "sub" / "kept.txt").write_text(MARKER)
         row = b"36 35 0:99 / " + mount_field(staging / "sub") + b" rw,nosuid - fuse.sshfs host:/home rw"
+
+        def first_phone_answer(kind: str) -> dict:
+            """The first line of `vault phone-session` (phone_session.main, in this process) for a pairing's or a phone
+            unlock's start on this profile: the answer the helper's `phone-pair-start` or `phone-unlock-start` gives."""
+            request = io.StringIO(json.dumps({"kind": kind, "path": str(prof.path), "current": "a secret"}))
+            read, write = os.pipe()
+            with (
+                os.fdopen(read) as answer,
+                mock.patch.object(sys, "stdin", request),
+                mock.patch.object(sys, "stdout", os.fdopen(write, "w")),  # main() closes it after its first line
+                mock.patch.object(phone_session, "_serve", return_value=mock.Mock()),
+                mock.patch.object(phone_session, "socket_path", return_value=self.tmp / "phone.sock"),
+                mock.patch.object(phone_session, "LINGER", 0),
+            ):
+                self.assertEqual(phone_session.main(), 0)
+                return json.loads(answer.readline())
+
         quoted = profile.shell_quoted(staging)
         said = vault_cli.staging_refused(staging, storage.MOUNTED_INSIDE, "storage-failed")
         self.assertNotIn("\n", said)
@@ -8667,6 +8684,16 @@ class InterruptedMigrationTest(StorageCase):
             self.assertEqual(
                 json.loads(out.getvalue()), {"error": "storage-failed", "entry": str(staging), "what": storage.MOUNTED_INSIDE}
             )
+
+            # #1544 review: and the phone session's first answer, which the helper's `phone-pair-start` and
+            # `phone-unlock-start` pass on as they get it: it settles the profile too (profiles.container) and answered
+            # the code alone, so the phone page said what it says for any "storage-failed".
+            for kind in ("pair", "unlock"):
+                with self.subTest(phone_session=kind):
+                    self.assertEqual(
+                        first_phone_answer(kind),
+                        {"error": "storage-failed", "entry": str(staging), "what": storage.MOUNTED_INSIDE},
+                    )
         self.assertEqual((staging / "sub" / "kept.txt").read_text(), MARKER)
         self.assertEqual(sorted(os.listdir(staging)), ["sub"])
 
@@ -8691,6 +8718,9 @@ class InterruptedMigrationTest(StorageCase):
                 ):
                     vault_cli._hold(argparse.Namespace(path=str(prof.path), name=None))
                 self.assertEqual(json.loads(out.getvalue()), {"error": "storage-failed"})
+                for kind in ("pair", "unlock"):
+                    with mock.patch.object(phone_session.profiles, "container", side_effect=refused):
+                        self.assertEqual(first_phone_answer(kind), {"error": "storage-failed"})
 
     @unittest.skipUnless(sys.getfilesystemencoding() == "utf-8", "only a UTF-8 file system encoding gives a lone surrogate")
     def test_the_listings_json_names_an_entry_under_a_path_that_is_not_utf8_as_text(self):
