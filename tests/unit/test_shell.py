@@ -1708,6 +1708,67 @@ class LocaleKeysTest(unittest.TestCase):
                 self.assertEqual(sorted({key for key in keys if keys.count(key) > 1}), [])
 
 
+class PortugueseWordPairsTest(unittest.TestCase):
+    """#1552: the engine may break a line at the hyphen of a Portuguese pair: at the narrow window the Guard's intro
+    ended «desfaça-» with «as.» alone below. A word joiner (U+2060) after the hyphen keeps the pair together; it is
+    not drawn, and find in the page still matches the plain pair. It goes in the strings of the Shell's pages, panels
+    and cards, not in the settings panes, whose search matches the text as written, not in the error messages, which
+    any surface shows and the tests quote, and not in the Fluent files."""
+
+    JOINED: ClassVar[dict[str, list[str]]] = {
+        "guardIntro": ["desfaça-as"],
+        "assistantTaskNote": ["Mude-as"],
+        "assistantPrivateText": ["Use-o"],
+        "assistantTaskGoesOn": ["pará-la"],
+        "firstrunWelcomeTitle": ["Boas-vindas"],
+        "firstrunDefaultLead": ["e-mail"],
+        "firstrunFilterPrivate": ["desligá-lo"],
+        "firstrunProfileNote": ["lê-los"],
+        "broken1": ["desligue-o"],
+        "vaultNotOpenedUnexpected": ["abri-la"],
+        "vaultNoMasterKey": ["abri-lo"],
+        "vaultChoosePasswordHint": ["lê-los"],
+        "methodsKeyringLeft": ["apagá-la"],
+        "unlockWhy": ["abri-lo"],
+        "methodsBackup": ["bloqueie-o"],
+        "routingAskExplainPage": ["abri-lo"],
+        "lookalikeWhy3": ["removê-lo"],
+        "warnDanger": ["excluí-lo"],
+        "whatsNewOffline": ["lê-las"],
+        "tabCloseFailed": ["Feche-a"],
+    }
+
+    def test_the_chosen_pairs_keep_their_joiner_and_no_other_string_has_one(self):
+        messages = {k: v["message"] for k, v in locale("pt_BR").items()}
+        for key, pairs in self.JOINED.items():
+            for pair in pairs:
+                with self.subTest(key=key, pair=pair):
+                    self.assertIn(pair.replace("-", "-\u2060"), messages[key])
+                    self.assertNotIn(pair, messages[key])
+        self.assertEqual(sorted(k for k, m in messages.items() if "\u2060" in m), sorted(self.JOINED))
+        for key, message in messages.items():
+            with self.subTest(key=key):
+                # Only between a hyphen and a letter; never the non-breaking hyphen, which find does not match in
+                # every engine.
+                self.assertEqual(re.findall(r"(?<![^\W\d_]-)\u2060|\u2060(?![^\W\d_])", message), [])
+                self.assertNotIn("\u2011", message)
+
+    def test_english_the_fluent_files_and_the_settings_panes_have_none(self):
+        for key, entry in locale("en").items():
+            with self.subTest(locale="en", key=key):
+                self.assertNotIn("\u2060", entry["message"])
+                self.assertNotIn("\u2011", entry["message"])
+        for path in sorted((SHELL / "l10n").rglob("*.ftl")):
+            with self.subTest(path=path.relative_to(SHELL).as_posix()):
+                text = path.read_text(encoding="utf-8")
+                self.assertNotIn("\u2060", text)
+                self.assertNotIn("\u2011", text)
+        # Firefox's settings search matches the text as written: «pop-ups» would not find «pop-\u2060ups».
+        panes = (SHELL / "settings" / "native" / "panes.mjs").read_text(encoding="utf-8")
+        used = set(re.findall(r"[\"'`]([A-Za-z]\w*)[\"'`]", panes))
+        self.assertEqual(sorted(used & set(self.JOINED)), [])
+
+
 def call_arguments(text: str, start: int) -> str:
     """The arguments of the call whose `(` ends just before `start`, up to its own `)`: nested calls,
     objects and brackets included, and a bracket inside a string literal, a comment or a regex literal
