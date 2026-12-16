@@ -22,7 +22,7 @@
     "profile-opens-pt-BR": {
       "scene": "profile-opens",
       "locale": "pt-BR",
-      "duration_s": 11.367,
+      "duration_s": 11.3,
       "video_px": [
         1280,
         800
@@ -45,9 +45,9 @@
       "loop_ms": 5000,
       "cuts": [
         {
-          "t": 3.943,
+          "t": 3.898,
           "to": "Trabalho",
-          "real_seconds_cut": 14.6
+          "real_seconds_cut": 8.7
         }
       ],
       "transcript": "Na tela: Configurações › Perfis, com «Pessoal» e «Trabalho»; clique em Abrir no «Trabalho»; a janela do «Trabalho» abre, com a faixa «Trabalho · Sem senha».",
@@ -57,11 +57,11 @@
           "text": "Em Configurações › Perfis, cada parte da vida tem o seu perfil."
         },
         {
-          "t": 3.943,
+          "t": 3.9,
           "text": "«Trabalho» abre numa janela só dele, com cor e nome próprios."
         },
         {
-          "t": 7.343,
+          "t": 7.3,
           "text": "Histórico, logins e cookies do «Trabalho» ficam separados dos do «Pessoal»."
         }
       ],
@@ -71,48 +71,48 @@
         "the tabs each window opened with were replaced by the script with fixture pages on loopback before that window's first frame (a window's own first page, the new tab, names a search engine)"
       ],
       "capture": {
-        "utc": "2026-11-28T03:50:07Z",
-        "buildid": "20261119020726",
-        "firefox": "160.0.1",
-        "script_blob": "2976ad4efa9f1d74e217d79dece73e413acc69a9"
+        "utc": "2026-12-16T01:35:40Z",
+        "buildid": "20261212110504",
+        "firefox": "162.0",
+        "script_blob": "885d95f98e1506e31f4186b856db59ffb07423d9"
       },
       "composed": {
-        "utc": "2026-12-12T00:54:55Z",
-        "commit": "204950e",
+        "utc": "2026-12-16T01:36:45Z",
+        "commit": "398502d",
         "worktree_clean": true
       },
       "files": [
         {
           "file": "profile-opens-pt-BR.webm",
-          "bytes": 183774,
-          "sha256": "577b5796659cb908dd50ecc5d98d036373eb024308c7738ebde73e1336e9da5c"
+          "bytes": 190728,
+          "sha256": "ccd08735c4819caf959ad7e8a5cefa2d14989962f891eb8303325a37b6243ad6"
         },
         {
           "file": "profile-opens-pt-BR.mp4",
-          "bytes": 293229,
-          "sha256": "3478da3e722da2477c750ae4034b6549704f16be27d1faee2f324f05524b8b7b"
+          "bytes": 289825,
+          "sha256": "c02cf51bc7c8f3b0b6325b85febdd9369942edc780d083782b04e2cf31a2a5d5"
         },
         {
           "file": "profile-opens-pt-BR-loop.webp",
-          "bytes": 39568,
-          "sha256": "0b1ec908eaeec0c4c929949dc941958028ad008d08443b5945340f01da33a60c"
+          "bytes": 41002,
+          "sha256": "9952ef17b9ce175ce3eca8b6c421a87223e6946a0a40a429f4da12fa53225313"
         },
         {
           "file": "profile-opens-pt-BR-poster.webp",
-          "bytes": 34178,
-          "sha256": "866768b0841f936cf8b65e79f3037d001756be972fc5d04009bef1be21b65c2b"
+          "bytes": 35150,
+          "sha256": "ab2e163b2eb089911bb2197453f0a7c0e8517bdcb82c5e276e4ec8f764dd6095"
         },
         {
           "file": "profile-opens-pt-BR.vtt",
           "bytes": 321,
-          "sha256": "e5087a23ef089faf5d56f79cadea0afd8e77d3bad589fa23591240d6a3ceae26"
+          "sha256": "b574895f392925d2948dcef17b8b2b53aba22099cc71748a29e41fea60c9fd5a"
         }
       ]
     },
     "profile-opens-en-US": {
       "scene": "profile-opens",
       "locale": "en-US",
-      "duration_s": 11.4,
+      "duration_s": 11.367,
       "video_px": [
         1280,
         800
@@ -127,7 +127,7 @@
         1280,
         800
       ],
-      "frames_captured": 10,
+      "frames_captured": 21,
       "loop_s": [
         1.8,
         6.8
@@ -135,9 +135,9 @@
       "loop_ms": 5000,
       "cuts": [
         {
-          "t": 3.999,
+          "t": 3.952,
           "to": "Work",
-          "real_seconds_cut": 24.4
+          "real_seconds_cut": 8.5
         }
       ],
       "transcript": "On screen: Settings › Profiles, with “Personal” and “Work”; a click on Open for “Work”; the “Work” window opens, its band reading “Work · No password”.",
@@ -147,11 +147,11 @@
           "text": "In Settings › Profiles, each part of life has a profile of its own."
         },
         {
-          "t": 3.999,
+          "t": 3.967,
           "text": "“Work” opens in its own window, with its own colour and name."
         },
         {
-          "t": 7.399,
+          "t": 7.367,
           "text": "“Work” keeps its history, logins and cookies apart from “Personal”."
         }
       ],
@@ -161,41 +161,41 @@
         "the tabs each window opened with were replaced by the script with fixture pages on loopback before that window's first frame (a window's own first page, the new tab, names a search engine)"
       ],
       "capture": {
-        "utc": "2026-11-28T03:49:29Z",
-        "buildid": "20261119020726",
-        "firefox": "160.0.1",
-        "script_blob": "2976ad4efa9f1d74e217d79dece73e413acc69a9"
+        "utc": "2026-12-16T01:35:17Z",
+        "buildid": "20261212110504",
+        "firefox": "162.0",
+        "script_blob": "885d95f98e1506e31f4186b856db59ffb07423d9"
       },
       "composed": {
-        "utc": "2026-12-12T00:54:55Z",
-        "commit": "204950e",
+        "utc": "2026-12-16T01:36:45Z",
+        "commit": "398502d",
         "worktree_clean": true
       },
       "files": [
         {
           "file": "profile-opens-en-US.webm",
-          "bytes": 151461,
-          "sha256": "de9f5d65c7bd0d1807f4214e33419162d77e7421b3792104c454e57d65164310"
+          "bytes": 178878,
+          "sha256": "89ecf3ad6ddc2b2147e4cf5ddff2d0d2b9b6a549624b599db90100d85db42b36"
         },
         {
           "file": "profile-opens-en-US.mp4",
-          "bytes": 225908,
-          "sha256": "b5c8b2e4e516ba1c0754bdabbd64e6f1e0698055cebba80a83d25c36cc918b52"
+          "bytes": 278148,
+          "sha256": "99de416a2d7f512c66a1cc3fbe3e4ab5e48d5134418b8e49e00725ef3b8d67aa"
         },
         {
           "file": "profile-opens-en-US-loop.webp",
-          "bytes": 37310,
-          "sha256": "3cb40c3fbd7f51974dff9ff036bc78c935f13712998da0c94d821a185cad2129"
+          "bytes": 39446,
+          "sha256": "91fceff45b71df48ded2edb8a35ba8d50e8aad228986b03960192c737f96fcfb"
         },
         {
           "file": "profile-opens-en-US-poster.webp",
-          "bytes": 31782,
-          "sha256": "5b064fe164240b68d60515219245b778a3157dba7a3c37599c84ae69600e1383"
+          "bytes": 32572,
+          "sha256": "58823e25671bc07da0ca815b697dca475fc5e6e26aa38a09dc5d349a6932439c"
         },
         {
           "file": "profile-opens-en-US.vtt",
           "bytes": 318,
-          "sha256": "7743a10393b2dbe5bbefb0792e160186defaaef9e04999e93e2d07978420799b"
+          "sha256": "989eb96aed3fd7e5e6bf5427503263b0f29fc7ec4e279d17c7fba87d12653815"
         }
       ]
     },
@@ -217,7 +217,7 @@
         1280,
         800
       ],
-      "frames_captured": 52,
+      "frames_captured": 55,
       "loop_s": [
         3.07,
         8.07
@@ -225,23 +225,23 @@
       "loop_ms": 5000,
       "cuts": [
         {
-          "t": 6.451,
+          "t": 6.435,
           "to": "Trabalho",
-          "real_seconds_cut": 0.8
+          "real_seconds_cut": 1.1
         }
       ],
-      "transcript": "Na tela: no perfil «Pessoal», o endereço «http://localhost:45807/intranet» é digitado; ele abre na janela do «Trabalho», cuja faixa diz «Aberto pela sua regra · Mudar».",
+      "transcript": "Na tela: no perfil «Pessoal», o endereço «http://localhost:39727/intranet» é digitado; ele abre na janela do «Trabalho», cuja faixa diz «Aberto pela sua regra · Mudar».",
       "captions": [
         {
           "t": 0.0,
           "text": "Uma regra manda a intranet do trabalho para o «Trabalho»."
         },
         {
-          "t": 3.07,
+          "t": 3.1,
           "text": "No perfil «Pessoal», digita-se o endereço dela."
         },
         {
-          "t": 6.451,
+          "t": 6.467,
           "text": "O link abre na janela do «Trabalho», e a faixa diz que foi a sua regra."
         }
       ],
@@ -253,48 +253,48 @@
         "the tabs each window opened with were replaced by the script with fixture pages on loopback before that window's first frame (a window's own first page, the new tab, names a search engine)"
       ],
       "capture": {
-        "utc": "2026-11-28T03:48:42Z",
-        "buildid": "20261119020726",
-        "firefox": "160.0.1",
-        "script_blob": "2976ad4efa9f1d74e217d79dece73e413acc69a9"
+        "utc": "2026-12-16T01:34:54Z",
+        "buildid": "20261212110504",
+        "firefox": "162.0",
+        "script_blob": "885d95f98e1506e31f4186b856db59ffb07423d9"
       },
       "composed": {
-        "utc": "2026-12-12T00:54:55Z",
-        "commit": "204950e",
+        "utc": "2026-12-16T01:36:45Z",
+        "commit": "398502d",
         "worktree_clean": true
       },
       "files": [
         {
           "file": "link-routed-pt-BR.webm",
-          "bytes": 195546,
-          "sha256": "414e51f7abe69e9b461e97639aac8b85a04e86a3245dfa6b2d316e7a26375259"
+          "bytes": 202379,
+          "sha256": "744e77d8323fa49079e2b2b707832023fb18339b501d994e09af2bb6d1b0f3ba"
         },
         {
           "file": "link-routed-pt-BR.mp4",
-          "bytes": 305822,
-          "sha256": "ce30a4f313dc77f0c320d016ccc11d567f5ce43b5154aa3e1cf8eaeacd190296"
+          "bytes": 311690,
+          "sha256": "2b4aceb54af558963a69393f6b20ac714a2707dcbaa30cad5c451e5038866653"
         },
         {
           "file": "link-routed-pt-BR-loop.webp",
-          "bytes": 42926,
-          "sha256": "d81aa5a56a52d36e3927afbfa8b406eb67e4fab18af8babf34203c904daf2838"
+          "bytes": 45212,
+          "sha256": "5179a2de3e42b7861d641cb8f85ebb201a7b22473385df4dcc61c1b3ee1f9c1c"
         },
         {
           "file": "link-routed-pt-BR-poster.webp",
-          "bytes": 35158,
-          "sha256": "5006f6b7131bf6198a1304ed84fe5fa90d473060358232e46c70584fa49a1916"
+          "bytes": 35666,
+          "sha256": "e97f7c26769eb5abc30abc98bd0cb7a4ed66e12896ca528726e796716a0a502b"
         },
         {
           "file": "link-routed-pt-BR.vtt",
           "bytes": 291,
-          "sha256": "1cc84b6f9a4f998aa7345d422885aff31f77c9e8472ac35b4dd36e31bdf4ca18"
+          "sha256": "3a75efa60faf2a8ad020d28bf4d51bb2af23306ceb059617ca01026f98c9b53b"
         }
       ]
     },
     "link-routed-en-US": {
       "scene": "link-routed",
       "locale": "en-US",
-      "duration_s": 11.7,
+      "duration_s": 11.733,
       "video_px": [
         1280,
         800
@@ -309,7 +309,7 @@
         1280,
         800
       ],
-      "frames_captured": 46,
+      "frames_captured": 55,
       "loop_s": [
         3.07,
         8.07
@@ -317,23 +317,23 @@
       "loop_ms": 5000,
       "cuts": [
         {
-          "t": 6.399,
+          "t": 6.401,
           "to": "Work",
-          "real_seconds_cut": 0.9
+          "real_seconds_cut": 1.1
         }
       ],
-      "transcript": "On screen: in the “Personal” profile, the address “http://localhost:43465/intranet” is typed; it opens in the “Work” window, whose band says “Opened by your rule · Change”.",
+      "transcript": "On screen: in the “Personal” profile, the address “http://localhost:34869/intranet” is typed; it opens in the “Work” window, whose band says “Opened by your rule · Change”.",
       "captions": [
         {
           "t": 0.0,
           "text": "A rule sends the work intranet to the “Work” profile."
         },
         {
-          "t": 3.07,
+          "t": 3.1,
           "text": "In the “Personal” profile, its address is typed."
         },
         {
-          "t": 6.399,
+          "t": 6.433,
           "text": "The link opens in the “Work” window, and the band says the rule did it."
         }
       ],
@@ -345,48 +345,48 @@
         "the tabs each window opened with were replaced by the script with fixture pages on loopback before that window's first frame (a window's own first page, the new tab, names a search engine)"
       ],
       "capture": {
-        "utc": "2026-11-28T03:48:01Z",
-        "buildid": "20261119020726",
-        "firefox": "160.0.1",
-        "script_blob": "2976ad4efa9f1d74e217d79dece73e413acc69a9"
+        "utc": "2026-12-16T01:34:30Z",
+        "buildid": "20261212110504",
+        "firefox": "162.0",
+        "script_blob": "885d95f98e1506e31f4186b856db59ffb07423d9"
       },
       "composed": {
-        "utc": "2026-12-12T00:54:55Z",
-        "commit": "204950e",
+        "utc": "2026-12-16T01:36:45Z",
+        "commit": "398502d",
         "worktree_clean": true
       },
       "files": [
         {
           "file": "link-routed-en-US.webm",
-          "bytes": 184946,
-          "sha256": "b6594284bf9aaedd70e1a0767a2c2c72f7d0a208f50356e3eb1963c46bc83aec"
+          "bytes": 191711,
+          "sha256": "70082a449dbe343172cf056f334f0644a904634a7e63145b62821b62c252dbfe"
         },
         {
           "file": "link-routed-en-US.mp4",
-          "bytes": 294197,
-          "sha256": "f693177558ab591b3ec91707d03b7572dcd95cc479098f1631bed9818a1d4974"
+          "bytes": 301862,
+          "sha256": "73b080753d2c3fc61a8fa3c32a64f531a62462916c127915763e4eff0c7fda90"
         },
         {
           "file": "link-routed-en-US-loop.webp",
-          "bytes": 39512,
-          "sha256": "c4a2e42d0d824b3484de2e334f00264d0676ffd31392bd3079daf54f583457bd"
+          "bytes": 42808,
+          "sha256": "f201eac4523b68cbb67ef1a6e5d80a219a7c828962edc4d1581ab8ad27be7bdb"
         },
         {
           "file": "link-routed-en-US-poster.webp",
-          "bytes": 32602,
-          "sha256": "de5c4449f304b7556a36c9e9cb2582d0aadb7bb584846c051c5ab6fb5790b3c1"
+          "bytes": 32956,
+          "sha256": "ed43fb34da1c775176a2f65b2d2a5ad73e97105f16d1ce6dbfc6614922b405fe"
         },
         {
           "file": "link-routed-en-US.vtt",
           "bytes": 293,
-          "sha256": "939911a714b992888b182d25ea78dd69cd4efc7f1514096fdfe92c67a7984852"
+          "sha256": "6d3fec337624e8ada1cfe9039e9e3f75be2b2d3fc3fbd869afc2e1f813fb96e6"
         }
       ]
     },
     "protected-unlocks-pt-BR": {
       "scene": "protected-unlocks",
       "locale": "pt-BR",
-      "duration_s": 12.9,
+      "duration_s": 13.267,
       "video_px": [
         1280,
         800
@@ -401,17 +401,17 @@
         1280,
         800
       ],
-      "frames_captured": 54,
+      "frames_captured": 61,
       "loop_s": [
-        6.811,
-        11.811
+        6.84,
+        11.84
       ],
       "loop_ms": 5000,
       "cuts": [
         {
-          "t": 9.29,
+          "t": 9.639,
           "to": "Bancos",
-          "real_seconds_cut": 16.5
+          "real_seconds_cut": 12.1
         }
       ],
       "transcript": "Na tela: Configurações › Perfis, com «Bancos» bloqueado; clique em Desbloquear; a página de desbloqueio pede a senha, que é digitada; ela diz «Bancos está desbloqueado e abrindo. Ele volta a bloquear quando você fechar a última janela dele.»; a janela do «Bancos» abre, com a faixa «Bancos · Protegido».",
@@ -421,11 +421,11 @@
           "text": "O perfil «Bancos» é protegido: os arquivos dele ficam cifrados enquanto está bloqueado."
         },
         {
-          "t": 4.516,
+          "t": 4.567,
           "text": "Para abri-lo, a senha do perfil."
         },
         {
-          "t": 9.29,
+          "t": 9.667,
           "text": "Desbloqueado, ele abre na sua própria janela."
         }
       ],
@@ -435,48 +435,48 @@
         "the tabs each window opened with were replaced by the script with fixture pages on loopback before that window's first frame (a window's own first page, the new tab, names a search engine)"
       ],
       "capture": {
-        "utc": "2026-11-28T03:51:35Z",
-        "buildid": "20261119020726",
-        "firefox": "160.0.1",
-        "script_blob": "2976ad4efa9f1d74e217d79dece73e413acc69a9"
+        "utc": "2026-12-16T01:36:43Z",
+        "buildid": "20261212110504",
+        "firefox": "162.0",
+        "script_blob": "885d95f98e1506e31f4186b856db59ffb07423d9"
       },
       "composed": {
-        "utc": "2026-12-12T00:54:55Z",
-        "commit": "204950e",
+        "utc": "2026-12-16T01:36:45Z",
+        "commit": "398502d",
         "worktree_clean": true
       },
       "files": [
         {
           "file": "protected-unlocks-pt-BR.webm",
-          "bytes": 282346,
-          "sha256": "e1b0f05d61964e1225e5fd7a514a1c87db067fa2e8eaf21670004278afc51bed"
+          "bytes": 279926,
+          "sha256": "e9ab6b5e467b28dba638b019a72b4e0ee3c5fa3e6fa801cc8069b79be0643080"
         },
         {
           "file": "protected-unlocks-pt-BR.mp4",
-          "bytes": 421880,
-          "sha256": "7e06dc8f39a3cf8d447d01149233433e0c6c0ff299750af2b4e2e9dd7258421a"
+          "bytes": 440568,
+          "sha256": "362608b61d2cb9898229719c4e15e11945bfa5c54d286ae395e62be012b16fba"
         },
         {
           "file": "protected-unlocks-pt-BR-loop.webp",
-          "bytes": 37000,
-          "sha256": "28196fd140016f4ed3ffe9bdfe0db0bcb0007cbcf30a0d508b6f8913a530a7c9"
+          "bytes": 38004,
+          "sha256": "da15840d8313836cfa44f684fd241d617c2846f6de87832ac16506645c61d6d6"
         },
         {
           "file": "protected-unlocks-pt-BR-poster.webp",
-          "bytes": 26506,
-          "sha256": "f6b2e6e7b742174818d41b6bc66a408b0a3e5fefe289e09d9068d6d791defb15"
+          "bytes": 27326,
+          "sha256": "847c9bf0631fbf6be4d7a2f42c919c941ada499feb3592a218558eba8e5af1cf"
         },
         {
           "file": "protected-unlocks-pt-BR.vtt",
           "bytes": 278,
-          "sha256": "4a887d90b71f376400060da697b4a1102de1b2201f164937653fc9128f546d1f"
+          "sha256": "7e2fc216f1821a4b045a7a9cb0beddacff96be1ce8a67c4f93087fe278d68dde"
         }
       ]
     },
     "protected-unlocks-en-US": {
       "scene": "protected-unlocks",
       "locale": "en-US",
-      "duration_s": 12.933,
+      "duration_s": 13.333,
       "video_px": [
         1280,
         800
@@ -491,17 +491,17 @@
         1280,
         800
       ],
-      "frames_captured": 51,
+      "frames_captured": 56,
       "loop_s": [
-        6.771,
-        11.771
+        6.887,
+        11.887
       ],
       "loop_ms": 5000,
       "cuts": [
         {
-          "t": 9.311,
+          "t": 9.709,
           "to": "Banking",
-          "real_seconds_cut": 21.6
+          "real_seconds_cut": 9.5
         }
       ],
       "transcript": "On screen: Settings › Profiles, with “Banking” locked; a click on Unlock; the unlock page asks for the password, which is typed; it says “Banking is unlocked and opening. It locks again when you close its last window.”; the “Banking” window opens, its band reading “Banking · Protected”.",
@@ -511,11 +511,11 @@
           "text": "The “Banking” profile is protected: its files stay encrypted while it is locked."
         },
         {
-          "t": 4.476,
+          "t": 4.6,
           "text": "To open it, the profile's password."
         },
         {
-          "t": 9.311,
+          "t": 9.733,
           "text": "Once unlocked, it opens in a window of its own."
         }
       ],
@@ -525,41 +525,41 @@
         "the tabs each window opened with were replaced by the script with fixture pages on loopback before that window's first frame (a window's own first page, the new tab, names a search engine)"
       ],
       "capture": {
-        "utc": "2026-11-28T03:50:55Z",
-        "buildid": "20261119020726",
-        "firefox": "160.0.1",
-        "script_blob": "2976ad4efa9f1d74e217d79dece73e413acc69a9"
+        "utc": "2026-12-16T01:36:09Z",
+        "buildid": "20261212110504",
+        "firefox": "162.0",
+        "script_blob": "885d95f98e1506e31f4186b856db59ffb07423d9"
       },
       "composed": {
-        "utc": "2026-12-12T00:54:55Z",
-        "commit": "204950e",
+        "utc": "2026-12-16T01:36:45Z",
+        "commit": "398502d",
         "worktree_clean": true
       },
       "files": [
         {
           "file": "protected-unlocks-en-US.webm",
-          "bytes": 255298,
-          "sha256": "9c0493661a7e3ec19a0255c28802233fc33d231f3a0db5f81e8d9d4e704a01b5"
+          "bytes": 264426,
+          "sha256": "7779c737fefa3df7c3cca07a408dea9a5d47c83aa7d7bc53f5945d1fa6aacd91"
         },
         {
           "file": "protected-unlocks-en-US.mp4",
-          "bytes": 395250,
-          "sha256": "b392f9f0d9e78b28d2620caeac6482f35df87ca11d971f805fafdb0f85a80448"
+          "bytes": 406760,
+          "sha256": "eb18305a93016234a292688f324a21651f58c517ca8a7434be61e39a1bf62e64"
         },
         {
           "file": "protected-unlocks-en-US-loop.webp",
-          "bytes": 34384,
-          "sha256": "30b5305c63f27004d2e55ae0a80f4b920cbee58a1b4d57f7b48a2013e423e726"
+          "bytes": 34740,
+          "sha256": "2b6fb43afe2905151e6a5d80c88b877497b2b8e6fc6af78037e49a83f6929f5e"
         },
         {
           "file": "protected-unlocks-en-US-poster.webp",
-          "bytes": 26052,
-          "sha256": "01851d3985b4ed58234acddc024c3770d74980a9dfbfddc4c5920610f83423eb"
+          "bytes": 27042,
+          "sha256": "d1add739ec6f3b5010279957c06cd730e1292f063c7451f14ef4e34201f7ef0a"
         },
         {
           "file": "protected-unlocks-en-US.vtt",
           "bytes": 275,
-          "sha256": "ca805f5fa143a0f37c8c052eef38fdb41928153de12b09ff0d0477f7a65849cf"
+          "sha256": "5fe0319d3ce67bf1e25fe9a78285b6b8a4a9040971aaad5b2636c1252354c2a2"
         }
       ]
     }
