@@ -359,10 +359,15 @@ def _at(when: float | None, t0: float) -> str:
     return "?" if when is None else f"{when - t0:+.3f} s"
 
 
+GAVE_UP_MARGIN = 0.05  # seconds; a real give-up is followed by an engine's start before the reply comes
+
+
 def _given_up(call: dict, sender: object) -> float | None:
     """When Pessoal's sendCommandLine that was waiting on `call` gave up (the epoch's seconds), if it did before the
-    call's reply came: a record that threw, began by the call's time and ended after it, and ended before the reply
-    (or no reply came; a reply whose time is not known is not taken for a late one). A client's own timeout puts
+    call's reply came: a record that threw, began by the call's time and ended after it, and ended clearly before the
+    reply (GAVE_UP_MARGIN; or no reply came; a reply whose time is not known is not taken for a late one). The margin
+    keeps a send that threw because an error reply came from being marked: Date.now() has whole milliseconds and the
+    monitor sees a reply before the client does. A client's own timeout puts
     nothing on the bus, so a late return there reads like success, and only this tells it apart. None when no record
     fits."""
     if not isinstance(sender, list) or call.get("time") is None:
@@ -375,7 +380,8 @@ def _given_up(call: dict, sender: object) -> float | None:
         except (KeyError, TypeError):
             continue
         during = began - 0.05 <= call["time"] <= ended
-        if during and (call["reply"] is None or (call["took"] is not None and call["time"] + call["took"] > ended)):
+        late = call["took"] is not None and call["time"] + call["took"] > ended + GAVE_UP_MARGIN
+        if during and (call["reply"] is None or late):
             return ended
     return None
 
@@ -452,7 +458,7 @@ def summarize(
         other = open_urls(messages, since=t0 - 0.1, others=True)
         lines.append(f"  D-Bus: {len(other)} other calls to /org/mozilla/ objects")
         for c in other:
-            reply = _reply(c, t0)
+            reply = _reply(c, t0, sender)  # the client's proxy loads the properties first, with the same timeout
             who = _who(c["sender"], c["time"], t0, owners, profiles, pids, pid_labels)
             to = _who(c["destination"], c["time"], t0, owners, profiles, pids, pid_labels)
             lines.append(f"    {_at(c['time'], t0)} {who} -> {to}: {c['member']}; {reply}")

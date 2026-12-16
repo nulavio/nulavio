@@ -233,6 +233,21 @@ class SummaryTest(unittest.TestCase):
         self.assertIn("; no reply (Pessoal's sendCommandLine had given up at +1.015 s)", summary)
         self.assertNotIn("not summarized", summary)
 
+    def test_a_send_that_threw_on_an_error_reply_is_not_marked(self):
+        # The cold half's kind: Trabalho is not there, the bus answers with an error at once, and the send's record ends
+        # (in whole milliseconds) a moment before the monitor's time of that reply.
+        text = "\n".join(
+            [
+                open_url(T0 + 0.01, ":1.1", "org.mozilla.nulavio.x", 41, LINE),
+                f"error time={T0 + 0.0125:.6f} sender=org.freedesktop.DBus -> destination=:1.1"
+                " error_name=org.freedesktop.DBus.Error.ServiceUnknown reply_serial=41",
+            ]
+        )
+        sender = [{"what": "sendCommandLine", "at": (T0 + 0.008) * 1000, "args": [], "took": 4.0, "threw": "E"}]
+        summary = routing_trace.summarize("/p", T0, bus_note="b", messages=routing_trace.parse_monitor(text), sender=sender)
+        self.assertIn("ServiceUnknown after 0.003 s\n", summary)
+        self.assertNotIn("given up", summary)
+
     def test_what_was_not_traced_is_said(self):
         text = routing_trace.summarize(
             "/p",
