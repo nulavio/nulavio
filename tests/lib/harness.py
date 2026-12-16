@@ -1200,8 +1200,12 @@ class GeckoProfileSession:
             if not processes and not mounts:
                 mounts = self.mount_points()
             if processes or mounts:
+                try:
+                    named = f": {self.describe_processes(processes)}" if processes else ""
+                except Exception as e:  # the error below is the one to raise, whatever its description met
+                    named = f" (not described: {e!r})"
                 raise RuntimeError(
-                    f"the session's clean-up left processes {processes} and still mounted {mounts}, so its folder is kept"
+                    f"the session's clean-up left processes {processes} and still mounted {mounts}, so its folder is kept" + named
                 )
             for dirpath, _dirs, _files in os.walk(self.tmp):
                 os.chmod(dirpath, 0o700)  # a locked volume's folder is 0500
@@ -1213,6 +1217,35 @@ class GeckoProfileSession:
                     RuntimeWarning,
                     stacklevel=2,
                 )
+
+    def describe_processes(self, pids: list[int]) -> str:
+        """What each of `pids` is, for the clean-up's error: a handle not reaped, the session's, or one that might be
+        (never signalled; `attribution`), with its state, parent, start against the session's and name
+        (/proc/<pid>/comm, readable for a process that is not dumpable too), and its parent's name. A bare PID said
+        nothing once the run was over (#1559): the one left there might be another run's helper on the same machine
+        (#1399), which only its name and parent can tell. Nothing else of the process is read: this goes to the test
+        log."""
+        handles, tick = self._handles(), os.sysconf("SC_CLK_TCK")
+        kinds = {self.OURS: "the session's", self.MAYBE: "might be the session's, never signalled"}
+
+        def name(pid: int) -> str:
+            try:
+                return repr(Path(f"/proc/{pid}/comm").read_text(errors="replace").strip())
+            except OSError:
+                return "gone"
+
+        described = []
+        for pid in pids:
+            stat = proc_stat(pid)
+            if stat is None:
+                described.append(f"{pid} gone")
+                continue
+            kind = "a handle not reaped" if pid in handles else kinds.get(self.attribution(pid), "no longer the session's")
+            described.append(
+                f"{pid} {name(pid)} ({kind}; state {stat[0]}, parent {stat[1]} {name(stat[1])},"
+                f" started {(stat[2] - self.born) / tick:+.1f} s from the session)"
+            )
+        return "; ".join(described)
 
     OURS = "ours"  # the session's: it may be stopped
     MAYBE = "maybe"  # cannot be told apart from the session's: never signalled, but waited for and counted as left
