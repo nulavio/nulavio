@@ -220,6 +220,9 @@ select.field { padding-right: var(--nv-space-7); }
 }
 
 .join { max-width: 31rem; margin-top: var(--nv-space-7); }
+/* The form's button wraps its label like the header's (issue 902): under a minimum font size the link page's one
+   button ran past a narrow screen (issue 1546). At the usual sizes it fits on one line, as before. */
+.join .btn { white-space: normal; text-align: center; }
 .join-label { display: block; margin-bottom: var(--nv-space-3); font-size: 0.9375rem; font-weight: var(--nv-font-weight-semibold); }
 .join-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--nv-space-3); }
 .trap { position: absolute; left: -200vw; width: 1px; height: 1px; overflow: hidden; }
