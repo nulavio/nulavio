@@ -688,6 +688,55 @@ class ConfinedMigrationLockTest(unittest.TestCase):
         # that it ends is asserted.
         launcher.wait(timeout=60)
 
+    @unittest.skipUnless(
+        os.environ.get("NULAVIO_TEST_HEADFUL") == "1" and os.environ.get("WAYLAND_DISPLAY"), "needs a Wayland session (headful)"
+    )
+    def test_06_a_ctrl_c_while_it_starts_waits_for_the_hand_over_then_leaves_the_browser(self):
+        """A Ctrl+C (SIGINT to the launcher's process group, as a terminal sends it) once bubblewrap runs and before the
+        engine holds P: the launcher waits for the hand-over, lets the lock go with its name, and returns 130; the
+        browser goes on. Before, it returned at once and left the lock, and its name, with bubblewrap until the
+        browser closed (R97)."""
+        self.session.env["WAYLAND_DISPLAY"] = os.environ["WAYLAND_DISPLAY"]
+        self.session.env.pop("MOZ_HEADLESS", None)
+        self.session.prepare()
+        launcher = subprocess.Popen(
+            [str(ROOT / "bin" / "nulavio"), "run", "--confined", "--allow-weakened", "--profile", self.NAME],
+            env=self.session.env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.addCleanup(end_sandbox, launcher)
+        found: list[int] = []
+
+        def bubblewrap() -> bool:
+            # The start's bubblewrap, not the namespace probe's: only the start's is given the lock (--sync-fd).
+            for pid in harness.descendants(launcher.pid):
+                with contextlib.suppress(OSError):
+                    if b"--sync-fd" in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0"):
+                        found.append(pid)
+                        return True
+            return launcher.poll() is not None
+
+        self.assertTrue(harness.wait_until(bubblewrap, timeout=60, interval=0.01))
+        self.assertTrue(found, f"the launcher ended before it started bubblewrap (status {launcher.poll()})")
+        outer = found[0]
+
+        def end_browser() -> None:
+            under = set(harness.descendants(outer))
+            harness.signal_checked([outer, *under], signal.SIGKILL, lambda pid: pid == outer or pid in under)
+            harness.wait_until(lambda: not any(os.path.exists(f"/proc/{pid}") for pid in (outer, *under)), timeout=30)
+
+        self.addCleanup(end_browser)
+        if not os.path.lexists(self.lock) or self.prof.running_pid(strict=True) is not None:
+            self.skipTest("the engine held the profile before the Ctrl+C could be sent")
+        os.killpg(launcher.pid, signal.SIGINT)
+        self.assertEqual(launcher.wait(timeout=90), 130)
+        self.assertFalse(os.path.lexists(self.lock), "the lock was left with bubblewrap")
+        self.assertTrue(self.free())
+        engine = self.prof.running_pid(strict=True)
+        self.assertIn(engine, harness.descendants(outer), "the browser did not go on")
+
 
 if __name__ == "__main__":
     unittest.main()
