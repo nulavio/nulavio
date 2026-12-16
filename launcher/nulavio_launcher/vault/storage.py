@@ -2080,6 +2080,21 @@ def hold_for_start(path: Path, *, protected: bool, wait: float | None = None) ->
         if time.monotonic() >= deadline:
             raise MigrationBusy()
         time.sleep(0.05)
+    if fd < 3:
+        # A launcher started with a standard descriptor closed got the lock there; the start then gives the engine
+        # /dev/null at that number (stdout=DEVNULL), and bubblewrap's --sync-fd would name that, not the lock. Moved
+        # to 3 or above, as patch 0018 asks of a Bridge's descriptor: one open file, so the lock goes with it.
+        try:
+            moved = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
+        except OSError as exc:
+            _release(path, fd)
+            raise StorageError(
+                "storage-failed",
+                f"the protection lock beside {printable(path.name)} could not be kept ({type(exc).__name__}); nothing "
+                "was started or changed",
+            ) from None
+        os.close(fd)
+        fd = moved
     hold = StartHold(path, fd)
     try:
         try:

@@ -12748,6 +12748,45 @@ class StartHoldTest(unittest.TestCase):
         child.wait(timeout=30)
         self.assertTrue(self.free())
 
+    def test_a_lock_opened_at_a_standard_descriptor_is_moved_to_3_or_above(self):
+        # A launcher started with stdin, stdout or stderr closed: the lock's open gets that number, which the start
+        # then gives the engine as /dev/null, so `--sync-fd` would name /dev/null and bubblewrap keep no copy.
+        launcher = Path(storage.__file__).resolve().parents[2]
+        script = (
+            "import fcntl, json, os, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from nulavio_launcher.vault import storage\n"
+            "out = os.dup(1)\n"
+            "for fd in (0, 1, 2):\n"
+            "    os.close(fd)\n"
+            "hold = storage.hold_for_start(storage.Path(sys.argv[2]), protected=False)\n"
+            "name = sys.argv[2] + '.migrating.lock'\n"
+            "seen = {'fd': hold.fd, 'cloexec': bool(fcntl.fcntl(hold.fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC),\n"
+            "        'named': os.fstat(hold.fd).st_ino == os.stat(name).st_ino,\n"
+            "        'busy': storage._migration_lock(storage.Path(sys.argv[2]), wait=False) is None, 'open': []}\n"
+            "for fd in (0, 1, 2):\n"
+            "    try:\n"
+            "        os.fstat(fd)\n"
+            "        seen['open'].append(fd)\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "hold.release()\n"
+            "seen['gone'] = not os.path.lexists(name)\n"
+            "os.write(out, json.dumps(seen).encode())\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", script, str(launcher), str(self.path)], capture_output=True, timeout=60
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        seen = json.loads(done.stdout)
+        self.assertGreaterEqual(seen["fd"], 3)
+        self.assertTrue(seen["cloexec"])
+        self.assertTrue(seen["named"])
+        self.assertTrue(seen["busy"], "the move let the lock go")
+        self.assertEqual(seen["open"], [], "the lock's first descriptor was left open")
+        self.assertTrue(seen["gone"])
+        self.assertTrue(self.free())
+
     def test_a_start_that_may_have_happened_closes_only_our_copy(self):
         # Stopped inside the start (Ctrl+C in Popen): whether bubblewrap got a copy is unknown.
         hold = storage.hold_for_start(self.path, protected=False)
