@@ -337,7 +337,8 @@ class AssistantUiTest(unittest.TestCase):
         """What test_01 leaves through Settings (the stand-in provider, its key, this profile allowed), for a test that
         runs alone (#1563). In the whole module test_01 has set it, and this changes nothing."""
         state = chrome_async(self.m, f"return await {AI}.assistantState(window);")["ok"]
-        if state["configured"] and state["profileAllowed"]:  # all a question needs (`_require_ready`)
+        self.assertIsNone(state.get("blocked"), "the assistant is stopped or paused: an earlier test left it so")
+        if state["configured"] and state["profileAllowed"]:  # the two conditions test_01 sets
             return
         provider = {"kind": "openai", "baseUrl": self.provider.base, "model": "test-model", "key": KEY}
         self.assertNotIn("error", chrome_async(self.m, f"return await {AI}.assistantConfigure(args[0]);", [provider]))

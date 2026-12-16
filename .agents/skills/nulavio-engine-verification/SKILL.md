@@ -53,8 +53,8 @@ a row in CONTRIBUTING's "Common changes" table: follow it.
   work. The cost is accepted. A unit suite's helper that cannot be read (a
   Vault helper) and starts during an integration class counts as a process
   that "might be the session's". The clean-up waits for it, up to 30 s, and
-  never signals it. Gone within that wait, it leaves no trace; gone just
-  after, a warning. Still there at the clean-up's last look, it makes the
+  never signals it. Gone within that wait, it only slows the clean-up; gone
+  just after, a warning. Still there at the clean-up's last look, it makes the
   clean-up raise: the class fails, its folder is kept on purpose, and the
   error names the process, its parent and its start. Rerun that class with
   no other test run on the machine before diagnosing it (#1559).
