@@ -634,12 +634,15 @@ class ConfinedMigrationLockTest(unittest.TestCase):
             harness.signal_checked([pid], signal.SIGCONT, ours)
         handing.join(90)
         self.assertFalse(handing.is_alive(), "the hold was not handed over")
-        self.assertFalse(os.path.lexists(self.lock))
+        self.assertTrue(hold._handed, "the hold was let go without our engine holding P")
         self.assertEqual(self.prof.running_pid(strict=True), pid)
         if protection is not None:
             _out, err = protection.communicate(timeout=120)
             self.assertEqual(protection.returncode, 1, err)
             self.assertIn(f"ProfileInUse: profile '{self.NAME}' is open (pid {pid})", err)
+        # Only now: the protection that waited wakes on the file the hold removed, makes the name again to lock it
+        # (storage._migration_lock), sees the engine and removes it as it refuses.
+        self.assertFalse(os.path.lexists(self.lock))
         self.staging.mkdir(mode=0o700)
         try:
             with self.assertRaises(storage.EngineOnProfile) as refused:
