@@ -1949,6 +1949,152 @@ def _release(path: Path, fd: int) -> None:
             os.close(fd)
 
 
+class MigrationBusy(StorageError):
+    """A confined start (`nulavio run --confined`) that found the protection's lock held by another process for
+    longer than MIGRATION_WAIT (#1561): a protection running now, an undo settling one, or another confined start whose
+    engine has not taken the profile's lock yet. Nothing was started or changed."""
+
+    def __init__(self):
+        super().__init__(
+            "migration-busy",
+            "another Nulavio process is protecting this profile, settling a protection of it, or starting it: nothing "
+            "was started or changed",
+        )
+
+
+class ChangedWhileStarting(StorageError):
+    """What `nulavio run` saw of a profile before a confined start took the protection's lock is not there any more
+    (#1561): a staged folder at P.plaintext-migrating appeared, or P.vault's key file came or went. Nothing was
+    started or changed; the next start reads the profile again."""
+
+    def __init__(self):
+        super().__init__(
+            "changed-while-starting",
+            "this profile was protected, or a protection of it was stopped, while it was being started: nothing was "
+            "started or changed",
+        )
+
+
+def _descends_from(pid: int, ancestor: int) -> bool:
+    """Whether `pid` is `ancestor` or one of its descendants, by the parents /proc names (at most 64 steps)."""
+    for _step in range(64):
+        if pid == ancestor:
+            return True
+        if pid <= 1:
+            return False
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as handle:
+                pid = int(handle.read().rsplit(b")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            return False
+    return False
+
+
+class StartHold:
+    """The protection's lock beside P, held by a confined start's launcher from before it looks at P until its engine
+    holds P's own lock (#1561). Inside bubblewrap the engine's parent folder is an in-memory one, so the engine (with
+    engine patch 0018 or not) cannot see or take the host's lock itself.
+
+    `fd` is None when no lock was taken (P's parent cannot be written, as engine patch 0018 allows, or is not there).
+    `child` is bubblewrap's process once confine.start() has started it with a copy of the lock (`--sync-fd`), which
+    its own process inside keeps until the sandbox exits; `spawning` is set from just before that start. The lock is
+    one open file: letting it go through our copy (flock LOCK_UN) would let it go for that copy too, so it is let go
+    only once our engine holds P's lock (`hand_over`) or nothing else can hold it. Otherwise only our copy is closed,
+    and the lock stays held until the sandbox exits, so a stopped launcher never frees it under an engine that is still
+    starting."""
+
+    def __init__(self, path: Path, fd: int | None):
+        self.path = Path(path)
+        self.fd = fd
+        self.child = None
+        self.spawning = False
+        self._handed = False
+
+    def hand_over(self, interval: float = 0.05) -> None:
+        """Wait until P's lock names a process of our sandbox (real PIDs: confined mode has no PID namespace), or until
+        bubblewrap exits, then let the hold go. No timer: an engine that takes long to start is waited for."""
+        prof = profile.Profile(name=self.path.name, path=self.path)
+        while self.child is not None and self.child.poll() is None:
+            try:
+                pid = prof.running_pid(strict=True)
+            except OSError:
+                pid = None  # a lock that cannot be read yet is no hand-over
+            if pid and _descends_from(pid, self.child.pid):
+                self._handed = True
+                break
+            time.sleep(interval)
+        self.release()
+
+    def release(self) -> None:
+        """Let the hold go, once; see the class's words for when our copy is only closed."""
+        fd, self.fd = self.fd, None
+        if fd is None:
+            return
+        if self._handed or not self.spawning:
+            _release(self.path, fd)  # our engine has P, or no other copy of the lock was ever made
+            return
+        os.close(fd)
+        if self.child is None or self.child.poll() is None:
+            return  # bubblewrap may hold the lock (started or not: unknown), and keeps it until the sandbox exits
+        # bubblewrap has exited, but the process inside that holds its copy may not have (the monitor killed alone):
+        # the name goes only once the lock can be taken again.
+        with contextlib.suppress(OSError):
+            again = _migration_lock(self.path, wait=False)
+            if again is not None:
+                _release(self.path, again)
+
+
+def hold_for_start(path: Path, *, protected: bool, wait: float | None = None) -> StartHold:
+    """The protection's lock beside P for a confined start (#1561), asked for every 50 ms for up to `wait` seconds
+    (MIGRATION_WAIT), then refused (MigrationBusy, "migration-busy"). Under it, what `nulavio run` saw is read again:
+    a staged folder that appeared since, or P.vault's key file come or gone (`protected`: there when it looked), is
+    ChangedWhileStarting ("changed-while-starting"), and the lock is let go. A look that fails is "storage-failed".
+
+    As engine patch 0018 does, a parent folder that cannot be written (EACCES, EPERM, EROFS) gives a hold with no
+    lock when neither the lock file nor a staged entry is there: no protection can run in it. So does a parent that
+    is not there: P is not either, and `nulavio run` says so."""
+    path = Path(path)
+    staging = path.with_name(path.name + ".plaintext-migrating")
+    deadline = time.monotonic() + (MIGRATION_WAIT if wait is None else wait)
+    while True:
+        try:
+            fd = _migration_lock(path, wait=False)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT and not _present(path.parent):
+                return StartHold(path, None)
+            if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS) and not os.access(path.parent, os.W_OK):
+                name = path.with_name(path.name + ".migrating.lock")
+                if not _present(name) and not _present(staging):
+                    return StartHold(path, None)
+            raise StorageError(
+                "storage-failed",
+                f"the protection lock beside {printable(path.name)} could not be taken ({type(exc).__name__}); nothing "
+                "was started or changed",
+            ) from None
+        if fd is not None:
+            break
+        if time.monotonic() >= deadline:
+            raise MigrationBusy()
+        time.sleep(0.05)
+    hold = StartHold(path, fd)
+    try:
+        try:
+            os.stat(Container(path).vault_path)
+            keyed = True
+        except (FileNotFoundError, NotADirectoryError):
+            keyed = False
+        except OSError as exc:
+            raise StorageError(
+                "storage-failed", f"{Container(path).vault_path} cannot be looked up ({type(exc).__name__})"
+            ) from None
+        if _present(staging) or keyed != protected:
+            raise ChangedWhileStarting()
+    except BaseException:
+        hold.release()
+        raise
+    return hold
+
+
 def _start_migration(path: Path, root: Path) -> bytes:
     """Stamp the directories themselves: a rename and partial recursive clean-up retain their identity.
     A stop before the rename leaves the plain profile usable. A retry may reuse the empty root.
@@ -2291,7 +2437,10 @@ def recover_interrupted(path: Path, *, removed: list | None = None, wait: float 
     table (another file system at P refuses first, "storage-failed"); a lock that is there and cannot be read refuses
     too, as one that may name an engine (#1043 review), except through the protection's own volume left with no daemon
     (ENOTCONN), which nothing can use: undone, as on main. One that starts after this look is not seen (#1037), unless
-    it carries engine patch 0018: it cannot lock P while this migration lock is held. A missing P is refused at once;
+    it carries engine patch 0018, or `nulavio run --confined` starts it (any engine): a 0018 engine cannot lock P while
+    this lock is held, and a confined start's launcher holds it on the host from before it looks at P until its engine
+    holds P's lock (#1561), since inside bubblewrap the engine sees only an in-memory folder beside P. A missing P is
+    refused at once;
     an existing P is tried again for up to 5 seconds, then the settled P is opened or refused.
     Finishing deletes only the staged copy, which no engine uses.
 
@@ -2449,8 +2598,8 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
         if not stat.S_ISDIR(source.st_mode):
             raise StorageError("missing", printable(str(path)))
         # Re-check under the migration lock before recording or renaming anything (#1037, #1471): an engine
-        # (including an AI Bridge ProfileTarget) that started while this protection derived its key or waited for
-        # _migration_lock must never have its live profile moved underneath it.
+        # (including an AI Bridge ProfileTarget, or a confined start, #1561) that started while this protection derived
+        # its key or waited for _migration_lock must never have its live profile moved underneath it.
         try:
             pid = profile.Profile(name=path.name, path=path).running_pid(strict=True)
         except OSError:

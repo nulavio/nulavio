@@ -1986,6 +1986,229 @@ class GuardAtLaunchTest(TempHome):
         self.assertIn("marionette.port", said)
 
 
+class ConfinedStartHoldTest(TempHome):
+    """#1561: `nulavio run --confined` holds the protection's lock beside the profile from before it looks at the
+    profile until its engine holds the profile's lock (storage.hold_for_start), and lets it go on every refusal."""
+
+    def setUp(self):
+        super().setUp()
+        self.prof = profile.create("work")
+        self.prof.path.joinpath("prefs.js").write_text("")
+        self.prof.path.joinpath("user.js").write_text(GuardAtLaunchTest.PROTECTIVE)
+        self.lock = self.prof.path.with_name("work.migrating.lock")
+
+    def run_cli(self, *extra: str, dry_run: bool = True) -> tuple[int, str]:
+        eng = engine_mod.Engine(path=self.home / "engine" / "nulavio", version="160.0.1", vendor="Nulavio")
+        err = io.StringIO()
+        with (
+            mock.patch.object(engine_mod, "find_engine", return_value=eng),
+            mock.patch.object(engine_mod, "check_supported"),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(err),
+        ):
+            code = cli.main(["run", *(["--dry-run"] if dry_run else []), "--profile", "work", *extra])
+        return code, err.getvalue()
+
+    def free(self) -> bool:
+        fd = storage._migration_lock(self.prof.path, wait=False)
+        if fd is None:
+            return False
+        storage._release(self.prof.path, fd)
+        return True
+
+    def assert_let_go(self) -> None:
+        self.assertFalse(os.path.lexists(self.lock), "the lock's name was left")
+        self.assertTrue(self.free())
+
+    @staticmethod
+    def wrapped(command, **_):
+        return ["/usr/bin/bwrap", "--ro-bind", "/", "/", "--", *command]
+
+    def test_a_held_lock_refuses_the_start_before_the_profile_is_looked_at(self):
+        held = storage._migration_lock(self.prof.path, wait=False)
+        self.addCleanup(storage._release, self.prof.path, held)
+        before = {name: self.prof.path.joinpath(name).read_bytes() for name in ("user.js", "prefs.js")}
+        with (
+            mock.patch.object(storage, "MIGRATION_WAIT", 0.2),
+            mock.patch.object(profile, "prepare_for_launch") as prepare,
+            mock.patch.object(confine, "wrap") as wrap,
+        ):
+            code, said = self.run_cli("--confined")
+        self.assertEqual(code, 1, said)
+        self.assertEqual(said, f"nulavio: {vault_cli.MESSAGES['migration-busy']}\n")
+        prepare.assert_not_called()
+        wrap.assert_not_called()
+        self.assertEqual({name: self.prof.path.joinpath(name).read_bytes() for name in before}, before)
+        self.assertEqual(os.stat(self.lock).st_ino, os.fstat(held).st_ino)
+        self.assertFalse(self.free())
+
+    def test_every_refusal_under_the_hold_lets_it_go(self):
+        def opened(command, **_):
+            os.symlink(f"127.0.0.1:+{os.getpid()}", self.prof.path / "lock")
+            return command
+
+        weak = 'user_pref("security.sandbox.content.level", 0);\n'
+        refused = confine.ConfineError("no bubblewrap")
+        cases = {
+            "the Guard": (3, "refusing to start", mock.patch.object(confine, "wrap", side_effect=self.wrapped), weak),
+            "the confinement": (1, "no bubblewrap", mock.patch.object(confine, "wrap", side_effect=refused), ""),
+            "opened meanwhile": (1, "is open", mock.patch.object(confine, "wrap", side_effect=opened), ""),
+            "a dry run": (0, "", mock.patch.object(confine, "wrap", side_effect=self.wrapped), ""),
+        }  # fmt: skip
+        for case, (expected, words, patch, prefs_js) in cases.items():
+            with self.subTest(case), patch:
+                self.prof.path.joinpath("prefs.js").write_text(prefs_js)
+                try:
+                    code, said = self.run_cli("--confined")
+                finally:
+                    (self.prof.path / "lock").unlink(missing_ok=True)
+                self.assertEqual(code, expected, said)
+                self.assertIn(words, said)
+                self.assert_let_go()
+        os.symlink(f"127.0.0.1:+{os.getpid()}", self.prof.path / "lock")
+        code, said = self.run_cli("--confined")
+        self.assertEqual(code, 1, said)
+        self.assertIn("already open", said)
+        self.assert_let_go()
+
+    def test_a_profile_changed_before_the_hold_was_taken_is_not_started(self):
+        real = storage._migration_lock
+        staging = self.prof.path.with_name("work.plaintext-migrating")
+        key_file = storage.Container(self.prof.path).vault_path
+
+        def change(make):
+            def taken(*args, **kwargs):
+                fd = real(*args, **kwargs)
+                if fd is not None and not os.path.lexists(staging) and not key_file.exists():
+                    make()
+                return fd
+
+            return taken
+
+        for name, make, undo in (
+            ("a staged folder", lambda: staging.mkdir(), lambda: staging.rmdir()),
+            ("a key file", lambda: (key_file.parent.mkdir(), key_file.write_text("{}")), lambda: shutil.rmtree(key_file.parent)),
+        ):
+            with self.subTest(name), mock.patch.object(storage, "_migration_lock", side_effect=change(make)):
+                code, said = self.run_cli("--confined")
+                self.assertEqual(code, 1, said)
+                self.assertEqual(said, f"nulavio: {vault_cli.MESSAGES['changed-while-starting']}\n")
+            self.assert_let_go()
+            undo()
+
+    def test_an_unconfined_or_temporary_start_takes_no_hold(self):
+        with (
+            mock.patch.object(storage, "hold_for_start", side_effect=AssertionError("held")),
+            mock.patch.object(confine, "wrap", side_effect=self.wrapped),
+        ):
+            for extra in ((), ("--temporary", "--confined")):
+                with self.subTest(extra):
+                    code, said = self.run_cli(*extra)
+                    self.assertEqual(code, 0, said)
+
+    def started(self, code: int, *, interrupt: bool = False):
+        """A real start with stand-ins for bubblewrap's process and the engine's lock: the engine's lock names the
+        stand-in on the third read after the start. Returns (exit status, what was said, what the start saw)."""
+        seen: dict = {"reads": 0}
+        path = self.prof.path
+
+        class Child:
+            pid = 4242
+            returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                seen["at_wait"] = (os.path.lexists(path.with_name("work.migrating.lock")), seen_free())
+                self.returncode = code
+                return code
+
+            def terminate(self):
+                pass
+
+        def seen_free() -> bool:
+            fd = storage._migration_lock(path, wait=False)
+            if fd is None:
+                return False
+            storage._release(path, fd)
+            return True
+
+        def popen(argv, **kwargs):
+            seen["argv"], seen["kwargs"] = argv, kwargs
+            seen["held"] = not seen_free()
+            seen["child"] = Child()
+            return seen["child"]
+
+        real = profile.Profile.running_pid
+
+        def running_pid(prof, *args, **kwargs):
+            if "child" not in seen:
+                return real(prof, *args, **kwargs)
+            seen["reads"] += 1
+            return Child.pid if seen["reads"] >= 3 else None
+
+        sleep = mock.patch.object(storage.time, "sleep", side_effect=KeyboardInterrupt) if interrupt else contextlib.nullcontext()
+        release = mock.patch.object(storage, "_release", wraps=storage._release)
+        with (
+            mock.patch.object(confine, "wrap", side_effect=self.wrapped),
+            mock.patch.object(confine.subprocess, "Popen", side_effect=popen),
+            mock.patch.object(profile.Profile, "running_pid", autospec=True, side_effect=running_pid),
+            mock.patch.object(cli.os, "execve", side_effect=AssertionError("execve")),
+            sleep,
+            release as released,
+        ):
+            status, said = self.run_cli("--confined", dry_run=False)
+        seen["released"] = released.call_count
+        return status, said, seen
+
+    def test_a_confined_start_holds_the_lock_until_its_engine_holds_the_profile(self):
+        for code, expected in ((7, 7), (-15, 143), (0, 0)):
+            with self.subTest(code):
+                status, said, seen = self.started(code)
+                self.assertEqual(status, expected, said)
+                self.assertTrue(seen["held"], "the lock was not held when bubblewrap started")
+                fd = seen["kwargs"]["pass_fds"][0]
+                self.assertEqual(seen["argv"][:3], ["/usr/bin/bwrap", "--sync-fd", str(fd)])
+                self.assertEqual(seen["argv"][3:5], ["--ro-bind", "/"])
+                self.assertTrue(seen["kwargs"]["start_new_session"])
+                self.assertEqual(seen["reads"], 3)
+                self.assertEqual(seen["at_wait"], (False, True), "the lock was not let go once the engine held the profile")
+                self.assert_let_go()
+
+    def test_ctrl_c_before_the_hand_over_leaves_the_browser_and_the_lock_to_bubblewrap(self):
+        status, said, seen = self.started(0, interrupt=True)
+        self.assertEqual(status, 130, said)
+        self.assertNotIn("at_wait", seen)
+        self.assertEqual(seen["released"], 0, "let go through our copy, which bubblewrap's shares")
+        self.assertTrue(os.path.lexists(self.lock))  # the name stays with the lock bubblewrap's process holds
+        self.assertTrue(self.free())  # here no copy was really made
+
+    def test_a_supervised_confined_start_returns_0_and_restores_the_signal_handlers(self):
+        args = cli.build_parser().parse_args(["run", "--confined", "--profile", "work"])
+        eng = engine_mod.Engine(path=self.home / "engine" / "nulavio", version="160.0.1", vendor="Nulavio")
+        before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        child = mock.Mock(pid=4242, returncode=9)
+        child.poll.return_value = None
+        child.wait.return_value = 9
+        handlers: list = []
+
+        def popen(argv, **kwargs):
+            handlers.append(signal.getsignal(signal.SIGINT))
+            return child
+
+        with (
+            mock.patch.object(confine, "wrap", side_effect=self.wrapped),
+            mock.patch.object(confine.subprocess, "Popen", side_effect=popen),
+            mock.patch.object(storage.StartHold, "hand_over", autospec=True, side_effect=lambda hold: hold.release()),
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(cli._run(args, eng, self.prof, supervise=True, coordinate=True), 0)
+        self.assertEqual({sig: signal.getsignal(sig) for sig in before}, before)
+        child.wait.assert_called_once_with()
+        self.assertEqual(handlers, [before[signal.SIGINT]])  # set after the start, as before
+
+
 def gone_pid() -> int:
     """The PID of a process that has exited and been reaped."""
     child = subprocess.Popen([sys.executable, "-I", "-c", ""])

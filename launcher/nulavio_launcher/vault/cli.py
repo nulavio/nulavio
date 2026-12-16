@@ -60,6 +60,12 @@ MESSAGES = {
     # chooser's words for "migrating", which the Shell's pages say too (err_migrating).
     "migrating": "protecting this profile is not finished: its files are still set aside, and another Nulavio process "
     "is protecting it or settling a protection that was stopped. Nothing was started or changed; try again once that is done",
+    # A confined start whose launcher could not take the protection's lock, or found the profile changed once it held
+    # it (storage.MigrationBusy and storage.ChangedWhileStarting, #1561): `nulavio run --confined` only.
+    "migration-busy": "another Nulavio process is protecting this profile, settling a protection of it, or starting it: "
+    "nothing was started or changed. Try again in a moment",
+    "changed-while-starting": "this profile was protected, or a protection of it was stopped, while it was being "
+    "started: nothing was started or changed. Start it again",
     # A lock request while an engine runs on the bare folder of a protected profile, nothing mounted there
     # (profiles.EngineOnBareFolder, #1073): never "locked", nor "open", which `status` does not say of it.
     "bare-folder-in-use": "this profile's encrypted files are not open, but Nulavio has its folder open without its "

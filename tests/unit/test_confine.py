@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "launcher"))
 
 from nulavio_launcher import confine  # noqa: E402
+from nulavio_launcher.vault import storage  # noqa: E402
 
 
 def listen(path: Path) -> socket.socket:
@@ -99,6 +100,12 @@ class WrapTest(unittest.TestCase):
         gone.rmdir()
         self.socket(self.runtime / "wayland-8")
         self.assertTrue(stat.S_ISSOCK((self.runtime / "wayland-8").stat().st_mode))
+
+    def test_the_command_has_no_copy_of_a_lock(self):
+        # #1561: only confine.start() adds `--sync-fd`, for a real start; a printed command (--dry-run) has none.
+        for supervised in (False, True):
+            with self.subTest(supervised=supervised):
+                self.assertNotIn("--sync-fd", self.wrap(supervised=supervised))
 
     def test_home_is_hidden_and_only_profile_and_downloads_are_writable(self):
         args = self.wrap()
@@ -1040,6 +1047,45 @@ class WrapTest(unittest.TestCase):
         self.assertIn("profile folder", str(refused.exception))
 
 
+class StartTest(unittest.TestCase):
+    """#1561: confine.start() gives bubblewrap a copy of a confined start's hold of the protection's lock (`--sync-fd`),
+    and changes nothing else."""
+
+    COMMAND = ("/usr/bin/bwrap", "--ro-bind", "/", "/", "--", "/engine/nulavio", "--profile", "/p")
+
+    def test_a_hold_with_a_lock_is_passed_to_bubblewrap_alone(self):
+        hold = storage.StartHold(Path("/p"), 7)
+        with mock.patch.object(confine.subprocess, "Popen") as popen:
+            child = confine.start(list(self.COMMAND), hold, env={"A": "1"}, start_new_session=True)
+        popen.assert_called_once_with(
+            ["/usr/bin/bwrap", "--sync-fd", "7", *self.COMMAND[1:]], pass_fds=(7,), env={"A": "1"}, start_new_session=True
+        )
+        self.assertIs(child, popen.return_value)
+        self.assertIs(hold.child, child)
+        self.assertTrue(hold.spawning)
+        hold.fd = None  # not a real descriptor
+
+    def test_no_hold_or_a_hold_without_a_lock_starts_the_command_as_it_is(self):
+        for hold in (None, storage.StartHold(Path("/p"), None)):
+            with self.subTest(hold), mock.patch.object(confine.subprocess, "Popen") as popen:
+                confine.start(list(self.COMMAND), hold, env={"A": "1"})
+                popen.assert_called_once_with(list(self.COMMAND), env={"A": "1"})
+                if hold is not None:
+                    self.assertFalse(hold.spawning)
+                    self.assertIsNone(hold.child)
+
+    def test_a_start_that_fails_leaves_no_copy_counted(self):
+        hold = storage.StartHold(Path("/p"), 7)
+        with (
+            mock.patch.object(confine.subprocess, "Popen", side_effect=FileNotFoundError(errno.ENOENT, "no bwrap")),
+            self.assertRaises(FileNotFoundError),
+        ):
+            confine.start(list(self.COMMAND), hold)
+        self.assertFalse(hold.spawning)
+        self.assertIsNone(hold.child)
+        hold.fd = None
+
+
 class CheckTest(unittest.TestCase):
     """Each answer of the check before a confined start (#282)."""
 
@@ -1124,6 +1170,39 @@ class RealBubblewrapTest(unittest.TestCase):
         folder = Path(tempfile.mkdtemp(prefix=prefix, dir=Path(tempfile.gettempdir()).resolve()))
         self.addCleanup(shutil.rmtree, folder, True)
         return folder
+
+    def test_bubblewrap_keeps_a_lock_it_was_given_until_the_sandbox_exits_and_the_command_never_gets_it(self):
+        # #1561: a launcher stopped mid-start (its own copy closed, not let go: StartHold.release) leaves the lock held
+        # by bubblewrap's process inside until the sandbox exits; the sandboxed program has no descriptor of it.
+        folder = self.mkdtemp("nv-confine-sync-")
+        path = folder / "work"
+        path.mkdir()
+        hold = storage.hold_for_start(path, protected=False)
+        self.addCleanup(hold.release)
+        listing = (
+            "import os, sys\n"
+            "seen = []\n"
+            "for fd in os.listdir('/proc/self/fd'):\n"
+            "    try:\n"
+            "        seen.append(os.readlink('/proc/self/fd/' + fd))\n"
+            "    except OSError:\n"
+            "        pass\n"  # the listing's own descriptor, closed by then
+            "print(sorted(seen), flush=True)\n"
+            "sys.stdin.read()\n"
+        )
+        command = [confine.bwrap(), "--ro-bind", "/", "/", "--dev", "/dev", "--", sys.executable, "-I", "-c", listing]
+        child = confine.start(command, hold, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.kill)
+        seen = child.stdout.readline()
+        self.assertTrue(seen.startswith("["), seen)
+        self.assertNotIn("migrating.lock", seen)
+        hold.release()  # spawned, not handed over: our copy only
+        self.assertIsNone(storage._migration_lock(path, wait=False), "the lock went with the launcher's copy")
+        child.communicate("", timeout=30)
+        self.assertEqual(child.returncode, 0)
+        again = storage._migration_lock(path, wait=False)
+        self.assertIsNotNone(again, "the lock outlived the sandbox")
+        storage._release(path, again)
 
     def test_a_confined_program_reaches_no_session_socket_and_no_other_profile(self):
         # The fixture stands in for the session's runtime folder. It is made inside the real one where there is

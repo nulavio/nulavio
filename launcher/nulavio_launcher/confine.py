@@ -47,6 +47,16 @@ Where the engine could not build those namespaces inside bubblewrap (Ubuntu's
 `bwrap-userns-restrict` AppArmor profile takes the capabilities away, #282),
 the confined start is refused: hiding the home folder is not bought with the
 engine's own sandbox (SEC-19).
+
+Inside, the profile's parent folder is an in-memory one, so the engine takes
+only an in-memory `<profile>.migrating.lock` (engine patch 0018) and sees no
+staged folder of the host's. The launcher takes the host's lock instead
+(vault.storage.hold_for_start) and holds it until the engine holds the
+profile's own lock (#1561). It hands bubblewrap a copy of it (`--sync-fd`,
+start()), which bubblewrap's own process inside keeps until the sandbox
+exits and the engine never gets, so a launcher stopped mid-start cannot let
+it go under an engine that is still starting. The launcher stays
+bubblewrap's parent until the browser exits.
 """
 
 from __future__ import annotations
@@ -336,6 +346,24 @@ def seen_inside(path: Path, hidden: list[Path], read_only: list[Path] = (), writ
             "could not keep files there. Give the folder's own path (no link), or run without --confined"
         )
     return None
+
+
+def start(command: list[str], hold=None, **popen) -> subprocess.Popen:
+    """Start a command wrap() made. With a hold of the protection's lock (vault.storage.StartHold) that has a lock,
+    bubblewrap gets a copy of it (`--sync-fd`), which its own process inside keeps until the sandbox exits; the
+    sandboxed command does not get it. `hold.spawning` is set from just before the start, and `hold.child` once it
+    is known."""
+    if hold is None or hold.fd is None:
+        return subprocess.Popen(command, **popen)
+    fd = hold.fd
+    hold.spawning = True
+    try:
+        child = subprocess.Popen([command[0], "--sync-fd", str(fd), *command[1:]], pass_fds=(fd,), **popen)
+    except OSError:
+        hold.spawning = False  # nothing was started: no other copy of the lock exists
+        raise
+    hold.child = child
+    return child
 
 
 def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised: bool = False,
