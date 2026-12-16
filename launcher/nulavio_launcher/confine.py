@@ -61,7 +61,7 @@ can reopen the lock's file through bubblewrap's process (write to it, change
 its mode, wait for the lock) and end that process, with no ptrace, and where
 ptrace is allowed (ptrace_scope 0, Fedora's default) take bubblewrap's copy
 with pidfd_getfd and let the lock go. Before the hand-over a compromised
-engine can so, with the launcher running, have the lock let go early, keep it
+engine can so, with the launcher running or not, have the lock let go early, keep it
 for itself or leave its file unusable, within that profile's lock (R97). The
 launcher's own descriptors could not be opened or taken from inside. The
 launcher stays bubblewrap's parent until the browser exits.
