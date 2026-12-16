@@ -8,10 +8,11 @@
    real: whether each official extension is installed and on, whether a
    desktop app registered its native-messaging host, how many logins the
    engine keeps (a count, never their contents). Choosing an extension
-   installs the version Nulavio pins (addons.mozilla.org address, SHA-256
-   checked by the engine, Mozilla signature required) after the user's one
-   confirmation, and turns the engine's own save and fill prompts off, so
-   only one manager offers to fill. Nulavio never reads a vault.
+   installs the version Nulavio pins (addons.mozilla.org address; SHA-256,
+   version and add-on ID checked by the engine before it installs; Mozilla
+   signature required) after the user's one confirmation, and turns the
+   engine's own save and fill prompts off, so only one manager offers to
+   fill. Nulavio never reads a vault.
 
    Flow D: before a password is typed on a site that looks like one where the
    user keeps a login in the engine's manager (confusable characters, one or
@@ -240,15 +241,25 @@ class Passwords {
       const pinned = provider.extension;
       let addon = await lazy.AddonManager.getAddonByID(pinned.id);
       if (!addon) {
+        // The engine refuses, before it installs anything, a file whose SHA-256 (checked on the download), version
+        // or add-on ID (AddonInstall.loadManifest) is not the lock's, or that Mozilla did not sign: install() rejects.
         const install = await lazy.AddonManager.getInstallForURL(pinned.url, {
           hash: `sha256:${pinned.sha256}`,
+          id: pinned.id,
           name: pinned.name,
           version: pinned.version,
           telemetryInfo: { source: "nulavio-shell" },
         });
         addon = await install.install().catch(() => null);
-        if (!addon || addon.id !== pinned.id) {
-          fail("install-failed"); // download, hash or signature check failed: nothing changed
+        if (!addon) {
+          fail("install-failed"); // download, hash, version, ID or signature check failed: nothing changed
+        }
+        // A second check of the ID, after the install. The engine's own check makes it redundant; it stays in case a
+        // later engine stops honouring the option, which getInstallForURL would ignore without a word. Should it ever
+        // fail, the add-on is installed (it may be an update of one the person had: not removed here), and the
+        // engine's prompts are left as they are.
+        if (addon.id !== pinned.id) {
+          fail("install-failed");
         }
       }
       if (!addon.isActive) {

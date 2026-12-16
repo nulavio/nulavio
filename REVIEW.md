@@ -39,7 +39,7 @@ The documented test-only exceptions must stay test-only:
 - extension XPIs by the lock (`browser/distribution/extensions.lock.json`), with permission changes reviewed. Every address in the lock is on `addons.mozilla.org`, and the Nulavio build installs only files Mozilla signed (`MOZ_REQUIRE_SIGNING`); with another engine, the launcher's Guard flags `xpinstall.signatures.required` turned off. The pin governs the first install; later versions come through the engine's signed updates. Each path checks:
   - the launcher (`extensions.py`): the SHA-256, the size and the host allow-list, redirects included;
   - the Nulavio build's uBlock Origin policy (engine patch 0017): the SHA-256 and the version (`install_hash`, `install_version`), and the add-on ID;
-  - the Shell's password-provider install (`NulavioPasswords.sys.mjs`): the SHA-256 and the version, and the add-on ID after the install;
+  - the Shell's password-provider install (`NulavioPasswords.sys.mjs`): the SHA-256, the version and the add-on ID, which the engine checks before the install;
   - language packs are not downloaded: the launcher copies the engine's own into the profile;
 - Firefox source through `scripts/upstream/verify_firefox_release.py` against the pinned key 14F2 6682 D091 6CDD 81E3 7B6D 61B7 B526 D98F 0353 (a change of key needs two independent channels);
 - base images and downloads checksummed;

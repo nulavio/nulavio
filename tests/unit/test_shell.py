@@ -2357,8 +2357,25 @@ class PasswordsTest(unittest.TestCase):
                     continue
                 self.assertEqual(provider["extension"]["sha256"], lock[ext_key]["sha256"])
                 self.assertEqual(provider["extension"]["version"], lock[ext_key]["version"])
+                # The ID the Shell passes to the engine's install (#1556).
+                self.assertEqual(provider["extension"]["id"], lock[ext_key]["id"])
+                self.assertTrue(provider["extension"]["id"])
                 self.assertTrue(provider["extension"]["url"].startswith("https://addons.mozilla.org/"))
                 self.assertEqual(provider["prefs"]["signon.rememberSignons"], False)
+
+    def test_the_install_passes_the_locks_hash_version_and_id_to_the_engine(self):
+        """#1556: the engine refuses a file whose SHA-256, version or add-on ID is not the lock's before it installs
+        anything, and only with each passed to getInstallForURL; a refused install is reported as install-failed."""
+        source = module_text("NulavioPasswords.sys.mjs")
+        call = source[source.index("lazy.AddonManager.getInstallForURL(pinned.url, {") :]
+        call = call[: call.index("});")]
+        for option in ("hash: `sha256:${pinned.sha256}`,", "id: pinned.id,", "version: pinned.version,"):
+            with self.subTest(option=option):
+                self.assertIn(option, call)
+        after = source[source.index("addon = await install.install().catch(() => null);") :]
+        after = after[: after.index("if (!addon.isActive)")]
+        self.assertEqual(after.count('fail("install-failed");'), 2, after)
+        self.assertLess(after.index("if (!addon) {"), after.index("if (addon.id !== pinned.id) {"))
 
     def test_new_tab_knows_every_provider(self):
         """The new tab's password status names each external provider (review of #478: it had no 1Password)."""
