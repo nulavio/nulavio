@@ -241,8 +241,8 @@ class Passwords {
       const pinned = provider.extension;
       let addon = await lazy.AddonManager.getAddonByID(pinned.id);
       if (!addon) {
-        // The engine refuses, before it installs anything, a file whose SHA-256, version or add-on ID is not the
-        // lock's, or that Mozilla did not sign (AddonInstall.loadManifest): install() then rejects.
+        // The engine refuses, before it installs anything, a file whose SHA-256 (checked on the download), version
+        // or add-on ID (AddonInstall.loadManifest) is not the lock's, or that Mozilla did not sign: install() rejects.
         const install = await lazy.AddonManager.getInstallForURL(pinned.url, {
           hash: `sha256:${pinned.sha256}`,
           id: pinned.id,
@@ -254,8 +254,10 @@ class Passwords {
         if (!addon) {
           fail("install-failed"); // download, hash, version, ID or signature check failed: nothing changed
         }
-        // A second check of the ID, after the install: the engine skips its own for an empty ID, and ignores an
-        // option it does not know. Should it ever fail, the add-on is installed, but the prefs are left as they are.
+        // A second check of the ID, after the install. The engine's own check makes it redundant; it stays in case a
+        // later engine stops honouring the option, which getInstallForURL would ignore without a word. Should it ever
+        // fail, the add-on is installed (it may be an update of one the person had: not removed here), and the
+        // engine's prompts are left as they are.
         if (addon.id !== pinned.id) {
           fail("install-failed");
         }

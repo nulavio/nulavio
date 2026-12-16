@@ -2357,7 +2357,7 @@ class PasswordsTest(unittest.TestCase):
                     continue
                 self.assertEqual(provider["extension"]["sha256"], lock[ext_key]["sha256"])
                 self.assertEqual(provider["extension"]["version"], lock[ext_key]["version"])
-                # The ID the Shell passes to the engine's install (#1556): an empty one would skip the engine's check.
+                # The ID the Shell passes to the engine's install (#1556).
                 self.assertEqual(provider["extension"]["id"], lock[ext_key]["id"])
                 self.assertTrue(provider["extension"]["id"])
                 self.assertTrue(provider["extension"]["url"].startswith("https://addons.mozilla.org/"))

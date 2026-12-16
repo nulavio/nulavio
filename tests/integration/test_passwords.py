@@ -739,10 +739,11 @@ class PasswordsTest(unittest.TestCase):
             Object.assign(extension, { id: args[0], url: args[1], sha256: args[2], version: "1.0" });
             const list = "data:application/json," + encodeURIComponent(JSON.stringify(data));
             const errors = [];
+            const ours = install => install.sourceURI?.spec === args[1];
             const listener = {
-              onDownloadFailed: install => errors.push(install.error),
-              onInstallFailed: install => errors.push(install.error),
-              onInstallEnded: (install, addon) => errors.push(`installed ${addon.id}`),
+              onDownloadFailed: install => ours(install) && errors.push(install.error),
+              onInstallFailed: install => ours(install) && errors.push(install.error),
+              onInstallEnded: (install, addon) => ours(install) && errors.push(`installed ${addon.id}`),
             };
             const fetch = NetUtil.asyncFetch;
             NetUtil.asyncFetch = function (options, callback) {
