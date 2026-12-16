@@ -360,13 +360,16 @@ class ConfinedMigrationLockTest(unittest.TestCase):
     """#1561: a confined start is coordinated with a Vault protection and the undo of an interrupted one. Inside
     bubblewrap the profile's parent is an in-memory folder, so the engine (engine patch 0018 or not) sees neither the
     host's `<profile>.migrating.lock` nor its `<profile>.plaintext-migrating`; the launcher holds that lock on the host
-    from before it looks at the profile until the engine holds the profile's lock (storage.hold_for_start), and gives
-    bubblewrap a copy (`--sync-fd`). The launcher coordinates, so this runs on any engine.
+    from before it looks inside the profile until the engine holds the profile's lock (storage.hold_for_start), and
+    gives bubblewrap a copy (`--sync-fd`). The launcher coordinates, so this runs on any engine.
 
-    A refusal is checked through the real command, its --dry-run form first: on main that form printed the command
-    (0) whatever was held or staged, so the test fails there without starting a browser. The profile is then opened
-    as the harness opens one, by the command the dry run printed, started the way the launcher starts it
-    (`coordinated`: hold, confine.start, hand-over)."""
+    A refusal is checked through the real command, its --dry-run form first. On main, `nulavio run` took no lock with
+    nothing staged, so that form printed the command (0) while the lock was held: test_01 fails there without starting
+    a browser. A staged folder was already handled on main (recover_interrupted): it waited for a held lock and then
+    refused ("migrating"), and refused one with no holder ("staging-refused"), so the refusals of test_02 and test_03
+    pass there, and those tests fail on main only for the start that follows. The profile is then opened as the
+    harness opens one, by the command the dry run printed, started the way the launcher starts it (`coordinated`: hold,
+    confine.start, hand-over); test_05 and test_06 start it through the whole command."""
 
     NAME = "confined-lock"
 
@@ -661,6 +664,10 @@ class ConfinedMigrationLockTest(unittest.TestCase):
         os.environ.get("NULAVIO_TEST_HEADFUL") == "1" and os.environ.get("WAYLAND_DISPLAY"), "needs a Wayland session (headful)"
     )
     def test_05_the_real_command_hands_over_and_stays_the_browsers_parent(self):
+        """The whole command: the launcher stays itself (Python) and bubblewrap's parent, gives bubblewrap a copy of the
+        lock (`--sync-fd`), and lets the lock go once the engine holds the profile. On main the launcher replaced
+        itself with bubblewrap (exec) and took no lock, so the browser was its descendant and the lock free there too:
+        the checks of the launcher's own process and of `--sync-fd` are the ones that fail there."""
         self.session.env["WAYLAND_DISPLAY"] = os.environ["WAYLAND_DISPLAY"]
         self.session.env.pop("MOZ_HEADLESS", None)
         self.session.prepare()
@@ -679,9 +686,18 @@ class ConfinedMigrationLockTest(unittest.TestCase):
             return False
 
         self.assertTrue(harness.wait_until(started, timeout=90, interval=0.1))
+        self.assertIsNone(launcher.poll(), "the launcher did not stay the browser's parent")
+        exe = os.path.basename(os.readlink(f"/proc/{launcher.pid}/exe"))
+        self.assertTrue(exe.startswith("python"), f"the launcher's process is {exe}, not the launcher")
+        sandboxes = []
+        for pid in harness.descendants(launcher.pid):
+            with contextlib.suppress(OSError):
+                if parent_of(pid) == launcher.pid and b"--sync-fd" in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0"):
+                    sandboxes.append(pid)
+        self.assertEqual(len(sandboxes), 1, "the launcher's bubblewrap was not given a copy of the lock")
+        self.assertIn(self.prof.running_pid(strict=True), harness.descendants(sandboxes[0]))
         self.assertTrue(harness.wait_until(lambda: not os.path.lexists(self.lock), timeout=30, interval=0.05))
         self.assertTrue(self.free())
-        self.assertIsNone(launcher.poll(), "the launcher did not stay the browser's parent")
         engine = self.prof.running_pid(strict=True)
         harness.signal_checked([engine], signal.SIGTERM, lambda pid: pid in harness.descendants(launcher.pid))
         # The launcher ends with the browser, with bubblewrap's status, which this test has not seen yet on a run: only
