@@ -682,6 +682,11 @@ const cases = {
   unlocked_hold_busy_no_window: () => launch({ lock: "unlocked", running: false, holdFails: "hold-busy", noWindow: true }),
   switch_unlocked_hold_storage_failed: () => launch({ lock: "unlocked", running: false, holdFails: "storage-failed" }, switchTo),
   switch_unlocked_hold_hold_failed: () => launch({ lock: "unlocked", running: false, holdFails: "hold-failed" }, switchTo),
+  // #1532: the hold met a file system mounted inside the staged folder, which NulavioVault's helper says as
+  // "staging-mounted-inside" from what the helper says beside "storage-failed".
+  unlocked_hold_mounted_inside: () => launch({ lock: "unlocked", running: false, holdFails: "staging-mounted-inside" }),
+  switch_unlocked_hold_mounted_inside: () =>
+    launch({ lock: "unlocked", running: false, holdFails: "staging-mounted-inside" }, switchTo),
   plain_cold: () => launch({ running: false, holds: true }),
   locked: () => launch({ lock: "locked", urls: ["https://example.org/moved"] }),
   locked_gone: () => launch({ lock: "locked", urls: ["https://example.org/moved"], unlockGone: true }),
@@ -720,11 +725,15 @@ const cases = {
   switch_staged_folder_refused: () => launch({ staged: true, settle: helperRefuses("staging-refused") }, switchTo),
   switch_staged_folder_unproven: () => launch({ staged: true, settle: helperRefuses("staging-unproven") }, switchTo),
   switch_staged_profile_folder_refused: () => launch({ staged: true, settle: helperRefuses("profile-folder-refused") }, switchTo),
+  // #1493: a file system mounted inside the staged folder, the helper's "storage-failed" that NulavioVault's helper says
+  // as "staging-mounted-inside": said with that code too, never "migrating".
+  switch_staged_mounted_inside: () => launch({ staged: true, settle: helperRefuses("staging-mounted-inside") }, switchTo),
   switch_staged_locked_folder_refused: () => launch({ lock: "locked", staged: true, settle: helperRefuses("staging-refused") }, switchTo),
   staged_folder_refused: () => launch({ staged: true, settle: helperRefuses("staging-refused") }),
   // #1464: the menus say each of these, and a profile deleted while `status` ran ("not-found"), in the panel's words.
   staged_folder_unproven: () => launch({ staged: true, settle: helperRefuses("staging-unproven") }),
   staged_profile_folder_refused: () => launch({ staged: true, settle: helperRefuses("profile-folder-refused") }),
+  staged_mounted_inside: () => launch({ staged: true, settle: helperRefuses("staging-mounted-inside") }),
   staged_deleted_refused: () => launch({ staged: true, settle: gone(refused) }),
   // Two refusals from the menus at once: the later one's bar takes the place of the first, which the engine was still
   // putting in place when it came (one bar, not two).

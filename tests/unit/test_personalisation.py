@@ -156,8 +156,13 @@ PREF_WRITERS = {
         "setBoolPref(PREF_PRIVATE)": 1,
     },
     # What's new (#198): the newest version this profile was told about, and the bar's own switch; no protection.
-    # #322: the engine's switches that keep the page's title out of the window's; only false is written (test_window_title)
-    "NulavioWindow.sys.mjs": {"clearUserPref(titlePref)": 1, "setBoolPref(titlePref)": 1},
+    # #322: the engine's switches that keep the page's title out of the window's; only false is written (test_window_title).
+    # #1490: marks Firefox's own introduced-button pref when sidebar-button is removed in Immersive so restart keeps it removed.
+    "NulavioWindow.sys.mjs": {
+        "clearUserPref(titlePref)": 1,
+        'setBoolPref("browser.toolbarbuttons.introduced.sidebar-button")': 1,
+        "setBoolPref(titlePref)": 1,
+    },
     "NulavioWhatsNew.sys.mjs": {"setBoolPref(PREF_NOTICE)": 1, "setStringPref(PREF_SEEN)": 3},
 }
 # Every nsIPrefBranch mutator, and Preferences.sys.mjs.
@@ -550,10 +555,16 @@ class PrefWriterInventoryTest(unittest.TestCase):
         self.assertIn("Services.prefs.setBoolPref(titlePref, false);", body)  # never true
         self.assertIn("} else if (changed && Services.prefs.prefHasUserValue(titlePref)", body)  # never cleared at a start
         self.assertIn("if (Services.prefs.prefIsLocked(titlePref)) {", body)
-        rest = source.replace("Services.prefs.setBoolPref(titlePref, false);", "").replace(
-            "Services.prefs.clearUserPref(titlePref);", ""
+        rest = (
+            source.replace("Services.prefs.setBoolPref(titlePref, false);", "")
+            .replace("Services.prefs.clearUserPref(titlePref);", "")
+            .replace('Services.prefs.setBoolPref("browser.toolbarbuttons.introduced.sidebar-button", true);', "")
         )
         self.assertEqual(WRITER.findall(rest), [])
+        # #1490: the introduced-button marker is written only inside the Immersive removal guard, never when locked.
+        guard = source[source.index("  #keepVerticalTabsOnButtonRemoval() {") : source.index("  #loadSheet(win) {")]
+        self.assertIn('Services.prefs.setBoolPref("browser.toolbarbuttons.introduced.sidebar-button", true);', guard)
+        self.assertIn('!Services.prefs.prefIsLocked("browser.toolbarbuttons.introduced.sidebar-button")', guard)
 
     def test_the_appearance_module_writes_only_inside_set(self):
         source = (SHELL / "modules" / "NulavioPersonalise.sys.mjs").read_text(encoding="utf-8")

@@ -24,7 +24,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
-from marionette import Marionette
+from marionette import Marionette, MarionetteError
+from staged_mount import StagedMount
 
 from nulavio_launcher import profile
 from nulavio_launcher.vault import sodium, storage
@@ -205,6 +206,47 @@ class LockedGroupProfileTest(unittest.TestCase):
             cls.m.set_context("content")
         return result
 
+    def engines(self, path: Path) -> list[int]:
+        """Engine instances on a profile folder: the session's processes that name it and are the engine under test."""
+        engine = str(self.session.engine.path)
+        found = []
+        for pid in self.session.processes_for(path):
+            try:
+                command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0].decode()
+            except OSError:
+                continue  # it exited since it was listed
+            if command == engine:
+                found.append(pid)
+        return found
+
+    def staged_mount(self, name: str, tag: str) -> tuple[int, StagedMount]:
+        """A new plain profile `name` with a file system mounted inside its staged folder, as test_vault_ui's test_16e
+        sets it up (tests/lib/staged_mount.py): a protection stopped after its rename, another container's volume
+        mounted at a folder inside the staged one. Cleaned up after the test: no engine left on P, nothing mounted."""
+        profile_id = self.call("return P.create({templateId: 'banking', name: args[0]});", name)["ok"]
+        path = Path(self.call("return (await SPS.getProfile(args[0])).path;", profile_id)["ok"])
+        staged = StagedMount(self, path, tmp=self.session.tmp, password=PASSWORD, engines=lambda: self.engines(path), tag=tag)
+        staged.interrupt()
+        staged.mount()
+        return profile_id, staged
+
+    def settle_staged(self, profile_id: int, staged: StagedMount) -> None:
+        """Once the mount alone is gone, the next read of the profile (the Vault helper's `status`, as the Shell asks it)
+        settles the protection (undone), and the profile, plain again with its files, is removed for the tests after
+        this one."""
+        staged.release()
+        read = self.call(
+            "const { helper } = ChromeUtils.importESModule(args[0] + '/NulavioVault.sys.mjs');"
+            "return (await helper({op: 'status', path: args[1]})).encrypted;",
+            SHELL,
+            str(staged.path),
+        )
+        self.assertEqual(read, {"ok": False})
+        self.assertFalse(staged.staging.exists())
+        names = sorted(p.name for p in staged.path.iterdir())
+        self.assertTrue(set(staged.files) <= set(names), names)
+        self.assertEqual(self.call("await P.remove(args[0]); return true;", profile_id), {"ok": True})
+
     def unlock_tabs(self) -> list[str]:
         return [
             u
@@ -307,6 +349,225 @@ class LockedGroupProfileTest(unittest.TestCase):
                 os.kill(pid, 15)
             harness.wait_until(lambda: not self.session.processes_for(path), timeout=30)
             self.call("await P.remove(args[0]);", plain)
+
+    def test_engine_profile_menus_name_a_staged_folder_with_a_file_system_mounted_inside_it(self):
+        """#1493: the engine's own Profiles lists and "Move tab to profile" start a profile through
+        SelectableProfileService.launchInstance, in front of which the Shell settles a staged folder first. With a file
+        system mounted inside it, the helper refuses it ("staging-mounted-inside"), and the window says why in a bar
+        (#1464) with the Shell's err_staging_mounted_inside, which names the staged folder: the words the profile panel
+        and Settings show. Nothing starts, the moved tab's address is not requested, and the staged files, the mount and
+        its file are kept."""
+        profile_id, staged = self.staged_mount("Menus", "menus")
+        bar = "gNotificationBox.getNotificationWithValue('nulavio-launch-refused')"
+        self.addCleanup(self.m.chrome, f"{bar}?.close();")
+        said = self.m.chrome(
+            "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.localizeMessage('err_staging_mounted_inside');"
+        )
+        self.assertIn(".plaintext-migrating", said)
+        url = self.server.url("/page/moved-beside-the-mount")
+        launches = (
+            ("the Profiles list", "gProfiles.launchProfile({target: {getAttribute: () => String(arguments[0])}});", [profile_id]),
+            (
+                "Move tab to profile",
+                "gProfiles.openTabsInProfile({target: {getAttribute: () => String(arguments[0])}},"
+                " [{linkedBrowser: {currentURI: {spec: arguments[1]}}}]);",
+                [profile_id, url],
+            ),
+        )
+        shown = f"const n = {bar}; return n ? n.messageText.textContent.trim() : null;"
+        for name, script, args in launches:
+            with self.subTest(name):
+                self.m.chrome(f"{bar}?.close();")
+                self.assertTrue(harness.wait_until(lambda: self.m.chrome(shown) is None, timeout=5))
+                self.m.chrome(script, args)
+                label = harness.wait_until(lambda: self.m.chrome(shown), timeout=60)
+                self.assertEqual(label, said, "the window does not say why nothing started")
+                self.assertEqual(self.m.chrome(f"return {bar}.getAttribute('type');"), "warning")
+                # Said once the launch was refused: nothing was started or sent for it.
+                self.assertEqual(self.engines(staged.path), [], "started beside the staged folder")
+                self.assertEqual(self.server.requests_to("/page/moved-beside-the-mount"), [])
+                unlock = f"/vault/unlock.html?p={profile_id}"
+                self.assertFalse(
+                    [u for u in self.m.chrome("return gBrowser.browsers.map(b => b.currentURI.spec);") if unlock in u]
+                )
+                staged.assert_kept()
+        self.settle_staged(profile_id, staged)
+
+    def test_routing_names_a_staged_folder_with_a_file_system_mounted_inside_it(self):
+        """#1493: a link sent to a profile with a file system mounted inside its staged folder. The link menu's "Open
+        link in profile" (routing's openIn, which fails with "staging-mounted-inside") says why in a bar of the window
+        (#1067) with the Shell's err_staging_mounted_inside, which names the staged folder. A rule's link, typed in the
+        address bar, is held on the blocked page with that code (#1389), which says the rule's lead and those words,
+        from the page's own messages. Neither link is requested, nothing starts, and the staged files, the mount and its
+        file are kept."""
+        profile_id, staged = self.staged_mount("Rotas", "routing")
+        bar = "gNotificationBox.getNotificationWithValue('nulavio-open-in-refused')"
+        self.addCleanup(self.m.chrome, f"{bar}?.close();")
+        said = self.m.chrome(
+            "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.localizeMessage('err_staging_mounted_inside');"
+        )
+        self.assertIn(".plaintext-migrating", said)
+        self.assertEqual(
+            self.call("return R.openIn(args[0], args[1]);", profile_id, self.server.url("/page/x")),
+            {"error": "staging-mounted-inside"},
+        )
+
+        # The link menu, on the fixture's link (to /page/from-menu), before any rule names this server.
+        self.m.navigate(self.server.url("/links"))
+        menu_item = "document.querySelector('[id$=\"nulavio-open-link-in\"]')"
+
+        def listed() -> bool:  # the menu is rebuilt when the group changes; left open once it lists the profile
+            self.m.context_click("#go")
+            if harness.wait_until(lambda: "Rotas" in (self.m.menu_entries("nulavio-open-link-in") or []), 3):
+                return True
+            self.m.close_menu()
+            return False
+
+        self.assertTrue(harness.wait_until(listed, timeout=30), "the profile is not in the link menu")
+        try:
+            clicked = self.m.chrome(
+                f"const item = {menu_item};"
+                "const choice = [...item.querySelectorAll('menuitem')].find(i => i.getAttribute('label') === arguments[0]);"
+                "if (!choice) { return false; } choice.click(); return true;",
+                ["Rotas"],
+            )
+            self.assertTrue(clicked)
+        finally:
+            self.m.close_menu()
+        shown = f"const n = {bar}; return n ? n.messageText.textContent.trim() : null;"
+        label = harness.wait_until(lambda: self.m.chrome(shown), timeout=60)
+        self.assertEqual(label, said, "the window does not say why nothing opened")
+        self.assertEqual(self.m.chrome(f"return {bar}.getAttribute('type');"), "warning")
+        self.assertEqual(self.server.requests_to("/page/from-menu"), [])
+        self.assertEqual(self.engines(staged.path), [], "started beside the staged folder")
+        staged.assert_kept()
+
+        # A rule's link, typed in the address bar: held on the blocked page, which says the refusal's words.
+        home = self.m.send("WebDriver:GetWindowHandle")["value"]
+        rule = self.call(
+            "return R.addRule({site: '127.0.0.1', match: 'host', action: 'open-in', profileId: args[0]});", profile_id
+        )["ok"]
+        try:
+            self.m.navigate("about:blank")
+            self.m.chrome("if (window.gDialogBox?.isOpen) { window.gDialogBox.dialog?.close(); }")
+            typed = self.server.url("/page/ruled-beside-the-mount")
+            self.m.chrome(TYPE_JS, [typed])
+            held_text = lambda: self.m.chrome("return gURLBar.untrimmedValue ?? gURLBar.value;")  # noqa: E731
+            self.assertEqual(harness.wait_until(lambda: held_text() == typed, timeout=10), True, held_text())
+            self.m.chrome(TYPE_JS.replace("gURLBar.select();", ""), ["\n"])
+            tabs = lambda: self.m.chrome("return gBrowser.browsers.map(b => b.currentURI.spec);")  # noqa: E731
+            blocked = harness.wait_until(lambda: [u for u in tabs() if "/routing/blocked.html" in u], timeout=60)
+            self.assertTrue(blocked, tabs())
+            held = self.call("return R.held(args[0], 'routing/blocked.html');", blocked[0].split("h=", 1)[1])["ok"]
+            self.assertEqual((held["why"], held["code"], held["p"]), ("launch", "staging-mounted-inside", profile_id), held)
+            page = None
+            for handle in self.m.window_handles():
+                self.m.switch_to(handle)
+                try:
+                    if "/routing/blocked.html" in self.m.current_url():
+                        page = handle
+                        break
+                except MarionetteError:
+                    continue
+            self.assertIsNotNone(page, tabs())
+            self.assertTrue(
+                harness.wait_until(
+                    lambda: self.m.execute("return document.documentElement?.dataset.ready === 'true';"), timeout=30
+                ),
+                page,
+            )
+            word = "return browser.i18n.getMessage(arguments[0], arguments[1]);"
+            lead = self.m.execute(word, ["routingBlockedRefused", ["127.0.0.1", "Rotas"]])
+            refusal = self.m.execute(word, ["err_staging_mounted_inside", []])
+            self.assertEqual(refusal, said)
+            self.assertEqual(self.m.execute("return document.getElementById('explain').textContent;"), f"{lead} {refusal}")
+            self.assertEqual(self.server.requests_to("/page/ruled-beside-the-mount"), [])
+            self.assertEqual(self.engines(staged.path), [], "started beside the staged folder")
+            staged.assert_kept()
+        finally:
+            self.m.switch_to(home)
+            self.call("await R.removeRule(args[0]);", rule)
+            self.m.chrome(
+                "for (const tab of [...gBrowser.tabs]) {"
+                " if (tab.linkedBrowser.currentURI.spec.includes('/routing/blocked.html')) { gBrowser.removeTab(tab); } }"
+            )
+        self.settle_staged(profile_id, staged)
+
+    def test_routing_default_destination_names_a_staged_folder_with_a_file_system_mounted_inside_it(self):
+        """#1544: a link from another app that no rule names, for a default destination with a file system mounted
+        inside its staged folder. Routing reads the destination through the helper's `status`, which refuses it
+        ("staging-mounted-inside"), and holds the link on the blocked page as one the default destination could not
+        take (`by` "default", #1389): the page says routingBlockedRefusedDefault and the Shell's
+        err_staging_mounted_inside after it, which names the staged folder, from the page's own messages, and why the
+        link was going there (routingWhyDefault). The link is not requested, nothing starts, and the staged files, the
+        mount and its file are kept. Delivered as test_routing_default_destination_locked_asks_to_unlock_instead_of_
+        starting_it delivers its link: this instance is the group's default profile, and the command line goes through
+        the routing handler as a remote one does (an instance cannot send one to itself)."""
+        profile_id, staged = self.staged_mount("Destino", "default")
+        self.addCleanup(self.call, "await R.setFallback(0);")
+        self.assertEqual(self.call("await R.setFallback(args[0]); return R.fallback();", profile_id), {"ok": profile_id})
+        said = self.m.chrome(
+            "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.localizeMessage('err_staging_mounted_inside');"
+        )
+        self.assertIn(".plaintext-migrating", said)
+        self.assertEqual(self.call("await SPS.setDefaultProfileForGroup(); return true;"), {"ok": True})
+        home = self.m.send("WebDriver:GetWindowHandle")["value"]
+        url = self.server.url("/page/default-beside-the-mount")
+        try:
+            left = self.call(
+                "const line = Cu.createCommandLine([args[0]], null, Ci.nsICommandLine.STATE_REMOTE_AUTO);"
+                "R.handleCommandLine(line); return line.length;",
+                url,
+            )
+            self.assertEqual(left, {"ok": 0}, "the link was left to the browser")
+            tabs = lambda: self.m.chrome("return gBrowser.browsers.map(b => b.currentURI.spec);")  # noqa: E731
+            blocked = harness.wait_until(lambda: [u for u in tabs() if "/routing/blocked.html" in u], timeout=60)
+            self.assertTrue(blocked, tabs())
+            held = self.call("return R.held(args[0], 'routing/blocked.html');", blocked[0].split("h=", 1)[1])["ok"]
+            self.assertEqual(
+                (held["u"], held["why"], held["by"], held["code"], held["p"], held["src"]),
+                (url, "launch", "default", "staging-mounted-inside", profile_id, "app"),
+                held,
+            )
+            page = None
+            for handle in self.m.window_handles():
+                self.m.switch_to(handle)
+                try:
+                    if "/routing/blocked.html" in self.m.current_url():
+                        page = handle
+                        break
+                except MarionetteError:
+                    continue
+            self.assertIsNotNone(page, tabs())
+            self.assertTrue(
+                harness.wait_until(
+                    lambda: self.m.execute("return document.documentElement?.dataset.ready === 'true';"), timeout=30
+                ),
+                page,
+            )
+            word = "return browser.i18n.getMessage(arguments[0], arguments[1]);"
+            lead = self.m.execute(word, ["routingBlockedRefusedDefault", ["127.0.0.1", "Destino"]])
+            refusal = self.m.execute(word, ["err_staging_mounted_inside", []])
+            self.assertEqual(refusal, said)
+            shown = self.m.execute(
+                "const why = document.getElementById('why');"
+                "return {explain: document.getElementById('explain').textContent,"
+                " why: why.hidden ? null : document.getElementById('why-text').textContent};"
+            )
+            self.assertEqual(
+                shown, {"explain": f"{lead} {refusal}", "why": self.m.execute(word, ["routingWhyDefault", ["Destino"]])}
+            )
+            # Said once the link was held: it was not requested, and nothing was started for it.
+            self.assertEqual(self.server.requests_to("/page/default-beside-the-mount"), [])
+            self.assertEqual(self.engines(staged.path), [], "started beside the staged folder")
+            staged.assert_kept()
+        finally:
+            self.m.switch_to(home)
+            self.m.chrome(
+                "for (const tab of [...gBrowser.tabs]) {"
+                " if (tab.linkedBrowser.currentURI.spec.includes('/routing/blocked.html')) { gBrowser.removeTab(tab); } }"
+            )
+        self.settle_staged(profile_id, staged)
 
     def test_selector_shows_locked_switching_refuses_and_delete_drops_the_keys(self):
         profiles = self.call("return (await P.list()).profiles;")["ok"]

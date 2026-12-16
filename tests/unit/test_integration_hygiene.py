@@ -32,12 +32,16 @@ READS_PROTECTION = re.compile(
     + PROTECTION
     + r"[\w.\-]*\\?['\"]"
 )
-# The tests whose subject is what the browser says of a protection that is off. Nothing else may write one.
+# The tests (and the capture scene) whose subject is what the browser says of a protection that is off. Nothing
+# else may write one.
 SHOWN_OFF = {
     # The Guard reports a Safe Browsing pref that something switched off in user.js while the profile was closed.
     ("test_guard.py", "test_02_changes_made_while_closed_are_reported_and_undone_or_kept"),
     # The welcome lists a protection that is off (HTTPS-Only) with its warning, not only what is fine.
     ("test_firstrun_stage.py", "test_01b_the_welcome_says_so_when_a_protection_is_off"),
+    # The site's capture of the Guard's finding (scripts/site, run through tests/integration/capture_site_shots.py):
+    # the same change as test_guard's, in the scene's throwaway profile; the picture is the Guard's card for it (#908).
+    ("capture_site.py", "scene_guard"),
 }
 # Tests that name a protection's pref without a getter on the same line, and only compare it: looked at one by one.
 NAMED_TO_COMPARE = {
@@ -193,7 +197,9 @@ class IntegrationHygieneTest(unittest.TestCase):
         throwaway profile, and a new one is a change to this list that a reviewer sees. (Whether such a test puts
         the pref back is that test's to show on the engine, as test_firstrun_stage 01b does; it is not read here.)"""
         found = set()
-        for module in sorted([*(ROOT / "tests" / "integration").glob("*.py"), *(ROOT / "tests" / "lib").glob("*.py")]):
+        # The site's capture tools drive the same throwaway profiles, from tests/integration's capture cases.
+        folders = (ROOT / "tests" / "integration", ROOT / "tests" / "lib", ROOT / "scripts" / "site")
+        for module in sorted(path for folder in folders for path in folder.glob("*.py")):
             inside = None
             for line in module.read_text(encoding="utf-8").splitlines():
                 named = re.match(r"\s*def (\w+)\(", line)

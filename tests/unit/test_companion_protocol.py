@@ -119,7 +119,11 @@ class CompanionProtocolTest(unittest.TestCase):
             time.sleep(0.05)
         return session.state
 
-    def pair(self) -> None:
+    def desktops(self) -> dict:
+        """The desktops the Java phone saved (its public state)."""
+        return json.loads(self.phone.state.read_text(encoding="utf-8"))["public"]["desktops"]
+
+    def pair(self, said: dict | None = None) -> None:
         session, first, thread = self.start("pair", {"current": PASSWORD})
         invite = json.loads(first["qr"])
         proc = self.phone.run("pair", str(self.phone.state), first["qr"])
@@ -130,11 +134,13 @@ class CompanionProtocolTest(unittest.TestCase):
         session.handle({"action": "confirm", "match": True})
         proc.stdin.write("yes\n")
         proc.stdin.flush()
-        self.assertEqual(JavaPhone.line(proc), {"result": {"t": "paired"}})
+        # The sealed last line opened in Java (#649); a bare one is refused and the phone records nothing.
+        self.assertEqual(JavaPhone.line(proc), said or {"result": "paired"})
         JavaPhone.finish(proc)
         thread.join(30)
         self.assertEqual(session.state, "paired")
         self.assertEqual(session.phone_name, "Pixel de teste é")
+        self.assertEqual(len(self.desktops()), 0 if said else 1)
 
     def unlock(self, answer: str = "APPROVE", qr: str | None = None):
         session, first, thread = (None, {"qr": qr}, None) if qr else self.start("unlock", {"autolock": False})
@@ -152,7 +158,7 @@ class CompanionProtocolTest(unittest.TestCase):
     def test_pair_unlock_and_refusals(self):
         self.pair()
         session, said, qr = self.unlock()
-        self.assertEqual(said, {"result": {"t": "ok"}})
+        self.assertEqual(said, {"result": "unlocked"})  # the sealed last line opened in Java (#649)
         self.assertEqual(session.state, "unlocked")
         self.assertTrue(profiles.container(self.prof).mounted())
         profiles.lock(self.prof)
@@ -165,6 +171,17 @@ class CompanionProtocolTest(unittest.TestCase):
         self.assertEqual(said, {"result": {"t": "error", "code": "declined"}})
         self.assertEqual(session.state, "declined")
         self.assertFalse(profiles.container(self.prof).mounted())
+
+    def test_a_bare_last_line_is_refused_by_the_java_phone(self):
+        """#649: the bare "paired" and "ok" of before leave the Java phone unpaired and without a success."""
+        with mock.patch.object(phone_session.Pairing, "paired_message", lambda _self: {"t": "paired"}):
+            self.pair({"rejected": "unsupported-version"})
+        self.pair()
+        with mock.patch.object(phone_session.PhoneUnlock, "unlocked_message", lambda _self, _req: {"t": "ok"}):
+            session, said, _qr = self.unlock()
+        self.assertEqual(said, {"rejected": "unsupported-version"})
+        self.assertEqual(session.state, "unlocked")  # the desktop did unlock; the phone does not say so
+        profiles.lock(self.prof)
 
     def test_requests_the_phone_must_refuse(self):
         self.pair()

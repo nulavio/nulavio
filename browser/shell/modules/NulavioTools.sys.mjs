@@ -63,7 +63,13 @@ export async function callTool(args, request, timeoutMs = 90000) {
       throw new ToolError("helper-failed");
     }
     if (answer?.error) {
-      throw new ToolError(String(answer.error));
+      const error = new ToolError(String(answer.error));
+      // What the refusal is about, when the tools say it beside the code (the Vault's "storage-failed" for a file
+      // system mounted inside the staged folder, #1493): text only, for the caller to compare, never shown.
+      if (typeof answer.what === "string") {
+        error.what = answer.what;
+      }
+      throw error;
     }
     return answer;
   } finally {

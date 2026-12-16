@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "build"))
@@ -306,6 +307,10 @@ class PrivilegedApiTest(unittest.TestCase):
             "name-taken",
             "no-window",
             "not-found",
+            # A folder at P.plaintext-migrating with a file system mounted inside it (#1493): the Vault's helper() says
+            # the helper's "storage-failed" for it so, and the profile panel's switchTo() refuses the same profile with
+            # it; its words name that folder and say to move nothing, which reads right for both.
+            "staging-mounted-inside",
             "unknown-provider",
         }
     )
@@ -638,6 +643,167 @@ class VaultKeyringLeftTest(unittest.TestCase):
         self.assertIn("chaveiro do sistema", locale("pt_BR")["methodsKeyringLeft"]["message"])
 
 
+def vault_helper_refusals() -> dict:
+    """What tests/lib/vault_helper_refusal_driver.mjs prints: each case's answer through the Shell's way to the helper."""
+    from nulavio_launcher.vault import storage
+
+    done = subprocess.run(
+        [
+            "node",
+            str(ROOT / "tests" / "lib" / "vault_helper_refusal_driver.mjs"),
+            str(SHELL / "modules" / "NulavioTools.sys.mjs"),
+            str(SHELL / "modules" / "NulavioVault.sys.mjs"),
+            storage.MOUNTED_INSIDE,  # as the helper writes it, so that the Shell's copy cannot drift from it
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    return json.loads(done.stdout)
+
+
+@requires_node
+class VaultMountedInsideStagingTest(unittest.TestCase):
+    """#1493: the helper refuses a folder at P.plaintext-migrating with a file system mounted at a folder inside it as
+    "storage-failed" (#991), and the chooser and the Shell's pages said what they say for any "storage-failed", which
+    names neither that folder nor what to do. The helper now says the entry and what it is beside the code, as the
+    listing's JSON does, and the Shell's way to it (NulavioVault's helper, through the real NulavioTools callTool:
+    tests/lib/vault_helper_refusal_driver.mjs) says it as "staging-mounted-inside", which the chooser, the profile
+    panel, Settings, routing and the Vault's pages treat as the other refusals at the staging path. Any other
+    "storage-failed" stays as it is. The hold before an engine starts (holdForStart) too since #1532."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = vault_helper_refusals()
+
+    def test_the_helpers_storage_failed_for_a_mount_inside_the_staged_folder_has_a_code_of_its_own(self):
+        for name, op in (
+            ("mounted_inside", "status"),
+            ("mounted_inside_unlock", "unlock"),
+            ("mounted_inside_no_entry", "status"),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.cases[name], {"error": "staging-mounted-inside", "name": "VaultError", "asked": [op]})
+
+    def test_any_other_answer_stays_as_it_is(self):
+        for name, code in (
+            ("storage_failed", "storage-failed"),
+            ("other_what", "storage-failed"),
+            ("what_not_text", "storage-failed"),
+            ("what_of_another_code", "staging-refused"),
+            ("staging_refused", "staging-refused"),
+            ("hold_storage_failed", "storage-failed"),
+            ("hold_other_what", "storage-failed"),
+            ("hold_busy", "hold-busy"),
+            ("hold_locked", "locked"),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.cases[name]["error"], code, self.cases[name])
+        self.assertEqual(self.cases["answered"]["answer"], {"encrypted": True, "locked": True, "methods": []})
+        self.assertEqual(self.cases["hold_held"], {"answer": "held", "asked": ["hold-for-engine"]})
+
+    def test_the_hold_before_an_engine_starts_says_it_with_the_same_code(self):
+        """#1532: the hold before an engine starts on a profile read as unlocked (holdForStart, the helper's
+        `hold-for-engine`, #1108) meets the same refusal when it settles the profile, and the helper answers it with the
+        entry and what it is beside "storage-failed" now. The real holdForStart, through the real helper and callTool,
+        throws "staging-mounted-inside" for it, which the chooser's hold(), the profile menus and routing read as the
+        refusals at the staging path."""
+        said = {"error": "staging-mounted-inside", "name": "VaultError", "asked": ["hold-for-engine"]}
+        self.assertEqual(self.cases["hold_mounted_inside"], said)
+
+    def test_its_words_name_the_staged_folder_and_say_to_move_nothing_in_both_languages(self):
+        """The words follow `nulavio run`'s (vault.cli MOUNTED_INSIDE_WORDS) and the policy for an interrupted
+        protection (docs/architecture/vault-and-unlock.md, "What needs help"): nothing was deleted, the folder named,
+        move nothing, the mount included, and the docs; never a step to unmount it, move it away or try again, which
+        would let the "finished" branch delete files the mount had hidden (#991 second check, F1), nor "nothing was
+        changed" (the P.vault check may have made it 0700)."""
+        guide = "https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection"
+        pages = {name: locale(name)["err_staging_mounted_inside"]["message"] for name in ("en", "pt_BR")}
+        chooser = {}
+        for name in ("en-US", "pt-BR"):
+            lines = (SHELL / "l10n" / name / "nulavio" / "chooser.ftl").read_text(encoding="utf-8").splitlines()
+            chooser[name] = next(line for line in lines if line.startswith("nulavio-chooser-staging-mounted-inside ="))
+            self.assertTrue(any(line.startswith("nulavio-chooser-staging-mounted-inside-headline =") for line in lines))
+        english = (pages["en"], chooser["en-US"])
+        portuguese = (pages["pt_BR"], chooser["pt-BR"])
+        for text in english:
+            self.assertIn("Nothing was deleted.", text)
+            self.assertIn("a file system mounted at a folder inside it", text)
+            self.assertIn("Move nothing, the mount included, and see “An interrupted protection”", text)
+            for step in ("unmount", "try again", "move it away", "If no protection", "Nothing was changed"):
+                self.assertNotIn(step, text)
+        for text in portuguese:
+            self.assertIn("Nada foi apagado.", text)
+            self.assertIn("um sistema de arquivos montado em uma pasta dentro", text)
+            self.assertIn("Não mova nada, nem mesmo o sistema de arquivos montado, e veja “An interrupted protection”", text)
+            for step in ("desmonte", "tente de novo", "mova-o", "Se nenhuma proteção", "Nada foi alterado"):
+                self.assertNotIn(step, text)
+        for text in (*english, *portuguese):
+            self.assertIn(f"({guide})", text)
+        # The pages get the code alone: they name the folder by its name; the chooser names it as it is.
+        self.assertIn(".plaintext-migrating", pages["en"])
+        self.assertIn(".plaintext-migrating", pages["pt_BR"])
+        for name in ("en-US", "pt-BR"):
+            self.assertIn("{ $entry }", chooser[name])
+
+
+@requires_node
+class VaultFolderMountedForgetTest(unittest.TestCase):
+    """#991: the helper's `forget`, which Settings asks before it deletes a protected profile (NulavioProfiles.remove),
+    refuses a file system mounted at or in P.vault before it deletes anything. It answered "busy", which Settings said
+    as err_busy, "Try again in a moment": that fails until the person unmounts it, and named neither the folder nor the
+    step. It has a code of its own now, "vault-folder-mounted", which the Shell's way to the helper passes on as it is
+    (the real helper() and callTool, tests/lib/vault_helper_refusal_driver.mjs), with words in both languages that say
+    nothing was deleted, name the .vault folder and say to unmount it and delete the profile again. One mounted after
+    forget's look is still "busy" (what is left kept), and the helper's next `forget` meets it at the look and names
+    it; Settings asks `forget` only while P.vault/vault.json is there, which that first try may have deleted."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = vault_helper_refusals()
+
+    def test_the_shell_passes_the_code_on_and_any_other_busy_stays_busy(self):
+        said = {"error": "vault-folder-mounted", "name": "VaultError", "asked": ["forget"]}
+        self.assertEqual(self.cases["forget_vault_folder_mounted"], said)
+        self.assertEqual(self.cases["forget_busy"], {"error": "busy", "name": "VaultError", "asked": ["forget"]})
+        self.assertEqual(self.cases["forget_done"], {"answer": {"forgotten": True}, "asked": ["forget"]})
+
+    def test_settings_says_it_by_its_code(self):
+        module = module_text("NulavioProfiles.sys.mjs")
+        start = module.index("  async remove(id, { lastUnprotected = false } = {}) {")
+        remove = module[start : module.index("\n  }\n", start)]
+        # Not caught there: the helper's code reaches the pane, which says err_<code>.
+        self.assertIn('      await lazy.vaultHelper({ op: "forget", path: profile.path });\n', remove)
+        panes = (SHELL / "settings" / "native" / "panes.mjs").read_text(encoding="utf-8")
+        self.assertIn("shell.NulavioProfiles.remove(profile.id, { lastUnprotected: last })", panes)
+        self.assertIn('outcome = { busy: false, error: msg(`err_${code}`) || msg("err_unexpected") };', panes)
+        launcher = (ROOT / "launcher" / "nulavio_launcher" / "vault" / "cli.py").read_text(encoding="utf-8")
+        self.assertIn('"vault-folder-mounted", "a file system is mounted in the profile\'s vault folder', launcher)
+
+    def test_its_words_name_the_vault_folder_and_say_to_unmount_it_in_both_languages(self):
+        words_of = {
+            "en": (
+                ("Nothing was deleted.", ".vault", "the profile was not deleted", "unmount that file system",
+                 "delete the profile again"),
+                ("try again in a moment", "nothing was changed"),
+            ),
+            "pt_BR": (
+                ("Nada foi apagado.", ".vault", "o perfil não foi apagado", "desmonte esse sistema de arquivos",
+                 "apague o perfil de novo"),
+                ("tente de novo em instantes", "nada foi alterado"),
+            ),
+        }  # fmt: skip
+        for name, (said, never) in words_of.items():
+            with self.subTest(locale=name):
+                text = locale(name)["err_vault_folder_mounted"]["message"]
+                for part in said:
+                    self.assertIn(part, text)
+                for part in never:
+                    self.assertNotIn(part, text.lower())
+                self.assertNotEqual(text, locale(name)["err_busy"]["message"])
+
+
 class AssistantForgetKeyringWordsTest(unittest.TestCase):
     """#1375: removing the assistant in Settings stops when the system keyring cannot confirm its key is gone (#1324,
     a refusal kept on purpose). The pane used to say only "Something went wrong. Nothing was changed.": the removal's
@@ -883,14 +1049,17 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         # #1192: and a third, a folder there beside a profile folder that is a file, a link or another user's
         # ("profile-folder-refused"), whose words name that folder: its own words, the guide, and a new key refused
         # with it is refused before anything was made, as for the other two.
-        codes = ("staging-refused", "staging-unproven", "profile-folder-refused")
+        # #1493: and a fourth, a folder there with a file system mounted inside it ("staging-mounted-inside", the
+        # helper's "storage-failed" told apart by what it says beside it), whose words say to move nothing, the mount
+        # included: its own words, the guide, and a new key refused with it is refused before anything was made.
+        codes = ("staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside")
         for name in ("en", "pt_BR"):
             with self.subTest(locale=name):
                 messages = locale(name)
                 for code in codes:
                     self.assertIn(f"err_{code.replace('-', '_')}", messages)
         unlock = (SHELL / "vault" / "unlock.js").read_text(encoding="utf-8")
-        guided = '["staging-refused", "staging-unproven", "profile-folder-refused"]'
+        guided = '["staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside"]'
         self.assertIn(f"guide.hidden = !{guided}.includes(error?.message ?? error);", unlock)
         methods = (SHELL / "vault" / "methods.js").read_text(encoding="utf-8")
         start = methods.index("const REFUSED_BEFORE")
@@ -901,7 +1070,8 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         chooser = (SHELL / "chooser" / "chooser.mjs").read_text(encoding="utf-8")
         ids = chooser[chooser.index("const IDS = [") :]
         self.assertIn('"profile-folder-refused-headline"', ids[: ids.index("];")])
-        # #1132: one set of the three, which each of the chooser's helper handlers shows the notice for
+        self.assertIn('"staging-mounted-inside-headline"', ids[: ids.index("];")])
+        # #1132: one set of the four (three before #1493), which each of the chooser's helper handlers shows the notice for
         # (tests/unit/test_profiles_launch.py runs them).
         self.assertIn(f"const STAGING = new Set({guided});", chooser)
         self.assertIn("STAGING.has(e?.code)", chooser)
@@ -1354,6 +1524,176 @@ class GuardModuleTest(unittest.TestCase):
         self.assertIn("browser.runtime.onStartup.addListener", background)  # the event page starts with the browser
         self.assertIn('addEventListener("click"', review)
         self.assertEqual(review.count("guard.resolve("), 1)
+
+
+@requires_node
+class GuardSearchUndoTest(unittest.TestCase):
+    """#896: "Restore previous engine" put back each of the two previous engines (regular and private) still
+    installed and failed only when neither was, so with one gone the page said "Undone." and the change that stayed
+    was no longer reported. Each default that changed is now put back on its own; one that cannot be stays reported
+    and the page says which. A record without search defaults is not compared against (OpenCodeReview round 2 on
+    #876). tests/lib/guard_search_undo_driver.mjs runs the module against a stand-in search service."""
+
+    WAS: ClassVar[dict] = {"default": "A", "private": "B"}
+    NOW: ClassVar[dict] = {"default": "C", "private": "D"}
+
+    @classmethod
+    def setUpClass(cls):
+        done = subprocess.run(
+            [
+                "node",
+                str(ROOT / "tests" / "lib" / "guard_search_undo_driver.mjs"),
+                str(SHELL / "modules" / "NulavioGuard.sys.mjs"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        cls.out = json.loads(done.stdout)
+
+    def test_both_previous_engines_are_put_back(self):
+        case = self.out["both"]
+        self.assertEqual(case["found"], {"before": self.WAS, "after": self.NOW})
+        self.assertEqual(case["clicks"][0]["left"], 0)
+        self.assertEqual(case["clicks"][0]["engine"], self.WAS)
+        self.assertIsNone(case["clicks"][0]["finding"])
+
+    def test_the_regular_engine_gone_is_still_reported(self):
+        case = self.out["regularGone"]
+        self.assertEqual(case["found"], {"before": self.WAS, "after": self.NOW}, "the case was not set up")
+        first, second = case["clicks"]
+        # The private one is put back; the regular one stays as it was changed, and the page says so.
+        self.assertEqual(first["error"], "engine-gone-default")
+        self.assertEqual(first["engine"], {"default": "C", "private": "B"})
+        self.assertEqual(first["set"], [["private", "B", "user_private_split"]])
+        # The finding stays, saying only the change that is left, in the record as on the page.
+        left = {"before": self.WAS, "after": {"default": "C", "private": "B"}}
+        self.assertEqual(first["finding"], left)
+        self.assertEqual(first["saved"], left)
+        # Asked again: nothing more can be put back, and nothing is changed.
+        self.assertEqual(second["error"], "engine-gone")
+        self.assertEqual(second["set"], [])
+        self.assertEqual(second["finding"], left)
+
+    def test_the_private_engine_gone_is_still_reported(self):
+        case = self.out["privateGone"]
+        self.assertEqual(case["found"], {"before": self.WAS, "after": self.NOW}, "the case was not set up")
+        first, second = case["clicks"]
+        self.assertEqual(first["error"], "engine-gone-private")
+        self.assertEqual(first["engine"], {"default": "A", "private": "D"})
+        self.assertEqual(first["set"], [["default", "A", "user"]])
+        left = {"before": self.WAS, "after": {"default": "A", "private": "D"}}
+        self.assertEqual(first["finding"], left)
+        self.assertEqual(first["saved"], left)
+        self.assertEqual(second["error"], "engine-gone")
+        self.assertEqual(second["finding"], left)
+
+    def test_neither_engine_installed_changes_nothing(self):
+        click = self.out["neither"]["clicks"][0]
+        self.assertEqual((click["error"], click["set"], click["engine"]), ("engine-gone", [], self.NOW))
+        self.assertEqual(click["finding"], {"before": self.WAS, "after": self.NOW})
+
+    def test_only_the_default_that_changed_is_touched(self):
+        gone = self.out["privateOnlyGone"]["clicks"][0]
+        self.assertEqual((gone["error"], gone["set"]), ("engine-gone", []))
+        there = self.out["privateOnly"]["clicks"][0]
+        self.assertEqual((there["left"], there["set"]), (0, [["private", "B", "user_private_split"]]))
+
+    def test_a_record_without_search_defaults_is_not_compared_against(self):
+        for name in ("recordNull", "recordWithout"):
+            with self.subTest(name):
+                case = self.out[name]
+                self.assertIsNone(case["found"])
+                self.assertEqual(case["record"], self.NOW, "the record takes the defaults it can read now")
+
+    def test_defaults_that_cannot_be_read_leave_the_record_as_it_was(self):
+        case = self.out["unreadableNow"]
+        self.assertIsNone(case["found"])
+        self.assertEqual(case["record"], self.WAS)
+
+    def test_a_successful_setter_can_leave_a_different_effective_default(self):
+        click = self.out["fallback"]["clicks"][0]
+        self.assertEqual(click.get("error"), "search-restore-default")
+        self.assertEqual(click["engine"], {"default": "C", "private": "B"})
+        self.assertEqual(click["saved"], {"before": self.WAS, "after": click["engine"]})
+
+    def test_a_hidden_engine_is_not_set_even_when_it_can_be_found_by_name(self):
+        click = self.out["hidden"]["clicks"][0]
+        self.assertEqual(click["error"], "search-restore-default")
+        self.assertEqual(click["set"], [["private", "B", "user_private_split"]])
+        self.assertEqual(click["engine"], {"default": "C", "private": "B"})
+        self.assertEqual(click["saved"], {"before": self.WAS, "after": click["engine"]})
+
+    def test_a_missing_shared_engine_is_reported_without_splitting_the_defaults(self):
+        click = self.out["linkedMissing"]["clicks"][0]
+        self.assertEqual(click["error"], "engine-gone")
+        self.assertFalse(click["split"])
+        self.assertEqual(click["set"], [])
+        self.assertEqual(click["saved"], {"before": {"default": "A", "private": "A"}, "after": {"default": "C", "private": "C"}})
+
+    def test_linked_defaults_stay_linked(self):
+        click = self.out["linked"]["clicks"][0]
+        self.assertFalse(click["split"])
+        self.assertEqual(click["set"], [["default", "A", "user"]])
+        self.assertEqual(click["left"], 0)
+        self.assertEqual(click["engine"], {"default": "A", "private": "A"})
+
+    def test_a_disabled_feature_cannot_replace_the_regular_engine_with_the_private_one(self):
+        click = self.out["gated"]["clicks"][0]
+        self.assertEqual(click["engine"], {"default": "A", "private": "A"})
+        self.assertEqual(click["error"], "search-restore-private")
+        self.assertEqual(click["saved"], {"before": self.WAS, "after": click["engine"]})
+
+    def test_a_linked_regular_restore_preserves_an_already_correct_private_default(self):
+        click = self.out["coupledRegularOnly"]["clicks"][0]
+        self.assertEqual(click["engine"], {"default": "C", "private": "C"})
+        self.assertEqual(click["error"], "search-restore-default")
+        self.assertEqual(click["set"], [])
+
+    def test_a_second_external_change_preserves_the_original_target_in_each_context(self):
+        self.assertEqual(self.out["nextChange"], {"before": self.WAS, "after": {"default": "C", "private": "E"}})
+        self.assertEqual(self.out["nextClick"]["saved"], {"before": self.WAS, "after": {"default": "C", "private": "B"}})
+        self.assertIsNone(self.out["voluntary"])
+
+    def test_a_setter_failure_records_the_verified_defaults(self):
+        click = self.out["rejected"]["clicks"][0]
+        self.assertEqual(click["error"], "search-restore-private")
+        self.assertEqual(click["saved"], {"before": self.WAS, "after": {"default": "A", "private": "D"}})
+
+    def test_a_failed_record_write_recovers_from_the_last_durable_record(self):
+        for key, code, expected in [
+            ("diskPartial", "search-save-default", {"before": self.WAS, "after": {"default": "C", "private": "B"}}),
+            ("diskFullRestore", "search-save-restored", None),
+        ]:
+            with self.subTest(key=key):
+                failed = self.out[key]["failed"]
+                self.assertEqual(failed["error"], code)
+                self.assertEqual(failed["saved"], {"before": self.WAS, "after": self.NOW})
+                self.assertEqual(failed["finding"], expected)
+                self.assertEqual(self.out[key]["reopened"], expected)
+
+    def test_first_read_after_failed_start_compares_against_the_saved_baseline(self):
+        self.assertEqual(self.out["deferred"], {"before": self.WAS, "after": self.NOW})
+
+    def test_an_unavailable_service_keeps_a_recoverable_card(self):
+        case = self.out["unavailable"]
+        self.assertEqual(case["error"], "search-unreadable")
+        self.assertEqual(case["saved"], {"before": self.WAS, "after": self.NOW})
+
+    def test_a_legacy_card_without_a_previous_reading_is_retired(self):
+        self.assertEqual(self.out["legacy"], {"card": None, "record": self.NOW})
+
+    def test_the_card_names_the_private_default_and_the_page_shows_what_is_left(self):
+        review = (SHELL / "guard" / "review.js").read_text(encoding="utf-8")
+        self.assertIn('t("guardSearchPrivate", [change("private")])', review)
+        catch = review.split("async function act(", 1)[1].split("} catch (e) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(catch.index("await redraw();"), catch.index('announce(errorText(e), "error");'))
+        for name in ("en", "pt_BR"):
+            words = locale(name)
+            for key in ("err_engine_gone_default", "err_engine_gone_private", "guardSearchPrivate"):
+                with self.subTest(locale=name, key=key):
+                    self.assertTrue(words[key]["message"].strip())
 
 
 class LocaleKeysTest(unittest.TestCase):
@@ -2309,7 +2649,7 @@ class VaultUnlockRefusedAfterUnlockTest(unittest.TestCase):
     again, so the fields go, its Open button is there, and the recovery guide is offered for the staging path's codes.
     Run under Node on a stand-in document (tests/lib/vault_unlock_page_driver.mjs)."""
 
-    GUIDED = ("staging_refused", "staging_unproven", "profile_folder_refused", "phone_staging_unproven")
+    GUIDED = ("staging_refused", "staging_unproven", "profile_folder_refused", "staging_mounted_inside", "phone_staging_unproven")
 
     @classmethod
     def setUpClass(cls):
@@ -2320,6 +2660,7 @@ class VaultUnlockRefusedAfterUnlockTest(unittest.TestCase):
             ("staging_refused", "staging_refused"),
             ("staging_unproven", "staging_unproven"),
             ("profile_folder_refused", "profile_folder_refused"),
+            ("staging_mounted_inside", "staging_mounted_inside"),  # #1493: the guide offered for it too
             ("migrating", "migrating"),
             ("agent_window", "agent_window"),
             ("phone_staging_unproven", "staging_unproven"),

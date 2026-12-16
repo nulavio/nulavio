@@ -61,6 +61,8 @@ class LinkTest(unittest.TestCase):
 
     def test_bad_input_is_refused(self):
         for data, code in ((b"not json\n", "bad-message"), (b'{"no": "type"}\n', "bad-message"), (b"[1]\n", "bad-message"),
+                           (b'\xef\xbb\xbf{"t":"ok"}\n', "bad-message"),  # a byte order mark, which Link.java refuses
+                           ('{"t":"ok"}'.encode("utf-16") + b"\n", "bad-message"),
                            (b"x" * (link.MAX_LINE + 10), "too-large")):  # fmt: skip
             with self.subTest(code=code, data=data[:12]):
                 channel, peer = self.channel_pair()
@@ -284,6 +286,75 @@ class RequestRecordTest(unittest.TestCase):
         self.assertTrue(self.session.cancelled.is_set())
 
 
+class ControlSocketTest(unittest.TestCase):
+    """#1507: the session's control socket reads a request, and control() a reply, only as UTF-8, as unseal_json and
+    link.Channel.recv do since #1498. Given bytes, json.loads guesses the encoding: a byte order mark, UTF-16 or
+    UTF-32 was read as if it were plain UTF-8. No volume is needed."""
+
+    STATUS = '{"action": "status"}'  # a request that succeeds when sent as plain UTF-8
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="nv-ctl-"))  # short: the socket's path has a length limit
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        patcher = mock.patch.dict(os.environ, {"NULAVIO_HOME": str(self.tmp / "home")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def foreign(self, text: str) -> dict[str, bytes]:
+        """`text` as a peer that does not write plain UTF-8 would send it."""
+        return {
+            "utf-8 with a byte order mark": b"\xef\xbb\xbf" + text.encode(),
+            "utf-16": text.encode("utf-16"),
+            "utf-16-le": text.encode("utf-16-le"),
+            "utf-32": text.encode("utf-32"),
+        }
+
+    def ask(self, path: Path, data: bytes) -> dict:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(5)
+            conn.connect(str(path))
+            conn.sendall(data)
+            return json.loads(read_line(conn))
+
+    def test_a_request_is_read_only_as_utf_8(self):
+        session = phone_session.Session("pair")
+        path = phone_session.socket_path(session.id)
+        server = phone_session._serve(session, path)
+        self.addCleanup(path.unlink, missing_ok=True)
+        self.addCleanup(server.close)
+        self.assertEqual(self.ask(path, self.STATUS.encode()), session.status())
+        for name, data in self.foreign(self.STATUS).items():
+            with self.subTest(encoding=name):
+                self.assertEqual(self.ask(path, data), {"error": "bad-request"})
+
+    def test_a_reply_is_read_only_as_utf_8(self):
+        session_id = phone_session.Session("pair").id
+        path = phone_session.socket_path(session_id)
+        reply = json.dumps({"session": session_id, "state": "compare"}) + "\n"
+        for name, data in {"utf-8": reply.encode(), **self.foreign(reply)}.items():
+            with self.subTest(encoding=name):
+                server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                server.bind(str(path))
+                server.listen(1)
+
+                def answer(server=server, data=data):
+                    conn, _ = server.accept()
+                    with conn:
+                        conn.recv(phone_session.CONTROL_LIMIT)
+                        conn.sendall(data)  # then closes: a reply not in UTF-8 may not end with b"\n"
+
+                thread = threading.Thread(target=answer, daemon=True)
+                thread.start()
+                try:
+                    got = phone_session.control(session_id, {"action": "status"})
+                finally:
+                    thread.join(5)
+                    server.close()
+                    path.unlink()
+                expected = json.loads(reply) if name == "utf-8" else {"error": "failed"}
+                self.assertEqual(got, expected)
+
+
 @unittest.skipUnless(sodium.available() and storage.tools_available(), "needs gocryptfs, FUSE and libsodium")
 class PhoneSessionTest(unittest.TestCase):
     def setUp(self):
@@ -339,7 +410,8 @@ class PhoneSessionTest(unittest.TestCase):
         # when the desktop's thread has ended (failed in CI, runs 42867466404 and 42871213425).
         phone.join(20)
         self.assertEqual(session.status(), {"session": session.id, "kind": "pair", "state": "paired", "phone": "Pixel de teste"})
-        self.assertEqual(self.phone.result, {"t": "paired"})
+        self.assertEqual(self.phone.outcome, "paired")  # the sealed last line opened on the phone (#649)
+        self.assertEqual((self.phone.result["t"], self.phone.result["v"]), ("paired", 1))
 
     def phone_methods(self) -> list[str]:
         return [m["method"] for m in profiles.status(self.prof)["methods"] if m["method"] == "phone"]
@@ -356,8 +428,33 @@ class PhoneSessionTest(unittest.TestCase):
         thread.join(20)
         phone.join(20)
         self.assertEqual(session.state, "unlocked")
-        self.assertEqual(self.phone.result, {"t": "ok"})
+        self.assertEqual(self.phone.outcome, "unlocked")  # the sealed last line opened on the phone (#649)
+        self.assertEqual((self.phone.result["t"], self.phone.result["v"]), ("ok", 1))
         self.assertTrue(profiles.container(self.prof).mounted())
+        profiles.lock(self.prof)
+
+    def test_01c_a_bare_last_line_leaves_the_phone_unpaired_and_without_a_success(self):
+        """#649: a desktop (or whoever writes on the connection) that ends with the bare line of before."""
+        with mock.patch.object(phone_session.Pairing, "paired_message", lambda _self: {"t": "paired"}):
+            session, first, thread = self.start("pair", {"current": PASSWORD})
+            phone = self.phone.pair(first["qr"])
+            self.assertEqual(self.wait_state(session, "waiting-for-you", "failed"), "waiting-for-you")
+            session.handle({"action": "confirm", "match": True})
+            thread.join(20)
+            phone.join(20)
+        self.assertEqual(session.state, "paired")  # the computer saved the phone; the phone did not take it
+        self.assertEqual((self.phone.result, self.phone.outcome, self.phone.error),
+                         ({"t": "paired"}, None, "unsupported-version"))  # fmt: skip
+        self.assertEqual(self.phone.phone.desktops, {})
+
+        self.pair()  # a pairing the phone took, then an unlock that ends with a bare "ok"
+        with mock.patch.object(phone_session.PhoneUnlock, "unlocked_message", lambda _self, _req: {"t": "ok"}):
+            session, first, thread = self.start("unlock", {"autolock": False})
+            phone = self.phone.unlock(first["qr"])
+            thread.join(20)
+            phone.join(20)
+        self.assertEqual(session.state, "unlocked")
+        self.assertEqual((self.phone.result, self.phone.outcome, self.phone.error), ({"t": "ok"}, None, "unsupported-version"))
         profiles.lock(self.prof)
 
     def test_01a_an_unlock_whose_lock_watcher_cannot_start_is_locked_again(self):
@@ -375,6 +472,8 @@ class PhoneSessionTest(unittest.TestCase):
         self.assertEqual(errors, [OSError])  # out of unlock(), to main(), which reports a session that failed
         self.assertNotEqual(session.state, "unlocked")
         self.assertFalse(profiles.container(self.prof).mounted())
+        # #1497: the phone is told the unlock failed, not "unlocked" for a profile that was locked again.
+        self.assertEqual((self.phone.result, self.phone.outcome), ({"t": "error", "code": "failed"}, None))
 
     def test_01aa_an_unlock_that_found_the_profile_open_leaves_it_open_when_its_watcher_cannot_start(self):
         # #793, #802: another unlock opened the profile, and its watcher runs. This one's watcher cannot start: the
@@ -392,6 +491,7 @@ class PhoneSessionTest(unittest.TestCase):
         self.assertEqual(errors, [OSError])
         self.assertNotEqual(session.state, "unlocked")
         self.assertTrue(profiles.container(self.prof).mounted())
+        self.assertEqual((self.phone.result, self.phone.outcome), ({"t": "error", "code": "failed"}, None))  # #1497
         profiles.lock(self.prof)
 
     def test_01ab_an_unlock_that_waited_while_another_opened_the_profile_leaves_it_open_when_its_watcher_fails(self):
@@ -426,6 +526,30 @@ class PhoneSessionTest(unittest.TestCase):
         self.assertEqual(errors, [OSError])
         self.assertNotEqual(session.state, "unlocked")
         self.assertTrue(box.mounted())
+        self.assertEqual((self.phone.result, self.phone.outcome), ({"t": "error", "code": "failed"}, None))  # #1497
+        profiles.lock(self.prof)
+
+    def test_01ac_the_phone_is_told_unlocked_only_once_the_lock_watcher_runs(self):
+        # #1497: the sealed "ok" went out right after the mount, before the watcher was started; a watcher that then
+        # could not start locked the profile again under a phone that already said "unlocked".
+        self.pair()
+        steps = []
+        real_message = phone_session.PhoneUnlock.unlocked_message
+
+        def message(unlock, req_id):
+            steps.append("ok")
+            return real_message(unlock, req_id)
+
+        spawn = mock.patch("nulavio_launcher.vault.cli.spawn_autolock", side_effect=lambda _prof: steps.append("watcher"))
+        with spawn, mock.patch.object(phone_session.PhoneUnlock, "unlocked_message", message):
+            session, first, thread = self.start("unlock", {})
+            phone = self.phone.unlock(first["qr"])
+            thread.join(20)
+            phone.join(20)
+        self.assertEqual(steps, ["watcher", "ok"])
+        self.assertEqual(session.state, "unlocked")
+        self.assertEqual(self.phone.outcome, "unlocked")
+        self.assertTrue(profiles.container(self.prof).mounted())
         profiles.lock(self.prof)
 
     def test_01b_a_pairing_saved_but_not_recorded_says_so(self):
@@ -708,7 +832,7 @@ class PhoneSessionTest(unittest.TestCase):
         second_thread.join(20)
         phone.join(20)
         self.assertEqual(second_session.state, "unlocked")
-        self.assertEqual(self.phone.result, {"t": "ok"})
+        self.assertEqual(self.phone.outcome, "unlocked")
         self.assertTrue(profiles.container(self.prof).mounted())
         profiles.lock(self.prof)
 
@@ -1056,7 +1180,7 @@ class PhoneApiTest(unittest.TestCase):
         phone = linked.unlock(second["qr"])
         self.assertEqual(self.wait_status(second["session"], "unlocked", "failed", "unreachable")["state"], "unlocked")
         phone.join(20)
-        self.assertEqual(linked.result, {"t": "ok"})
+        self.assertEqual(linked.outcome, "unlocked")
         self.assertTrue(profiles.container(prof).mounted())
         profiles.lock(prof)
 

@@ -25,6 +25,10 @@ sys.path.insert(0, str(ROOT / "tests" / "lib"))
 from fake_keyring import FAKE_SECRET_TOOL  # noqa: E402
 from fake_llm import FakeProvider, Reply  # noqa: E402
 from node_tool import requires_node  # noqa: E402
+import lookup_guard  # noqa: E402
+
+# A test that looks a name up on this computer without pinning the lookup fails, naming the test and the name (#1530).
+load_tests = lookup_guard.load_tests
 
 PROFILE = "/home/u/.local/share/nulavio/profiles/pessoal"
 KEY = "sk-artificial-test-key-123"
@@ -509,10 +513,14 @@ class AssistantTest(unittest.TestCase):
             {"type": "success", "realm": "r-1", "result": page} if method == "script.evaluate" else {}
         )
         bridge = tools.Bridge(state["agent"]["id"], "s", approver=registry.Approver())
+        # The tab's host is not looked up on this computer (#1518): a lookup that fails, or takes longer than
+        # LOCAL_LOOKUP_TIMEOUT on a loaded machine, counts as local, and local_resources, blocked for this
+        # Restricted agent, then refused the read before the page's shape was looked at.
         with (
             mock.patch.object(tools.Bridge, "bidi", return_value=engine),
             mock.patch.object(tools.Bridge, "_url_of", return_value="https://example.org/"),
             mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+            mock.patch.object(tools.Bridge, "_lookup", return_value=False),
         ):
             result = assistant.run_task("Read the page", PROFILE, bridge=bridge)
         self.assertEqual(result["answer"], "The page could not be read.")

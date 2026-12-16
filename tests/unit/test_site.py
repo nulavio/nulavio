@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "scripts" / "brand"))
 sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import build_site  # noqa: E402
+from capture_manifest import personal_values  # noqa: E402
 import verify_live  # noqa: E402
 import waitlist_remove  # noqa: E402
 from child_env import child_env  # noqa: E402
@@ -145,6 +146,13 @@ CLAUSE = re.compile(
     rf"(?i)[;:](?=\s)|[()—–]|\s-\s|,\s*(?:and|e)\b(?!\.)|\b(?:so|então)\b"
     rf"|{_SUBORDINATE}((?:(?!{_OTHER_JOIN})[^,;:()—–]|{_BROWSER_ASIDE})*),|{_SUBORDINATE}"
 )
+
+
+def home_in(text: str) -> list[str]:
+    """This machine's home directory, if a media manifest (`text`, as written) holds it, looked for as the capture
+    tools do before they write one (capture_manifest.personal_values): with HOME=/ every path starts there, and
+    the root is nobody's (#908)."""
+    return personal_values(text, [], str(Path.home()), "", "localhost")
 
 
 def unqualified_server_claim(sentence: str) -> bool:
@@ -288,6 +296,33 @@ def css_px_bound(value: str) -> float | None:
     if value.startswith("min(") and (match := re.search(r",\s*(\d+(?:\.\d+)?)px\)$", value)):
         return float(match.group(1))
     return None
+
+
+def compound_matches(compound: str, node: Node) -> bool:
+    """Whether a node can match a compound selector, read by its tag, id and classes (attributes and pseudo-classes
+    are taken as matching: enough to find the rules that may reach a node, which is what the header check needs)."""
+    compound = re.sub(r"::?[\w-]+(\([^)]*\))?|\[[^\]]*\]", "", compound)
+    tag = re.match(r"[a-z][\w-]*", compound)
+    ids = set(re.findall(r"#([\w-]+)", compound))
+    return (
+        (not tag or tag.group() == node.tag)
+        and ids <= {node.attrs.get("id")}
+        and set(re.findall(r"\.([\w-]+)", compound)) <= node.classes()
+    )
+
+
+def selector_matches(selector: str, node: Node) -> bool:
+    """Whether a selector of descendant or child combinators can reach the node itself (not a pseudo-element of it,
+    not only in a state such as :hover)."""
+    parts = selector.replace(">", " ").split()
+    if not parts or ":" in parts[-1] or not compound_matches(parts[-1], node):
+        return False
+    ancestors = iter_parents(node)
+    return all(any(compound_matches(part, a) for a in ancestors) for part in reversed(parts[:-1]))
+
+
+# Forced colours keep only these (CSS Color 4's system colours that a drawn mark may wear).
+SYSTEM_COLOUR = re.compile(r"(Canvas|CanvasText|GrayText|LinkText|Highlight|HighlightText|ButtonText|ButtonBorder|AccentColor)")
 
 
 # The blocks of prose the server-claim check reads, one by one: text() joins neighbouring cells with no
@@ -843,9 +878,10 @@ class SiteTest(unittest.TestCase):
                         self.assertEqual(kinds, [kind], (attr, svg.attrs))
 
     def test_shots_match_the_manifest_and_transcripts_are_on_the_page(self):
-        manifest = json.loads((SHOTS / "manifest.json").read_text(encoding="utf-8"))
+        text = (SHOTS / "manifest.json").read_text(encoding="utf-8")
+        manifest = json.loads(text)
         entries = {f["file"]: f for f in manifest["files"]}
-        self.assertNotIn(str(Path.home()), json.dumps(manifest), "the manifest must not hold personal paths")
+        self.assertEqual(home_in(text), [], "the manifest must not hold personal paths")
         for shot in sorted(SHOTS.glob("*.webp")):
             with self.subTest(shot=shot.name):
                 self.assertIn(shot.name, entries)
@@ -908,13 +944,15 @@ class SiteTest(unittest.TestCase):
                 self.assertIn(build_site.seconds(cut, locale) + (" s cortados" if locale == "pt-BR" else " s cut"), line)
 
     def test_recorded_scenes_match_the_manifest_and_say_what_they_show(self):
-        manifest = json.loads((CLIPS / "manifest.json").read_text(encoding="utf-8"))
-        self.assertNotIn(str(Path.home()), json.dumps(manifest), "the manifest must not hold personal paths")
+        text = (CLIPS / "manifest.json").read_text(encoding="utf-8")
+        manifest = json.loads(text)
+        self.assertEqual(home_in(text), [], "the manifest must not hold personal paths")
         listed = {f["file"]: f for clip in manifest["recordings"].values() for f in clip["files"]}
         # The stills are cut from the same captures' frames by scene_stills.py, which records each one.
-        record = json.loads((CLIPS / "stills.json").read_text(encoding="utf-8"))
+        text = (CLIPS / "stills.json").read_text(encoding="utf-8")
+        record = json.loads(text)
         stills = record["stills"]
-        self.assertNotIn(str(Path.home()), json.dumps(record))
+        self.assertEqual(home_in(text), [], "stills.json must not hold personal paths")
         on_disk = {p.name for p in CLIPS.iterdir()} - {"manifest.json", "stills.json"}
         self.assertEqual(on_disk, set(listed) | set(stills), "every served file is in a manifest, and nothing else is served")
         for name, entry in sorted(stills.items()):
@@ -1598,6 +1636,120 @@ class SiteTest(unittest.TestCase):
                 img = next(n for n in guard.walk() if n.tag == "img")
                 self.assertNotIn(manifest["figures"]["fig-5"][locale]["cards"][0], img.attrs["alt"])
 
+    def test_every_header_wraps_whatever_size_its_text_is(self):
+        """#902: Firefox's minimum font size grows the text but not the em or rem of a media query, so a header that
+        only wraps below a breakpoint in those units runs off the screen (the #865 mock-ups at 320 and 768 px, with a
+        32 px minimum), hiding a link and its focus ring. Every header's rows of items wrap with no breakpoint, and no
+        link or button in it keeps its label on one line."""
+        for page in PAGES:
+            html = self.read(page)
+            sheets = re.findall(r'<link rel="stylesheet" href="/assets/([\w.-]+\.css)"', html)
+            rules = [r for sheet in sheets for r in css_rules((self.out / "assets" / sheet).read_text(encoding="utf-8"))]
+            headers = self.tree(page).all("header")
+            self.assertEqual(len(headers), 1, page)
+            containers = 0
+            for node in headers[0].walk():
+                reaching = [(m, d) for m, s, d in rules if any(selector_matches(p.strip(), node) for p in s.split(","))]
+                base = [d for m, d in reaching if m == ""]
+                where = f"{page}: <{node.tag} class={sorted(node.classes())}>"
+                with self.subTest(node=where):
+                    if node.tag in ("a", "button"):
+                        spaces = [d["white-space"] for d in base if "white-space" in d]
+                        self.assertNotEqual(spaces[-1:], ["nowrap"], "its label can wrap")
+                        self.assertNotIn("nowrap", [d.get("white-space") for m, d in reaching if m and "print" not in m])
+                        continue
+                    shown = [d["display"] for d in base if "display" in d]
+                    items = [c for c in node.children if isinstance(c, Node)]
+                    if shown[-1:] in (["flex"], ["inline-flex"]) and len(items) > 1:
+                        containers += 1
+                        wraps = [d["flex-wrap"] for d in base if "flex-wrap" in d]
+                        self.assertEqual(wraps[-1:], ["wrap"], "its items wrap whenever they do not fit")
+                        self.assertNotIn("nowrap", [d.get("flex-wrap") for m, d in reaching])
+            self.assertGreater(containers, 0, page)
+
+    def test_the_waitlist_pages_body_buttons_wrap_whatever_size_their_text_is(self):
+        """#1546: the link page's one button («Apagar meu e-mail», «Delete my email») kept its label on one line, so
+        under a 32 px minimum font it ran past a 320 px screen and the page scrolled sideways; #902 had let only the
+        header's button wrap. No button or button-styled link in a waitlist page's main content keeps `nowrap`."""
+        for page in [*WAITLIST, *LINK]:
+            html = self.read(page)
+            sheets = re.findall(r'<link rel="stylesheet" href="/assets/([\w.-]+\.css)"', html)
+            rules = [r for sheet in sheets for r in css_rules((self.out / "assets" / sheet).read_text(encoding="utf-8"))]
+            mains = self.tree(page).all("main")
+            self.assertEqual(len(mains), 1, page)
+            buttons = [n for n in mains[0].walk() if n.tag == "button" or "btn" in n.classes()]
+            self.assertEqual(len(buttons), 1, page)
+            for node in buttons:
+                reaching = [(m, d) for m, s, d in rules if any(selector_matches(p.strip(), node) for p in s.split(","))]
+                spaces = [d["white-space"] for m, d in reaching if m == "" and "white-space" in d]
+                with self.subTest(node=f"{page}: <{node.tag} class={sorted(node.classes())}>"):
+                    self.assertNotEqual(spaces[-1:], ["nowrap"], "its label can wrap")
+                    self.assertNotIn("nowrap", [d.get("white-space") for m, d in reaching if m and "print" not in m])
+
+    def test_forced_colours_draw_the_landings_route_with_system_colours(self):
+        """#902: forced colours paint every background as Canvas and drop gradients, so a mark the landing draws
+        only with a background (a pseudo-element with no text) is lost while the text stays. Each one is drawn
+        again under forced colours, with forced-color-adjust: none and a system colour; so is the forward wake."""
+        rules = css_rules((self.out / "assets" / "landing.css").read_text(encoding="utf-8"))
+        forced_media = "@media (forced-colors: active)"
+        forced = [(s, d) for m, s, d in rules if m == forced_media]
+        painted = {}
+        for media, selector, decls in rules:
+            paint = " ".join(decls.get(k, "") for k in ("background", "background-color", "background-image")).strip()
+            if media == forced_media or not paint or paint in ("none", "transparent"):
+                continue
+            for sel in (s.strip() for s in selector.split(",")):
+                if re.search(r"::(before|after)$", sel):
+                    painted.setdefault(re.sub(r":nth-child\([^)]*\)", "", sel), []).append(paint)
+        route = {".tick::before", ".faq-list details[open] > summary::before", ".hero-water::before", ".harbour::before"}
+        self.assertLessEqual(route | {".levels li::after", ".stop::before"}, set(painted))
+        for mark, paints in painted.items():
+            decls = {k: v for s, d in forced if mark in (x.strip() for x in s.split(",")) for k, v in d.items()}
+            with self.subTest(mark=mark):
+                self.assertEqual(decls.get("forced-color-adjust"), "none")
+                if "background" in decls:
+                    self.assertRegex(decls["background"], rf"^{SYSTEM_COLOUR.pattern}$")
+                    continue
+                # Drawn by its own gradients: their currentColor and every token they use become system colours.
+                used = set(re.findall(r"var\((--nv-color-[\w-]+)\)", " ".join(paints)))
+                if any("currentColor" in p for p in paints):
+                    used.add("color")
+                self.assertTrue(used)
+                for name in used:
+                    self.assertRegex(decls.get(name, ""), rf"^{SYSTEM_COLOUR.pattern}$", name)
+        wake = {k: v for s, d in forced if ".wake" in (x.strip() for x in s.split(",")) for k, v in d.items()}
+        self.assertEqual(wake.get("forced-color-adjust"), "none")
+        self.assertRegex(wake.get("color", ""), rf"^{SYSTEM_COLOUR.pattern}$", "the wake's dots are its currentColor")
+        self.assertNotRegex(
+            " ".join(v for _, d in forced for k, v in d.items() if not k.startswith("--")), r"var\(--nv-color-", "no token there"
+        )
+
+    def test_landing_captures_keep_their_css_pixels_at_any_text_size(self):
+        """#902: a capture sized in rem follows the reader's text size and is no longer shown at its size. Every rule
+        that sizes a capture on the landing does it in css px (or a share of its column, so it still shrinks on a
+        narrow screen), and the two bands are as tall as their captures' css pixels."""
+        rules = css_rules((self.out / "assets" / "landing.css").read_text(encoding="utf-8"))
+        files = json.loads((SHOTS / "manifest.json").read_text(encoding="utf-8"))["files"]
+
+        def css_height(prefix: str) -> str:
+            heights = {f["height"] // f["scale"] for f in files if f["file"].startswith(prefix)}
+            self.assertEqual(len(heights), 1, prefix)
+            return f"{heights.pop()}px"
+
+        sizes = {}
+        for media, selector, decls in rules:
+            for sel in (s.strip() for s in selector.split(",")):
+                if re.search(r"(^|\s)(img|picture)$", sel) and sel != ".brand img":
+                    for key in ("width", "height", "max-width", "max-height", "min-width", "min-height"):
+                        if key in decls:
+                            with self.subTest(rule=sel, media=media, key=key):
+                                self.assertNotRegex(decls[key], r"\d(r?em|ch|ex)\b")
+                            sizes[(media, sel, key)] = decls[key]
+        self.assertEqual(sizes[("", ".vault-band img", "height")], css_height("band-protected-crop-"))
+        self.assertEqual(sizes[("", ".temp img", "max-height")], css_height("band-temporary-seal-"))
+        self.assertEqual(sizes[("", ".temp img", "max-width")], "100%")
+        self.assertEqual(sizes[("", "img", "max-width")], "100%", "and a band narrower than its column shrinks")
+
     def test_the_landing_is_short_and_says_alfa_in_portuguese(self):
         """The maintainer's decisions of 2026-11-28 and 2026-11-30 on the landing (#173), as far as a test can
         read them: its sections and their order, one idea a card, and the Portuguese spelling."""
@@ -2009,6 +2161,18 @@ class LinkPreviewTest(unittest.TestCase):
                 self.assertEqual(self.card(self.page(noindex)), {})
                 with self.assertRaisesRegex(build_site.BuildError, "behind noindex"):
                     build_site.link_preview(self.page(noindex + '<meta property="og:title" content="Mine">\n'), "x")
+
+
+class HomeInManifestTest(unittest.TestCase):
+    def test_the_home_directory_is_looked_for_unless_it_is_the_root(self):
+        """#908: with HOME=/ the home directory is part of every path, and looking for it failed every manifest."""
+        text = json.dumps({"script": "scripts/site/capture_site.py", "where": "/nv-home-q7/frames"})
+        with mock.patch.object(Path, "home", lambda: Path("/")):
+            self.assertEqual(home_in(text), [])
+        with mock.patch.object(Path, "home", lambda: Path("/nv-home-q7")):
+            self.assertEqual(home_in(text), ["/nv-home-q7"])
+        with mock.patch.object(Path, "home", lambda: Path("/nv-elsewhere-q7")):
+            self.assertEqual(home_in(text), [])
 
 
 @requires_pillow

@@ -32,6 +32,8 @@ from node_tool import requires_node  # noqa: E402
 MODULE = ROOT / "browser" / "shell" / "modules" / "NulavioProfiles.sys.mjs"
 ENGINE_LOCK = ROOT / "browser" / "shell" / "modules" / "NulavioEngineLock.sys.mjs"
 CHOOSER = ROOT / "browser" / "shell" / "chooser" / "chooser.mjs"
+# The mount table layouts at a profile's folder that the chooser and the launcher are both checked against (#1513).
+MOUNT_LAYOUTS = ROOT / "tests" / "lib" / "mount_layouts.json"
 AGENT_NETWORK = ROOT / "browser" / "shell" / "modules" / "NulavioAgentNetwork.sys.mjs"
 ROUTER = ROOT / "browser" / "shell" / "modules" / "NulavioRouter.sys.mjs"
 # The flag NulavioRouting.handleCommandLine takes as "sent by routing or by an explicit choice: open here".
@@ -365,12 +367,14 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
         ("unlocked_hold_storage_failed", "storage-failed"),
         ("unlocked_hold_hold_failed", "hold-failed"),
         ("unlocked_hold_helper_failed", "helper-failed"),
+        ("unlocked_hold_mounted_inside", "staging-mounted-inside"),  # #1532
         ("staged_plain_left", "migrating"),
         ("staged_tools_missing", "migrating"),
         ("staged_file", "staging-refused"),
         ("staged_folder_refused", "staging-refused"),
         ("staged_folder_unproven", "staging-unproven"),
         ("staged_profile_folder_refused", "profile-folder-refused"),
+        ("staged_mounted_inside", "staging-mounted-inside"),  # #1493
         ("staged_deleted_refused", "not-found"),
     )
 
@@ -396,12 +400,14 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
             "unlocked_hold_storage_failed": "switch_unlocked_hold_storage_failed",
             "unlocked_hold_hold_failed": "switch_unlocked_hold_hold_failed",
             "unlocked_hold_helper_failed": "switch_unlocked_hold_failed",
+            "unlocked_hold_mounted_inside": "switch_unlocked_hold_mounted_inside",  # #1532
             "staged_plain_left": "switch_staged_left",
             "staged_tools_missing": "switch_staged_tools_missing",
             "staged_file": "switch_staged_file",
             "staged_folder_refused": "switch_staged_folder_refused",
             "staged_folder_unproven": "switch_staged_folder_unproven",
             "staged_profile_folder_refused": "switch_staged_profile_folder_refused",
+            "staged_mounted_inside": "switch_staged_mounted_inside",
             "staged_deleted_refused": "switch_staged_deleted_refused",
         }
         for name, code in self.MENU_REFUSALS:
@@ -495,6 +501,7 @@ class SwitchToTest(unittest.TestCase):
             ("switch_unlocked_hold_failed", "helper-failed"),
             ("switch_unlocked_hold_storage_failed", "storage-failed"),
             ("switch_unlocked_hold_hold_failed", "hold-failed"),
+            ("switch_unlocked_hold_mounted_inside", "staging-mounted-inside"),  # #1532
         ):
             with self.subTest(name):
                 case = self.cases[name]
@@ -574,6 +581,7 @@ class SwitchToTest(unittest.TestCase):
             "switch_staged_folder_refused": "staging-refused",
             "switch_staged_folder_unproven": "staging-unproven",
             "switch_staged_profile_folder_refused": "profile-folder-refused",
+            "switch_staged_mounted_inside": "staging-mounted-inside",  # a mount inside the staged folder (#1493)
             "switch_staged_locked_folder_refused": "staging-refused",
             "switch_staged_other_code": "migrating",
         }
@@ -593,7 +601,7 @@ class SwitchToTest(unittest.TestCase):
             with self.subTest(locale):
                 messages = ROOT / "browser" / "shell" / "_locales" / locale / "messages.json"
                 words = json.loads(messages.read_text(encoding="utf-8"))
-                for code in ("staging-refused", "staging-unproven", "profile-folder-refused"):
+                for code in ("staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside"):
                     self.assertIn(f"err_{code.replace('-', '_')}", words)
 
     def test_the_reading_of_settled_decides_the_refusal_not_a_second_look(self):
@@ -906,6 +914,19 @@ class ChooserLaunchTest(unittest.TestCase):
         self.assertEqual((case["answer"], case["dialogs"][-1], case["holds"]), (False, said, 1), case)
         self.assertEqual(case["described"][-1]["description"], "nulavio-chooser-locked-again", case)
 
+    def test_at_start_up_a_hold_refused_for_a_mount_inside_the_staged_folder_gets_the_notice_that_names_it(self):
+        """#1532: the hold before the engine starts (#1108) settles the profile too, and meets a file system mounted at
+        a folder inside the staged folder there when it came after the chooser's look. Its "storage-failed" was said as
+        an unexpected error; the helper says the entry and what it is beside it now, NulavioVault's helper says it as
+        "staging-mounted-inside", and the chooser shows the notice that names the staged folder and says to move
+        nothing, as for the same refusal met by its `status` (#1493). Nothing is started."""
+        case = self.cases["startup_unlocked_mounted_inside"]
+        headline = "nulavio-chooser-staging-mounted-inside-headline"
+        self.assertEqual((case["answer"], case["holds"]), (False, 1), case)
+        self.assertEqual(case["dialogs"], [{"headline": headline, "password": False}], case)
+        args = [f["args"] for f in case["formatted"] if f["id"] == "nulavio-chooser-staging-mounted-inside"]
+        self.assertEqual(args, [{"entry": "/profiles/other.plaintext-migrating", "folder": "/profiles/other"}], case)
+
     def test_the_mount_table_is_read_with_a_bound_and_one_past_it_is_not_taken_as_read(self):
         """#1080: /proc's files stat as empty, and without maxBytes the engine reads no more than that, so the chooser
         never saw a volume mounted and took every unlocked profile for a locked one (the driver reads as the engine does
@@ -938,12 +959,54 @@ class ChooserLaunchTest(unittest.TestCase):
                 self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
                 self.assertEqual(case["reads"], 1, case)  # the files are read once: the card is from one look
 
-    def test_two_volumes_at_the_folder_read_as_open_as_the_launcher_has_it(self):
-        """#1096 review, round 3: one gocryptfs volume over another at P is open for the launcher's mount_kinds, so for
-        `status` and `nulavio run`; the chooser reads it so too, when the one on top is the profile's own (#1455). Only
-        the undo of an interrupted protection asks for one volume alone, and the helper enforces that itself."""
-        case = self.cases["unlocked_two_volumes"]
-        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+    def test_the_launcher_s_rule_for_the_volume_seen_at_the_folder_is_the_chooser_s(self):
+        """#1495, after #992: the launcher takes a volume at P for the open profile only when it is the mount a handle on
+        P reaches (its mnt_id in /proc/self/fdinfo), serves the whole volume (mount root "/") and has no other row of
+        the whole volume under it at P; `status` reads anything else as covered or another file system there, and
+        `nulavio run`, the Bridge and an unlock refuse it. The chooser read the table's last uncovered row at P alone,
+        so a bind mount of one of the volume's folders (alone or over the volume), the whole volume bind-mounted over
+        itself (#1096 review, round 3, had it open, as the launcher did then) and a volume hidden by a file system
+        mounted over the parent folder read as open, and without the Vault's tools (whose hold refuses them) the
+        profile was started on them. Now each is not started and not handed to the helper, as
+        another file system at P, and its card shows a protected profile without a lock. So is a handle that reached a
+        row covered since, one whose mount cannot be read, and one that cannot be taken."""
+        unread = [{"headline": "nulavio-chooser-unread-headline", "password": False}]
+        for name in (
+            "unlocked_folder_bind",
+            "unlocked_folder_bind_over_volume",
+            "unlocked_volume_over_itself",
+            "unlocked_hidden_above",
+            "unlocked_reached_covered",
+            "unlocked_reach_unread",
+            "unlocked_no_handle",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, [], unread), case)
+                self.assertEqual(case["logged"], ["Nulavio chooser: lock state Error: its folder could not be checked"], case)
+                self.assertEqual(case["leaked"], 0, case)
+        case = self.cases["cards_volume_over_itself"]
+        self.assertEqual(case["states"], {"other": {"protected": True, "locked": None, "label": None}}, case)
+        self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
+        # The volume alone at P, the one reached: open. The handle is taken on P (its links followed, as the table names
+        # it) with O_PATH | O_CLOEXEC before the table is read, as the launcher's _look_at_mountpoint() takes it: a mount
+        # made after the handle was taken is in the table and is not what it reached. It is let go only once the table is
+        # read (the launcher lets its own go before), so the id it reached cannot be freed and reused meanwhile.
+        case = self.cases["unlocked"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"], case["logged"]), (True, [], [], []), case)
+        self.assertEqual(case["handles"], [{"path": "/profiles/other", "flags": 0o12000000, "mode": 0}], case)
+        self.assertEqual(case["events"], ["open", "fdinfo", "table", "close"], case)
+        self.assertEqual(case["leaked"], 0, case)
+        case = self.cases["unlocked_linked_parent_resolved"]
+        self.assertEqual(case["handles"][0]["path"], "/data/profiles/other", case)
+        # Two peers of the volume at P (a folder above P bind-mounted over itself on a shared mount tree): neither is
+        # under the other, and the one a lookup of P reaches is open, though it is not the table's last row.
+        case = self.cases["unlocked_volume_peers"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"], case["logged"]), (True, [], [], []), case)
+        for name, case in self.cases.items():
+            if "leaked" in case:
+                with self.subTest(name):
+                    self.assertEqual(case["leaked"], 0, case)  # every handle on P is let go
 
     def test_another_encrypted_folder_s_volume_at_the_folder_is_never_taken_for_the_open_profile(self):
         """#1455: the chooser took any gocryptfs volume alone at P for the profile's open volume, by the mount table's
@@ -974,6 +1037,34 @@ class ChooserLaunchTest(unittest.TestCase):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["answer"], case["helper"], case["dialogs"], case["logged"]), (True, [], [], []), case)
+
+    def test_the_chooser_reads_every_shared_mount_layout_as_the_launcher_does(self):
+        """#1513: the chooser's mounted() is a port of the launcher's #992 rule (#1495), and each side had fixtures of
+        its own, so a change to one could pass its own tests while the other kept the old reading. Every layout of
+        tests/lib/mount_layouts.json, which test_vault_storage.py checks own_volume_refusal() against too, is read here
+        as the cards read it for a profile whose files read as unlocked: open is unlocked, "not open" locked, and
+        refused (mounted() threw) a protected profile without a lock."""
+        layouts = json.loads(MOUNT_LAYOUTS.read_text(encoding="utf-8"))["layouts"]
+        self.assertGreater(len(layouts), 0)
+        self.assertEqual(sorted(self.cases["layouts"]), sorted(layout["name"] for layout in layouts))  # none dropped
+        cards = {
+            "open": {"protected": True, "locked": False, "label": None},
+            "not open": {"protected": True, "locked": True, "label": "nulavio-chooser-locked"},
+            "refused": {"protected": True, "locked": None, "label": None},
+        }
+        for layout in layouts:
+            verdict = layout.get("differs", {}).get("chooser", layout["verdict"])
+            with self.subTest(layout["name"], verdict=verdict):
+                self.assertIn(verdict, cards)
+                case = self.cases["layouts"][layout["name"]]
+                self.assertEqual(case["states"], {"other": cards[verdict]}, case)
+                self.assertEqual(case["reads"], 1, case)
+                self.assertEqual(case["leaked"], 0, case)
+                if verdict == "refused":
+                    self.assertIsNotNone(case["reason"], case)  # mounted() itself refused it
+                    self.assertEqual(case["logged"], ["Nulavio chooser: lock state Error: its folder could not be checked"], case)
+                else:
+                    self.assertEqual((case["reason"], case["logged"]), (None, []), case)
 
     def test_a_folder_whose_name_has_a_space_is_found_and_settled_where_it_is(self):
         """#1096 review, round 3: the mount table escapes a space in a mount point (\\040); the driver wrote it raw, and
@@ -1258,6 +1349,19 @@ class ChooserLaunchTest(unittest.TestCase):
         written = "/home/me/data\\u202eatad/other"
         self.assertEqual(args, [{"entry": f"{written}.plaintext-migrating", "folder": written}], case)
 
+    def test_a_folder_with_a_file_system_mounted_inside_it_gets_the_notice_that_names_it(self):
+        """#1493: the helper refuses a staged folder with a file system mounted at a folder inside it as
+        "storage-failed" (#991), which the chooser said as "migrating" (try again in a moment), naming neither that
+        folder nor what to do; NulavioVault's helper says it as "staging-mounted-inside" now, from what the helper says
+        beside it. Its notice names the entry, and nothing is unlocked or started. Any other "storage-failed" there
+        stays "migrating" (staged_plain_refused)."""
+        case = self.cases["staged_folder_mounted_inside"]
+        self.assertEqual((case["answer"], case["helper"], case["reads"], case["staged"]), (False, ["status"], 0, True), case)
+        headline = "nulavio-chooser-staging-mounted-inside-headline"
+        self.assertEqual(case["dialogs"], [{"headline": headline, "password": False}], case)
+        args = [f["args"] for f in case["formatted"] if f["id"] == "nulavio-chooser-staging-mounted-inside"]
+        self.assertEqual(args, [{"entry": "/profiles/other.plaintext-migrating", "folder": "/profiles/other"}], case)
+
     def test_a_staging_refusal_met_by_the_locked_profile_s_status_gets_its_notice(self):
         """#1132: an entry at the staging path that came after the chooser's own look (a restore writing it meanwhile)
         is refused by the helper's `status` for the locked profile. That handler said "unexpected"; it shows the notice
@@ -1266,6 +1370,7 @@ class ChooserLaunchTest(unittest.TestCase):
             "locked_staging_refused": "staging-refused",
             "locked_staging_unproven": "staging-unproven",
             "locked_profile_folder_refused": "profile-folder-refused",
+            "locked_staging_mounted_inside": "staging-mounted-inside",
         }
         for name, kind in kinds.items():
             with self.subTest(name):
@@ -1284,6 +1389,7 @@ class ChooserLaunchTest(unittest.TestCase):
             "unlock_staging_refused": "staging-refused",
             "unlock_staging_unproven": "staging-unproven",
             "unlock_profile_folder_refused": "profile-folder-refused",
+            "unlock_staging_mounted_inside": "staging-mounted-inside",
         }
         for name, kind in kinds.items():
             with self.subTest(name):
@@ -1471,6 +1577,7 @@ class ChooserLaunchTest(unittest.TestCase):
             "staging-refused-headline": "staging-refused",
             "staging-unproven-headline": "staging-unproven",
             "profile-folder-refused-headline": "profile-folder-refused",
+            "staging-mounted-inside-headline": "staging-mounted-inside",  # a mount inside the staged folder (#1493)
             "other-mount-headline": "other-mount",
             "busy-headline": "busy",  # the hold refused while another change holds the profile (#1108)
             "helper-failed-headline": "helper-failed",  # the tools did not answer the hold (#1464)

@@ -20,6 +20,9 @@ import java.util.TreeMap;
  *   PhoneCli pair  STATE QR-JSON          (prints {"port"}, then {"sas"}; reads yes/no; prints the result)
  *   PhoneCli unlock STATE QR-JSON ANSWER  (APPROVE, DECLINE...; prints {"port"}, then the result)
  * </pre>
+ *
+ * After a confirmation or an approval the result is {"result":"paired"} or {"result":"unlocked"}, printed only once
+ * the desktop's sealed last line opened (#649), and {"rejected":CODE} otherwise; after a "no" it is the line itself.
  */
 public final class PhoneCli {
     private PhoneCli() {}
@@ -77,13 +80,25 @@ public final class PhoneCli {
                     Map<String, Object> answer = match ? phone.confirm(secrets) : of("t", "cancel");
                     answer.put("t", match ? "confirm" : "cancel");
                     channel.send(answer);
-                    say(of("result", channel.recv(60_000)));
+                    Map<String, Object> end = channel.recv(60_000);
+                    if (match) {
+                        phone.onPaired(end); // records the desktop, or throws
+                        say(of("result", "paired"));
+                    } else {
+                        say(of("result", end));
+                    }
                 } else {
                     request = phone.answer(qr, Phone.Answer.valueOf(args[3]), secrets);
                     Map<String, Object> response = new TreeMap<>(request);
                     response.put("t", "response");
                     channel.send(response);
-                    say(of("result", channel.recv(60_000)));
+                    Map<String, Object> end = channel.recv(60_000);
+                    if (Phone.Answer.valueOf(args[3]) == Phone.Answer.APPROVE) {
+                        phone.onUnlocked(end); // returns only for this request's sealed "ok"
+                        say(of("result", "unlocked"));
+                    } else {
+                        say(of("result", end));
+                    }
                 }
             } catch (PhoneRejected e) {
                 say(of("rejected", e.code));

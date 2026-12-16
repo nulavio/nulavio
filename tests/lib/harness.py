@@ -1573,6 +1573,13 @@ PRIVATE_WINDOW_READY = (
     " && gBrowser.selectedBrowser.currentURI?.spec === 'about:privatebrowsing'"
     " && !gBrowser.selectedBrowser.webProgress.isLoadingDocument;"
 )
+# Gecko 162 moved the site panel's allow list from EXTRA_JS_MODULES to MOZ_SRC_FILES.
+# Pick the installed engine's path so the same tests can run on either side of the update.
+CONTENT_BLOCKING_ALLOW_LIST = (
+    "ChromeUtils.importESModule(parseInt(Services.appinfo.version, 10) >= 162"
+    ' ? "moz-src:///toolkit/components/antitracking/ContentBlockingAllowList.sys.mjs"'
+    ' : "resource://gre/modules/ContentBlockingAllowList.sys.mjs").ContentBlockingAllowList'
+)
 WINDOW_IS_PRIVATE = (
     "return ChromeUtils.importESModule('resource://gre/modules/PrivateBrowsingUtils.sys.mjs')"
     ".PrivateBrowsingUtils.isWindowPrivate(window);"

@@ -168,7 +168,9 @@ def _serve(session: Session, path: Path) -> socket.socket:
                 conn.settimeout(5)
                 try:
                     raw = conn.recv(CONTROL_LIMIT)
-                    reply = session.handle(json.loads(raw)) if raw else {"error": "bad-request"}
+                    # Only UTF-8, as unseal_json and link.Channel.recv (#1498): given bytes, json.loads would also
+                    # take a byte order mark, UTF-16 or UTF-32. A decode error is a ValueError (#1507).
+                    reply = session.handle(json.loads(raw.decode("utf-8"))) if raw else {"error": "bad-request"}
                 except (OSError, ValueError, TypeError, AttributeError):
                     reply = {"error": "bad-request"}
                 try:
@@ -197,7 +199,7 @@ def control(session_id: str, request: dict, timeout: float = 5.0) -> dict:
     except OSError:
         return {"session": session_id, "state": "gone"}
     try:
-        return json.loads(data)
+        return json.loads(data.decode("utf-8"))  # only UTF-8, as the request above (#1507)
     except ValueError:
         return {"error": "failed"}
 
@@ -345,6 +347,25 @@ def _send_quietly(channel: link.Channel | None, message: dict) -> None:
             pass
 
 
+def _watch(prof: profile.Profile, found_open: bool, channel: link.Channel) -> None:
+    """Start the auto-lock watcher of a profile a phone unlock mounted, before the phone is told it is unlocked (#1497).
+
+    When it cannot be started, no watcher would lock the profile again: fail closed, as the helper's unlock does
+    (audit V7), when this unlock mounted the volume. One that found it open leaves it to the watcher of the unlock
+    that opened it, and fails (#793, #802). Either way the phone is told the unlock failed, before the lock, which
+    can wait for the profile's engine; the error is raised on, for main() to report.
+    """
+    from .cli import spawn_autolock
+
+    try:
+        spawn_autolock(prof)
+    except OSError:
+        _send_quietly(channel, {"t": "error", "code": "failed"})  # the code main() reports for the session
+        if not found_open:
+            profiles.lock(prof)
+        raise
+
+
 def _answer(channel: link.Channel, session: Session, deadline: float) -> dict:
     """The phone's next message; ends early when the user answers "no" or cancels on the desktop."""
     while True:
@@ -403,7 +424,7 @@ def pair(session: Session, request: dict, emit, resolver: link.Resolver = link.a
             add_phone(vault, phone)
             vault.save()
             unrecorded = _record(record)  # saved: the phone is paired, recorded or not
-        _send_quietly(channel, {"t": "paired"})
+        _send_quietly(channel, pairing.paired_message())  # sealed: the phone records the pairing only then (#649)
         session.set("paired", phone_name=phone.name, warning="not-recorded" if unrecorded else None)
         log_event("vault.phone.paired", profile=prof.name)
     except (VaultError, link.LinkError) as exc:
@@ -492,7 +513,12 @@ def unlock(session: Session, request: dict, emit, resolver: link.Resolver = link
                         outcome = "cancelled"
                         _send_quietly(channel, {"t": "error", "code": "cancelled"})
                     else:
-                        _send_quietly(channel, {"t": "ok"})
+                        vault.lock()  # the volume stays mounted; the key is not needed in this process any more
+                        if request.get("autolock", True):
+                            _watch(prof, found_open, channel)
+                        # Sealed under this request's key: the phone says "unlocked" only for this line (#649), sent
+                        # only once the watcher that locks the profile again has been started (#1497).
+                        _send_quietly(channel, coordinator.phone.unlocked_message(req_id))
                 elif state in (State.WAITING_FOR_PHONE, State.WAITING_FOR_BIOMETRIC):
                     _send_quietly(channel, {"t": "error", "code": "bad-signature"})  # not the paired phone: keep waiting
                     session.set("waiting-for-phone")
@@ -509,6 +535,8 @@ def unlock(session: Session, request: dict, emit, resolver: link.Resolver = link
     except Exception:
         vault.lock()
         raise
+    finally:
+        coordinator.phone.forget_status()  # a last line that was not sent: its key goes too
     if outcome == "cancelled" and coordinator.state is State.UNLOCKED:  # approved, then cancelled before the mount
         session.set("cancelled")
         vault.lock()
@@ -518,19 +546,7 @@ def unlock(session: Session, request: dict, emit, resolver: link.Resolver = link
         vault.lock()
         return
     if coordinator.state is State.UNLOCKED:
-        vault.lock()  # the volume stays mounted; the key is not needed in this process any more
-        if request.get("autolock", True):
-            from .cli import spawn_autolock
-
-            try:
-                spawn_autolock(prof)
-            except OSError:
-                # No watcher would lock it again: fail closed, as the helper's unlock does (audit V7), when this
-                # unlock mounted the volume. One that found it open leaves it to the watcher of the unlock that
-                # opened it, and fails (#793, #802).
-                if not found_open:
-                    profiles.lock(prof)
-                raise
+        vault.lock()  # wiped after the mount already; a no-op then
         session.set("unlocked", recovery_code=vault.settled, settle_warning=vault.settle_warning)
         log_event("vault.unlock", profile=prof.name, method="phone")
     else:
@@ -574,8 +590,13 @@ def main() -> int:
     try:
         (pair if session.kind == "pair" else unlock)(session, request, emit)
     except (VaultError, OSError) as exc:
+        from .cli import mounted_inside
+
         session.set("failed", error=getattr(exc, "code", "failed"))
-        emit({"error": getattr(exc, "code", "failed")})
+        # A file system mounted inside the staged folder, met as the profile is settled (profiles.container): the entry
+        # and what it is beside "storage-failed", as the helper's own answers say it (#991, #1493, #1544 review), which
+        # the helper passes on (spawn_phone_session). Any other refusal stays the code alone.
+        emit({"error": getattr(exc, "code", "failed"), **mounted_inside(exc)})
     finally:
         request.pop("current", None)
         request.pop("password", None)

@@ -62,8 +62,10 @@ const REFUSED_BAR = "nulavio-launch-refused";
 const REFUSAL_WAIT_MS = 5000;
 // The Vault helper's refusals of what is at `P.plaintext-migrating` for what it is (the launcher's vault.cli
 // STAGING_CODES): each has words of its own (err_*, the chooser's notices) that say what to do, which no wait helps.
-// Passed on as they are by #settled (#1186); any other code of the helper's there is "migrating".
-const STAGING_REFUSALS = new Set(["staging-refused", "staging-unproven", "profile-folder-refused"]);
+// Passed on as they are by #settled (#1186); any other code of the helper's there is "migrating". With them, a folder
+// there with a file system mounted inside it, the helper's "storage-failed" that NulavioVault's helper says as
+// "staging-mounted-inside" (#991, #1493): "migrating" asked the person to wait for something no wait fixes.
+const STAGING_REFUSALS = new Set(["staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside"]);
 // The engine's flag that brings a running profile's window forward (SelectableProfileService's COMMAND_LINE_ACTIVATE):
 // what its launchInstance sends a running instance when there are no addresses, and starts the engine with otherwise.
 // The Shell sends it itself for a profile's window (#1334), so an engine update checks that launchInstance still does
@@ -986,6 +988,9 @@ class NulavioProfilesClass {
     if (done === "profile-folder-refused") {
       fail("profile-folder-refused"); // the profile's own folder is a file, a link or another user's (#1192)
     }
+    if (done === "staging-mounted-inside") {
+      fail("staging-mounted-inside"); // a file system mounted inside the staged folder: nothing to move (#991, #1493)
+    }
     fail("migrating"); // a protection it cannot settle now (#1033), or a lock that names a live process (#1043)
   }
 
@@ -1321,7 +1326,7 @@ class NulavioProfilesClass {
       // service, or to a new one started on the profile's folder with an argument list, no shell.
       // "explicit": the band of the other profile does not credit the tab to a rule there (#785 review).
       // Its window alone (the menus' Profiles lists, the profile panel's "Open"): the engine's activation flag, which
-      // its launchInstance (Firefox 161.0.1) sends a running instance when there are no addresses, and otherwise
+      // its launchInstance (Firefox 162.0) sends a running instance when there are no addresses, and otherwise
       // starts the engine with, after "--profile <path>". Through sendOrStart, which knows which of the two it did
       // (#1334): only a start is held as a start in flight, so a window brought forward holds nothing, and a profile
       // closed after that starts again at its next launch. While a start of the profile is in flight it waits for that

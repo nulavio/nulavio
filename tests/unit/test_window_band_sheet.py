@@ -73,24 +73,76 @@ class DescenderTest(unittest.TestCase):
 
 
 class PrivateWindowMenuTest(unittest.TestCase):
-    """#138: the assistant's page-menu item is hidden in a private window by the window's own sheet."""
+    """#138: the assistant and profile menu items are hidden in a private window by the window's own sheet."""
 
     BACKGROUND = (ROOT / "browser" / "shell" / "background.js").read_text(encoding="utf-8")
     MANIFEST = (ROOT / "browser" / "shell" / "manifest.json").read_text(encoding="utf-8")
 
     def test_the_rule_names_the_engines_id_for_the_item(self):
-        ask = re.search(r'const ASK_MENU = "([^"]+)";', self.BACKGROUND).group(1)
         shell_id = re.search(r'"id":\s*"([^"]+)"', self.MANIFEST).group(1)
         widget = re.sub(r"[^a-z0-9_-]", "_", shell_id.lower())  # ExtensionCommon.makeWidgetId
         code = re.sub(r"/\*.*?\*/", "", SHEET, flags=re.S)
-        rule = re.search(r":root\[privatebrowsingmode\] #contentAreaContextMenu #(\S+) \{\s*display: none;\s*\}", code)
-        self.assertIsNotNone(rule, "no private-window rule for the item")
-        self.assertEqual(rule.group(1), f"{widget}-menuitem-_{ask}")
+        for key in ("ASK_MENU", "LINK_MENU"):
+            with self.subTest(key=key):
+                menu = re.search(rf'const {key} = "([^"]+)";', self.BACKGROUND).group(1)
+                selector = f":root[privatebrowsingmode] #contentAreaContextMenu #{widget}-menuitem-_{menu}"
+                self.assertRegex(code, re.escape(selector) + r" \{\s*display: none;\s*\}")
 
-    def test_the_background_never_changes_the_items_visibility(self):
-        # menus.update() changes an item in every window, and only after the menu is shown.
+    def test_the_shells_submenu_is_hidden_when_it_holds_only_these_items(self):
+        # #1487 review: a link inside a selection gives both items, and the engine puts them in a submenu named
+        # after the Shell (ext-type="top-level-menu"), which the item rules alone left on screen, empty.
+        shell_id = re.search(r'"id":\s*"([^"]+)"', self.MANIFEST).group(1)
+        widget = re.sub(r"[^a-z0-9_-]", "_", shell_id.lower())
+        code = re.sub(r"/\*.*?\*/", "", SHEET, flags=re.S)
+        menus = [re.search(rf'const {key} = "([^"]+)";', self.BACKGROUND).group(1) for key in ("ASK_MENU", "LINK_MENU")]
+        items = ", ".join(f"#{widget}-menuitem-_{menu}" for menu in menus)
+        selector = (
+            f':root[privatebrowsingmode] #contentAreaContextMenu > menu[ext-type="top-level-menu"][id^="{widget}-menuitem-"]'
+            f":not(:has(> menupopup > :not({items})))"
+        )
+        self.assertRegex(code, re.escape(selector) + r" \{\s*display: none;\s*\}")
+
+    def test_only_a_private_windows_menu_hides_the_link_item_and_only_while_it_is_open(self):
+        # menus.update() changes an item in every window: the link item is hidden for a private window's menu (so the
+        # engine builds it without the item, its submenu or its separator) and shown again as that menu closes, before
+        # another window's menu is built (#1488). The assistant's item is never changed (#138).
         self.assertNotRegex(self.BACKGROUND, r"menus\.update\(ASK_MENU")
+        self.assertEqual(len(re.findall(r"menus\.update\(LINK_MENU", self.BACKGROUND)), 2)
+        shown = re.search(r"menus\.onShown\.addListener\(async \(info, tab\) => \{(.*?)\n  \}\);", self.BACKGROUND, re.S)
+        self.assertIsNotNone(shown)
+        self.assertIn('if (!tab?.incognito || !info.contexts.includes("link")) {', shown.group(1))
+        self.assertIn("menus.update(LINK_MENU, { visible: false })", shown.group(1))
+        self.assertIn("browser.menus.refresh();", shown.group(1))
+        hidden = re.search(r"menus\.onHidden\.addListener\(\(\) => \{(.*?)\n  \}\);", self.BACKGROUND, re.S)
+        self.assertIsNotNone(hidden)
+        self.assertIn("menus.update(LINK_MENU, { visible: true })", hidden.group(1))
+        self.assertIn("if (!id.startsWith(`${LINK_MENU}:`) || tab?.incognito)", self.BACKGROUND)
         self.assertRegex(self.BACKGROUND, r"info\.menuItemId === ASK_MENU && tab && !tab\.incognito")
+
+
+class ImmersiveSidebar1489Test(unittest.TestCase):
+    """#1489: Immersive pauses expand-on-hover without writing prefs, yields the tab list when a same-side
+    panel opens, and docks the list beside the panel when pinned."""
+
+    def test_yield_and_pinned_dock_rules_preserve_opposite_panel_and_tokens(self):
+        code = re.sub(r"/\*.*?\*/", "", SHEET, flags=re.S)
+        self.assertIn("&:not([nulavio-immersive-tabs-yield]) #sidebar-container:is(:hover, :focus-within)", code)
+        self.assertRegex(
+            code,
+            r"&\[nulavio-immersive-tabs-yield\] #sidebar-container \{\s*"
+            r"--nulavio-list-slide: translate var\(--nv-motion-duration-fast\) var\(--nv-motion-easing-exit\);",
+        )
+        self.assertIn(
+            '&:not([nulavio-panel-opposite]):has(#nulavio-band .nv-band-pin[aria-pressed="true"]) '
+            "#browser:has(> #sidebar-box[sidebar-panel-open])",
+            code,
+        )
+
+    def test_launcher_sync_never_writes_sidebar_prefs_and_cleans_up(self):
+        self.assertNotRegex(WINDOW, r"Services\.prefs\.(set|clear)\w*\(\s*PREF_SIDEBAR_")
+        self.assertIn("sidebar.toggleExpandOnHover(false);", WINDOW)
+        self.assertIn("sidebar.toggleExpandOnHover(true);", WINDOW)
+        self.assertIn('"nulavio-immersive-tabs-yield"', WINDOW)
 
 
 if __name__ == "__main__":

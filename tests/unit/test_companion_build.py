@@ -116,6 +116,28 @@ class CompanionBuildTest(unittest.TestCase):
             self.assertEqual(len(texts), 1, values)
             self.assertTrue(texts[0] and texts[0].strip(), values)
 
+    def test_success_is_shown_only_after_the_sealed_last_line(self):
+        # #649: the app said "paired" (and saved the computer) or "unlocked" on a bare last line. android/nv1's
+        # onPaired and onUnlocked check the sealed line (PhoneTest); here, the app shows each success right after
+        # its check, in the same block, and never reads the line's kind itself.
+        activity = (APP / "src" / "main" / "java" / "net" / "nulavio" / "companion" / "MainActivity.java").read_text()
+        self.assertNotRegex(activity, r'"(paired|ok)"\.equals\(')
+        for check, saved, success in (("phone.onPaired(end);", "box.saveState(phone.toState());", "R.string.paired,"),
+                                      ("phone.onUnlocked(end);", None, "R.string.unlocked,")):  # fmt: skip
+            self.assertEqual(activity.count(check), 1, check)
+            self.assertEqual(activity.count(success), 1, success)
+            between = activity[activity.index(check) : activity.index(success)]
+            self.assertIn("return;", between, check)  # a line that does not open ends the block before the success
+            self.assertNotIn("catch (Exception", between, check)
+            if saved:
+                self.assertIn(saved, between)  # the computer is saved only after its sealed "paired"
+        for values in ("values", "values-pt-rBR"):
+            strings = ET.parse(APP / "src" / "main" / "res" / values / "strings.xml").getroot()
+            for name in ("error_pairing_unconfirmed", "error_unlock_unconfirmed"):
+                texts = [e.text for e in strings.iter("string") if e.get("name") == name]
+                self.assertEqual(len(texts), 1, (values, name))
+                self.assertIn("%1$s", texts[0], (values, name))
+
 
 if __name__ == "__main__":
     unittest.main()

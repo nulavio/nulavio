@@ -27,6 +27,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
+from staged_mount import StagedMount
 from vault_interrupt import INTERRUPTED_MIGRATION
 
 from nulavio_launcher import profile
@@ -254,12 +255,10 @@ class ProfileChooserTest(unittest.TestCase):
         self.stop_instance(path)
         self.assert_locks_again(path)
 
-    def test_01b_an_unlocked_profile_reads_as_unlocked_and_starts_without_its_secret(self):
-        """#1080. The chooser read the mount table with IOUtils.readUTF8, which reads as many bytes as the file's size,
-        and /proc's files have none: no volume was ever seen at a profile's folder. An unlocked protected profile then
-        read as locked, its card said so, and choosing it did not start it."""
-        profile_id = self.create_protected("Aberto")
-        path = self.profile_path(profile_id)
+    def starts_unlocked(self, profile_id: int, path: Path) -> None:
+        """Unlocks the protected profile at `path` as the Vault's unlock page does, without its watcher, then chooses it in
+        the chooser: its card has no lock, and it starts as it is, with no unlock step and no notice (test_01b,
+        test_01c)."""
         helper = "const { helper } = ChromeUtils.importESModule(args[0] + '/NulavioVault.sys.mjs');"
 
         def lock() -> None:
@@ -272,7 +271,7 @@ class ProfileChooserTest(unittest.TestCase):
 
         self.addCleanup(lock)
         self.addCleanup(stop)  # run first (last in, first out): never locked under its engine
-        # Unlocked as the Vault's unlock page does it, without its watcher: nothing locks it again during the test.
+        # Without its watcher: nothing locks it again during the test.
         unlocked = self.call(
             helper + "return helper({op: 'unlock', path: args[1], method: 'password', secret: args[2], autolock: false});",
             SHELL,
@@ -291,13 +290,62 @@ class ProfileChooserTest(unittest.TestCase):
             "dialog": (self.dialog() or {}).get("headline"),
             "started": bool(self.instances(path)),
         }
-        # Its card has no lock, and chosen it starts as it is: no unlock step, no notice.
+        # Its card has no lock, and chosen it starts as it is: no unlock step, no notice. A profile whose folder could
+        # not be checked has no lock on its card either (lockStates), but choosing it shows a notice and starts nothing.
+        # Reading a mismatch (#1514 review): "lock", "described as locked" or "dialog" off is the chooser's own check
+        # (chooser.mjs, lockState and mounted). A lock on its card: no row of the mount table matched the folder's path,
+        # so it read as locked; the dialog is then the "unread" notice when the Vault's tools see it unlocked, the unlock
+        # step when they do not either. No lock and the "unread" headline: the check threw (the handle, its mount in
+        # /proc/self/fdinfo or the mount table). Those three as expected and only "started" false: the chooser handed the
+        # launch over (its own hold is skipped outside the start-up chooser), so the Shell's launch check, its hold
+        # before the start (NulavioProfiles' #launchChecked, holdForStart, sendOrStart) or the engine's start refused or
+        # failed; the Shell says why in a bar of a browser window, not in the chooser's dialog.
         self.assertEqual(seen, {"lock": None, "described as locked": False, "dialog": None, "started": True})
         self.assertTrue(harness.wait_until(lambda: self.call("return !W();"), timeout=10), "the chooser stayed open")
         self.assertTrue(
             harness.wait_until(lambda: (path / "lock").is_symlink(), timeout=60), "the engine did not take the profile"
         )
         self.stop_instance(path)
+
+    def test_01b_an_unlocked_profile_reads_as_unlocked_and_starts_without_its_secret(self):
+        """#1080. The chooser read the mount table with IOUtils.readUTF8, which reads as many bytes as the file's size,
+        and /proc's files have none: no volume was ever seen at a profile's folder. An unlocked protected profile then
+        read as locked, its card said so, and choosing it did not start it."""
+        profile_id = self.create_protected("Aberto")
+        self.starts_unlocked(profile_id, self.profile_path(profile_id))
+
+    def test_01c_a_profile_whose_folder_has_non_ascii_characters_starts_the_same(self):
+        """#1514. Since #1495 the chooser takes a handle on the profile's folder with open(2) through js-ctypes, the path
+        passed as a JS string for a `char*` (Firefox 162's CTypes.cpp writes it as UTF-8 and refuses a lone surrogate),
+        and compares it byte for byte with the mount table's. A folder named by the engine has only its salt and the
+        localized default name, so this one is made by the test with non-ASCII characters in its name and handed to the
+        profile service as an existing folder, as the engine's own ``createNewProfile`` takes one."""
+        folder = "perfil-joão-ç"
+        profile_id = self.call(
+            "const { helper } = ChromeUtils.importESModule(args[0] + '/NulavioVault.sys.mjs');"
+            # As NulavioProfiles.create: the group's store set up through the Shell first, whatever ran before.
+            "await P.ensureStore();"
+            "const dir = Services.dirsvc.get('DefProfRt', Ci.nsIFile); dir.append(args[1]);"
+            "await IOUtils.makeDirectory(dir.path, {permissions: 0o700, ignoreExisting: false});"
+            "const profile = await SPS.createNewProfile(false, dir, 'nulavio-shell');"
+            "await SPS.createProfileInitialFiles(dir, 'nulavio-shell');"
+            "await profile.setNameAsync(args[2]);"
+            # As NulavioVault.createProtected: a profile left without its protection is removed, not kept.
+            "try { await helper({op: 'encrypt', path: profile.path, password: args[3], keyring: false}); }"
+            "catch (e) { await P.remove(profile.id, {lastUnprotected: true}).catch(console.error); throw e; }"
+            "return profile.id;",
+            SHELL,
+            folder,
+            "João",
+            PASSWORD,
+        )
+        path = self.profile_path(profile_id)
+        # The path the chooser gets is the one made here, its non-ASCII characters and all, and it is protected.
+        self.assertEqual(path.name, folder)
+        self.assertFalse(str(path).isascii(), path)
+        self.assertTrue(storage.Container(path).vault_path.is_file())
+        self.assertFalse(storage.Container(path).mounted())
+        self.starts_unlocked(profile_id, path)
 
     def test_02_going_back_starts_nothing_and_the_recovery_code_is_offered(self):
         profile_id = self.create_protected("Trabalho")
@@ -884,6 +932,70 @@ class ProfileChooserTest(unittest.TestCase):
         os.symlink(target, new)
         os.utime(new, (made, made), follow_symlinks=False)
         return new
+
+    def test_02j_a_staged_folder_with_a_file_system_mounted_inside_it_is_named_and_kept(self):
+        """#1493. A folder at `P.plaintext-migrating` with a file system mounted at a folder inside it is refused by the
+        helper's `status` as "storage-failed" (#991), which the chooser said as any "storage-failed": "migrating", try
+        again in a moment, naming neither the folder nor what to do. It says "staging-mounted-inside" now: the staged
+        folder named, move nothing, the mount included. The protection is stopped as test_02f stops it (no key file
+        yet), and the file system is another container's gocryptfs volume mounted by this user at a folder inside the
+        staged one, as tests/unit/test_vault_storage.py's mount_other() mounts one (TB6)."""
+        profile_id = self.call("return P.create({name: 'Montado'});")
+        path = self.profile_path(profile_id)
+        staged = StagedMount(self, path, tmp=self.session.tmp, password=PASSWORD, engines=lambda: self.instances(path), tag="02j")
+        staging, box = staged.staging, staged.box
+        staged.interrupt()
+        staged.mount()
+
+        self.open_chooser()
+        try:
+            # The card's click goes to the chooser's launchProfile (its LaunchProfile event), which does not hand back
+            # what it decided: the launch it starts is kept on the window, to be awaited once the notice is closed.
+            self.call(
+                "const s = S(); const launch = s.launchProfile;"
+                "s.launchProfile = (...a) => (W().nulavioLaunch = launch.apply(s, a));"
+                "card(args[0]).click(); return true;",
+                profile_id,
+            )
+            self.assertTrue(harness.wait_until(lambda: (self.dialog() or {}).get("open"), timeout=30), "nothing was said")
+            notice = self.dialog()
+            said = self.call(
+                "return new Localization(['nulavio/chooser.ftl'])"
+                ".formatValue('nulavio-chooser-staging-mounted-inside', {entry: args[0], folder: args[1]});",
+                str(staging),
+                str(path),
+            )
+            self.assertIn(str(staging), said)
+            self.assertNotEqual(said, self.word("migrating"))
+            expected = (self.word("staging-mounted-inside-headline"), said)
+            self.assertEqual((notice["headline"], notice["status"]), expected, notice)
+            self.assertEqual(notice["described"], said)  # #1146: the folder is read on entry
+            self.assertFalse(notice["password"] or notice["recovery"])
+            self.shoot("10-staging-mounted-inside")
+            self.call("D().getElementById('nulavio-unlock-cancel').click(); return true;")
+            self.assertTrue(harness.wait_until(lambda: self.dialog() is None, timeout=5))
+            # The launch is over: a launch that went on starts the engine (synchronously) and then closes the chooser.
+            ended = (
+                "const w = W(); if (!w) return 'closed'; if (!w.nulavioLaunch) return 'not asked';"
+                "await w.nulavioLaunch; return w.closed ? 'closed' : 'kept';"
+            )
+            self.assertEqual(self.call(ended), "kept", "the launch went on")
+            self.assertEqual(self.instances(path), [], "started beside the staged folder")
+            # Kept as it was: the staged files, the mount and its file; no P and no key file made.
+            staged.assert_kept()
+
+            # The mount alone was refused: once it is gone, the chooser settles the protection (undone) and lets the
+            # launch go on, as in test_02f's first window; the profile is plain again for the tests after this one.
+            staged.release()
+            self.assertIs(self.call("return S().nulavio.beforeLaunch(D(), await SPS.getProfile(args[0]));", profile_id), True)
+            self.assertFalse(staging.exists())
+            self.assertEqual(box.mount_kinds(), (False, False))
+            self.assertFalse(box.root.exists())
+            self.assertTrue(set(staged.files) <= {p.name for p in path.iterdir()}, sorted(p.name for p in path.iterdir()))
+            self.assertIsNone(self.dialog())
+            self.assertEqual(self.instances(path), [])
+        finally:
+            self.close_chooser()
 
     def test_03_at_start_up_the_unlocked_profile_is_the_one_handed_to_the_engine(self):
         """The start-up chooser is the same page with the engine's parameter block (window.arguments): on launch it

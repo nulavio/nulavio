@@ -17,7 +17,7 @@ path, how, password = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
 vault = Vault.create(storage.Container(path).vault_path)
 vault.add_password(password, {"ops": 1, "mem": 8 * 1024 * 1024})
 copied = []
-real_copy, real_rmtree, real_rename, real_init = shutil.copy2, shutil.rmtree, os.rename, storage.Container.init
+real_copy, real_remove, real_rename, real_init = shutil.copy2, storage._remove_tree, os.rename, storage.Container.init
 real_setxattr = os.setxattr
 def stamp(folder, key, value, *args, **kwargs):
     if how == "kill-before-records":
@@ -51,10 +51,10 @@ def copy(*args, **kwargs):
     if len(copied) == 3 and how in ("kill-mid-copy", "term-mid-copy"):
         os.kill(os.getpid(), signal.SIGKILL if how == "kill-mid-copy" else signal.SIGTERM)
     return real_copy(*args, **kwargs)
-def rmtree(target, *args, **kwargs):
+def remove_tree(target, *args, **kwargs):  # the staged folder's deletion, once the copy is marked complete (#991)
     if how == "kill-after-copy" and str(target).endswith(".plaintext-migrating"):
         os.kill(os.getpid(), signal.SIGKILL)
-    return real_rmtree(target, *args, **kwargs)
-shutil.copy2, shutil.rmtree = copy, rmtree
+    return real_remove(target, *args, **kwargs)
+shutil.copy2, storage._remove_tree = copy, remove_tree
 storage.encrypt_existing(path, vault)
 """

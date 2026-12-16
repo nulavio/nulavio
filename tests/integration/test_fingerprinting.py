@@ -56,7 +56,7 @@ import tiny_font
 
 ROOT = Path(__file__).resolve().parents[2]
 PROBE_FONT = "Nulavio Probe Font"  # made for the test, installed only in the throwaway home
-ALLOW_LIST = 'ChromeUtils.importESModule("resource://gre/modules/ContentBlockingAllowList.sys.mjs").ContentBlockingAllowList'
+ALLOW_LIST = harness.CONTENT_BLOCKING_ALLOW_LIST
 OVERRIDES_PREF = "privacy.fingerprintingProtection.overrides"
 GRANULAR_PREF = "privacy.fingerprintingProtection.granularOverrides"
 SHARE_PREF = "nulavio.fingerprinting.shareAccessibility"
@@ -83,7 +83,7 @@ const done = arguments[arguments.length - 1];
     await new Promise(r => setTimeout(r, 100));
     bar = win.gNotificationBox.getNotificationWithValue("nulavio-accessibility-offer");
   }
-  const buttons = bar ? [...bar.buttonContainer.querySelectorAll("button")] : [];
+  const buttons = bar ? [...bar.buttonContainer.querySelectorAll(".notification-button")] : [];
   const out = bar && { text: bar.messageText.textContent.trim(), buttons: buttons.map(b => b.label || b.textContent.trim()) };
   if (bar && arguments[0] !== null) {
     // A bar ignores clicks for a moment after it appears (the engine's guard against a click meant for a page).
@@ -474,40 +474,48 @@ class FingerprintingTest(unittest.TestCase):
         return ZONE_SITES
 
     def test_12_a_site_with_its_own_set_follows_a_change_of_the_general_set_at_once(self):
-        # #405. The engine works out a site's own set (here: "use my time zone" on) when the per-site list is set,
-        # and not again when the general set changes. Turning "let sites see my motion and contrast preferences"
-        # on must reach that site at its next load, not after a restart.
+        # #405. A change of the general set must reach a site with its own set (here "use my time zone")
+        # at the next load, without a restart.
         one, _sub, two = self.zone_sites()
         clear = "for (const pref of arguments) Services.prefs.clearUserPref(pref);"
         self.m.chrome("Services.prefs.setIntPref('ui.prefersReducedMotion', 1);")
         self.addCleanup(self.m.chrome, clear, ["ui.prefersReducedMotion", SHARE_PREF, OFFERED_PREF])
-        # With no list of Nulavio's own the engine is still handed the (empty) list again, which makes it work out
-        # the sites on Mozilla's own list anew. The engine says when it took a list, in its testing mode: each
-        # hand-over is two (the list taken away or made empty, then put back), and one change of the set is one
-        # hand-over, though the Shell's observer hears the preference twice (independent review of #410).
+        # The Shell hands over the per-site list exactly once per toggle (#410), even with an empty list:
+        # set "[]", then clear it. Each write makes Gecko apply the list. Since 162, nsRFPService::PrefChanged
+        # also asks WebCompat to refresh it directly when the general set changes. Count the Shell writes too
+        # so an engine refresh cannot stand in for one of them.
         testing = "privacy.fingerprintingProtection.remoteOverrides.testing"
-        count = (
-            "window.nvSets = { n: 0, observe() { this.n++; } };"
-            "Services.prefs.setBoolPref(arguments[0], true);"
-            "Services.obs.addObserver(window.nvSets, 'fpp-test:set-overrides-finishes');"
-        )
-        stop = (
-            "Services.obs.removeObserver(window.nvSets, 'fpp-test:set-overrides-finishes');"
-            "Services.prefs.clearUserPref(arguments[0]); delete window.nvSets;"
-        )
+        count = """
+        window.nvSets = { n: 0, writes: [], observe(subject, topic, pref) {
+          if (topic === "nsPref:changed") this.writes.push(Services.prefs.getStringPref(pref, ""));
+          else this.n++;
+        }};
+        Services.prefs.setBoolPref(arguments[0], true);
+        Services.obs.addObserver(window.nvSets, "fpp-test:set-overrides-finishes");
+        Services.prefs.addObserver(arguments[1], window.nvSets);
+        """
+        stop = """
+        Services.prefs.removeObserver(arguments[1], window.nvSets);
+        Services.obs.removeObserver(window.nvSets, "fpp-test:set-overrides-finishes");
+        Services.prefs.clearUserPref(arguments[0]);
+        delete window.nvSets;
+        """
         granular = f"return Services.prefs.getStringPref('{GRANULAR_PREF}', '');"
         self.assertEqual(self.m.chrome(granular), "")
-        self.m.chrome(count, [testing])
+        major = int(self.m.chrome("return Services.appinfo.version;").split(".")[0])
+        per_toggle = 3 if major >= 162 else 2
+        self.m.chrome(count, [testing, GRANULAR_PREF])
         try:
-            self.share(True)
-            self.assertTrue(harness.wait_until(lambda: self.m.chrome("return window.nvSets.n;") >= 2, 10))
-            time.sleep(1.0)  # nothing more follows
-            self.assertEqual(self.m.chrome("return window.nvSets.n;"), 2)
-            self.assertEqual(self.m.chrome(granular), "")
-            self.share(False)
-            self.assertTrue(harness.wait_until(lambda: self.m.chrome("return window.nvSets.n;") >= 4, 10))
+            for toggles, on in enumerate((True, False), 1):
+                self.share(on)
+                expected = per_toggle * toggles
+                self.assertTrue(harness.wait_until(lambda n=expected: self.m.chrome("return window.nvSets.n;") >= n, 10))
+                time.sleep(1.0)  # catch a second hand-over after the expected one
+                self.assertEqual(self.m.chrome("return window.nvSets.n;"), expected)
+                self.assertEqual(self.m.chrome("return window.nvSets.writes;"), ["[]", ""] * toggles)
+                self.assertEqual(self.m.chrome(granular), "")
         finally:
-            self.m.chrome(stop, [testing])
+            self.m.chrome(stop, [testing, GRANULAR_PREF])
         uri = f"Services.io.newURI('http://{one}:{self.server.port}/')"
         self.m.chrome(f"{FINGERPRINTING}.setTimeZone({uri}, true);")
         self.addCleanup(self.m.chrome, f"{FINGERPRINTING}.setTimeZone({uri}, false);")

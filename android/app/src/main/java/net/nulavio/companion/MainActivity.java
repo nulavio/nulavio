@@ -334,12 +334,21 @@ public final class MainActivity extends Activity {
                         confirm.put("t", "confirm");
                         channel.send(confirm);
                         Map<String, Object> end = channel.recv(remaining(deadline));
-                        if (!"paired".equals(end.get("t"))) {
-                            throw new PhoneRejected(String.valueOf(end.getOrDefault("code", "bad-message")));
+                        try {
+                            phone.onPaired(end); // records the computer only for its sealed "paired" (#649)
+                        } catch (PhoneRejected e) {
+                            if ("error".equals(end.get("t"))) {
+                                throw e; // the computer said why: shown as before
+                            }
+                            // A bare "paired" (an older Nulavio) or a line that does not open: not recorded here.
+                            reloadPhone();
+                            main.post(() -> showProblem(getString(R.string.error_pairing_unconfirmed, computer)));
+                            return;
                         }
                         box.saveState(phone.toState());
                         main.post(() -> showHome(getString(R.string.paired, computer)));
                     } catch (Exception e) {
+                        phone.cancelPairing();
                         reloadPhone();
                         fail(e);
                     }
@@ -424,15 +433,24 @@ public final class MainActivity extends Activity {
                         message.put("t", "response");
                         channel.send(message);
                         Map<String, Object> end = channel.recv(remaining(deadline));
-                        if (!"ok".equals(end.get("t"))) {
-                            throw new PhoneRejected(String.valueOf(end.getOrDefault("code", "bad-message")));
+                        try {
+                            phone.onUnlocked(end); // "unlocked" only for this request's sealed "ok" (#649)
+                        } catch (PhoneRejected e) {
+                            if ("error".equals(end.get("t"))) {
+                                throw e; // the computer said why: shown as before
+                            }
+                            // A bare "ok" (an older Nulavio) or a line that does not open: no success shown.
+                            main.post(() -> showProblem(getString(R.string.error_unlock_unconfirmed, profile)));
+                            return;
                         }
                         main.post(() -> showHome(getString(R.string.unlocked, profile, computer)));
                     } catch (java.util.concurrent.TimeoutException e) {
+                        phone.cancelUnlock();
                         // Past the request's expiry the computer has stopped waiting: say so, not "unreachable".
                         boolean expired = System.currentTimeMillis() > expiresAt;
                         fail(new PhoneRejected(expired ? "expired" : "unreachable"));
                     } catch (Exception e) {
+                        phone.cancelUnlock();
                         fail(e);
                     }
                 });

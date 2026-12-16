@@ -36,6 +36,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 from .. import log, paths, profile
 from ..paths import mountinfo_lines, unescape_mount_field
@@ -136,6 +137,40 @@ class UnsafeStaging(StorageError):
         self.what = what
 
 
+class MountedAtProfile(StorageError):
+    """A plain profile not protected because a file system is mounted at its folder P or at P.vault itself, refused
+    by a protection before anything is made or moved (_start_migration). "storage-failed", as before, with the same
+    detail, so the helper's answer and the Shell are as they were; `mount` is the folder the mount table names (P or
+    P.vault as resolved) and `at_vault` which of the two it is, which vault.cli's refusal() names (#1526): the code's
+    own words, about encrypted storage a plain profile does not have yet, named neither the mount nor its folder."""
+
+    def __init__(self, mount: str, *, at_vault: bool):
+        super().__init__("storage-failed", "a mounted directory cannot be used to stage a protection")
+        self.mount = mount
+        self.at_vault = at_vault
+
+
+class MountedInProfile(StorageError):
+    """A plain profile with a file system mounted at a folder inside it, refused by a protection before anything is
+    moved (#991, _start_migration): the rename moved that mount along, the copy read its files into the volume, and the
+    staged folder's deletion took them away through it. "storage-failed", as the helper's answer and the Shell know it
+    (their words are #1493's); `mount` is the first such mount point, which vault.cli's refusal() names: the code's own
+    words, about encrypted storage that a plain profile does not have yet, gave no way to find it (#991 review)."""
+
+    def __init__(self, mount: str):
+        super().__init__(
+            "storage-failed",
+            f"a file system is mounted at {printable(mount)}, a folder inside the profile's folder: it is not protected, "
+            "and nothing was changed",
+        )
+        self.mount = mount
+
+
+# What a folder at P.plaintext-migrating with a file system mounted at a folder inside it is said to be (#991):
+# "storage-failed", and vault.cli names the entry with words of their own, which say what to unmount.
+MOUNTED_INSIDE = "a folder with a file system mounted inside it"
+
+
 def _staged_folder(staging: Path) -> bool:
     """Whether a protection's staged files are at `staging` (#1032): False when nothing is there, True for a real
     folder of this user's; UnsafeStaging for anything else. Read with lstat, so a link is seen as one, a link that leads
@@ -158,10 +193,16 @@ def _staged_folder(staging: Path) -> bool:
     # strictly: a table that cannot be read is no proof that nothing is mounted there. Read before what the entry is, so
     # that a mounted file or a mount whose root is another user's is said to be mounted, which cannot be moved away
     # before it is unmounted (#1121 review); a table that cannot be read leaves a file or another user's folder as it is.
+    # A mount point below it (the user's bind mount at P.plaintext-migrating/sub) is read from the same field, by path
+    # components (#991): the rename that stages the folder moves one with it, so it may be the protection's own folder,
+    # but the "finished" branch deleted the files on that mount and the undo moved it to P. "storage-failed", as a
+    # folder whose mounts cannot be checked is, and left as it is, the mount included (MOUNTED_INSIDE, #991 review).
     try:
-        mounted = str(staging.parent.resolve() / staging.name) in mounted_paths(strict=True)
+        where = staging.parent.resolve() / staging.name
+        mounts = mounted_paths(strict=True)
+        mounted, inside = str(where) in mounts, any(_mounted_in(mount, where) for mount in mounts)
     except (OSError, RuntimeError) as exc:  # RuntimeError: a link loop above it, on Python 3.11 and 3.12
-        mounted = exc
+        mounted, inside = exc, False
     if mounted is True:
         raise UnsafeStaging("a mounted file system", staging)
     if not stat.S_ISDIR(st.st_mode):
@@ -170,14 +211,23 @@ def _staged_folder(staging: Path) -> bool:
         raise UnsafeStaging("a folder of another user's", staging)
     if mounted is not False:
         raise UnsafeStaging(f"a folder whose mounts cannot be checked ({type(mounted).__name__})", staging, known=False)
+    if inside:
+        raise UnsafeStaging(MOUNTED_INSIDE, staging, known=False)
     return True
+
+
+def _mounted_in(mount: str, folder: Path) -> bool:
+    """Whether a mount table's mount point (mounted_paths) is a folder below `folder` (resolved), by path components:
+    P.plaintext-migrating-x is not below P.plaintext-migrating, nor is the folder itself."""
+    return Path(mount) != folder and Path(mount).is_relative_to(folder)
 
 
 def _staged(path: Path, staging: Path) -> bool:
     """_staged_folder(), read before the migration lock is asked for and again under it (#1068 review, round 1): an
     entry that is not a protection's is refused even while another run holds the lock, or when the lock itself cannot
-    be taken. A refusal reads the mount table first, by its type field and, for a lone volume, its source
-    (_protection_volume, #1017, #801): with another file system, or a volume of another encrypted folder, at P it stays
+    be taken. A refusal reads the mount table first, by its type field and the volume's source and root, with the mount
+    a handle on P reaches (_protection_volume, #1017, #801, #1512): with another file system, a volume of another
+    encrypted folder, or anything else but the protection's own volume alone (its peer included), at P it stays
     "storage-failed" (StorageError), which a lock request does not go on past (#1043 review), as the undo refuses it;
     UnsafeStaging, which it goes on past, only with nothing or the protection's volume at P.
     That read is strict (#1068 review, round 2): a mount table that cannot be read is "storage-failed" too
@@ -194,8 +244,15 @@ def _staged(path: Path, staging: Path) -> bool:
 
 
 def _check_staging_mount(path: Path) -> None:
+    """_protection_volume()'s strict look at P, for _staged() and a finished copy's marker: a look that failed (a mount
+    table that cannot be read, a link loop at P) is mount_check_failed(); a refusal of what is at P keeps its own
+    words and its type (StorageError), as in _undo(): the look read P and refused what it found (#1517)."""
     try:
         _protection_volume(Container(path), strict=True)
+    except UnresolvedFolder as exc:  # P a link loop (#1109): a failed look
+        raise mount_check_failed(path.name, exc) from None
+    except StorageError:  # what is at P, refused: its own words (a StorageError is a RuntimeError)
+        raise
     except (OSError, RuntimeError) as exc:
         raise mount_check_failed(path.name, exc) from None
 
@@ -210,6 +267,154 @@ def _present(entry: Path) -> bool:
     except OSError as exc:
         raise StorageError("storage-failed", f"{entry} cannot be looked up ({type(exc).__name__})") from None
     return True
+
+
+def _mount_id(fd: int) -> bytes | None:
+    """The id of the mount an open handle is on, as the mount table's first field writes it: `mnt_id` in
+    /proc/self/fdinfo (Linux 3.15 and later). The one reader of it (#1502), for the mount a handle on P reaches
+    (reached_mount_id, #992) and for the bare folder's repair (Container._on_parent_mount, #991). None when it cannot
+    be read: the file cannot be read, has no `mnt_id`, or one that is not a number. Two Nones are not one mount. An id
+    means something only while its handle is held open, as ids are per mount namespace and a freed one is reused
+    (#979's caution). Nothing is read through the handle itself."""
+    try:
+        text = Path(f"/proc/self/fdinfo/{fd}").read_bytes()
+    except OSError:
+        return None
+    for line in text.split(b"\n"):
+        name, _, value = line.partition(b":")
+        if name == b"mnt_id":
+            value = value.strip()
+            return value if value.isdigit() else None
+    return None
+
+
+def _remove_tree(top: Path, *, keep_top: bool = False, code: str = "storage-failed") -> None:
+    """Delete the folder `top` and everything in it, never through another mount (#991): the clean-up's deletion of
+    P.vault (destroy(), the undo) and of the staged folder ("finished"). `keep_top`: only what is in it (the undo keeps
+    P.vault and its record until the profile is back). Nothing there is nothing to do.
+
+    A look at the mount table first is not enough: a file system mounted in the folder after it (an automounter, a
+    process of the user's) was walked, made writable and deleted through by shutil.rmtree, which goes by path. This
+    walks through handles instead (O_NOFOLLOW: never a link), and every folder's handle must be on the mount `top`'s
+    parent is on, by mount id (_mount_id, /proc/self/fdinfo), before anything in it is listed, made writable or
+    removed; a folder whose mount id cannot be read is refused too. By the mount id alone, not the device: a Btrfs
+    subvolume in the folder has a device of its own on the same mount, and is deleted as shutil.rmtree deleted it.
+    So a file system mounted at `top` or at a folder in it before its handle is taken is refused, and one mounted
+    there after it is not what the handle holds: what is removed through it is the folder underneath, and the
+    removal of that folder's name, or of a file with a file system mounted over it, fails on the mount point (EBUSY).
+    Either way StorageError(`code`), with what is left kept as it is, the mount included. A folder that is not
+    owner-writable and listable is made so (0700), through its handle, before it is emptied, as the walk by path
+    did."""
+    try:
+        parent = os.open(top.parent, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return
+    try:
+        home = _mount_id(parent)
+        if home is None:
+            raise StorageError(code, f"the mount of {printable(top.parent.name)} cannot be read: {printable(top.name)} is kept")
+        try:
+            _remove_folder(parent, top.name, home, top, keep=keep_top, code=code)
+        except FileNotFoundError:
+            pass
+    finally:
+        os.close(parent)
+
+
+def _remove_folder(parent: int, name: str, home: bytes, top: Path, *, keep: bool, code: str) -> None:
+    """_remove_tree()'s walk of the folder `name` in the folder whose handle is `parent`."""
+    held = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+    try:
+        if _mount_id(held) != home:
+            raise StorageError(code, f"a file system is mounted in {printable(top.name)}, or its mount is unknown: it is kept")
+        mode = stat.S_IMODE(os.fstat(held).st_mode)
+        if mode & 0o700 != 0o700:
+            os.chmod(f"/proc/self/fd/{held}", 0o700)
+        folder = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=held)  # "." never crosses a mount
+    finally:
+        os.close(held)
+    try:
+        for entry in os.listdir(folder):
+            try:
+                if stat.S_ISDIR(os.lstat(entry, dir_fd=folder).st_mode):
+                    _remove_folder(folder, entry, home, top, keep=False, code=code)
+                else:
+                    os.unlink(entry, dir_fd=folder)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                if exc.errno == errno.EBUSY:
+                    raise StorageError(code, f"a file system is mounted in {printable(top.name)}: it is kept") from None
+                raise
+    finally:
+        os.close(folder)
+    if not keep:
+        try:
+            os.rmdir(name, dir_fd=parent)
+        except OSError as exc:
+            if exc.errno == errno.EBUSY:
+                raise StorageError(code, f"a file system is mounted at {printable(top.name)} or in it: it is kept") from None
+            raise
+
+
+def _copy_staged(staging: Path, target: Path) -> None:
+    """Copy the staged folder's files into the protection's volume mounted at `target` (#991), as shutil.copytree and
+    shutil.copy2 did (links as links, modes, times, extended attributes), but read through handles, never through
+    another mount. The strict look before the rename refuses a file system mounted inside P; one mounted in the staged
+    folder after it was read by path, its files copied into the volume in place of the ones it covers, and the receipt
+    then published for a copy without them. Here every folder and file is opened with O_NOFOLLOW relative to its
+    folder's handle, and must be on the mount the staged folder's parent is on (by mount id, _mount_id, as
+    _remove_tree() goes) before anything is read from it; one whose mount id cannot be read is refused too. A refusal
+    is "storage-failed" before the receipt, so the caller undoes the protection and the staged files and the mount are
+    kept. Anything but a folder, a link or a regular file (a FIFO, a socket) is refused, as the copy by path failed on
+    it."""
+    parent = os.open(staging.parent, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        home = _mount_id(parent)
+        if home is None:
+            raise StorageError("storage-failed", f"the mount of {printable(staging.parent.name)} cannot be read: nothing copied")
+        _copy_folder(parent, staging.name, home, staging, target, top=True)
+    finally:
+        os.close(parent)
+
+
+def _copy_folder(parent: int, name: str, home: bytes, staging: Path, dest: Path, *, top: bool) -> None:
+    """_copy_staged()'s walk of the folder `name` in the folder whose handle is `parent`, into `dest` (made here, with
+    the folder's modes and times once it is full, unless `top`: the volume's root keeps its own)."""
+    refused = f"a file system is mounted in {printable(staging.name)}, or its mount is unknown: nothing on it is copied"
+    held = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+    try:
+        if _mount_id(held) != home:
+            raise StorageError("storage-failed", refused)
+        folder = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=held)  # "." never crosses a mount
+    finally:
+        os.close(held)
+    try:
+        if not top:
+            os.mkdir(dest)
+        for entry in os.listdir(folder):
+            info = os.stat(entry, dir_fd=folder, follow_symlinks=False)
+            to = dest / entry
+            if stat.S_ISLNK(info.st_mode):
+                os.symlink(os.readlink(entry, dir_fd=folder), to)
+                os.utime(to, ns=(info.st_atime_ns, info.st_mtime_ns), follow_symlinks=False)
+            elif stat.S_ISDIR(info.st_mode):
+                _copy_folder(folder, entry, home, staging, to, top=False)
+            elif stat.S_ISREG(info.st_mode):
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+                source = os.open(entry, flags, dir_fd=folder)
+                try:
+                    if _mount_id(source) != home or not stat.S_ISREG(os.fstat(source).st_mode):
+                        raise StorageError("storage-failed", refused)
+                    shutil.copy2(f"/proc/self/fd/{source}", to)  # the file this handle holds, not a lookup by name
+                finally:
+                    os.close(source)
+            else:
+                raise StorageError("storage-failed", f"{printable(entry)} in {printable(staging.name)} is not a file or a folder")
+        if not top:
+            shutil.copystat(f"/proc/self/fd/{folder}", dest)
+    finally:
+        os.close(folder)
 
 
 class UnsafeVaultPath(StorageError, paths.UnsafePathError):
@@ -334,6 +539,109 @@ def _engine_in_bare(folder: int) -> bool:
     return held is not None and held[0]
 
 
+def reached_mount_id(handle: int) -> bytes | None:
+    """The id of the mount that `handle` is on (_mount_id): the mount a path lookup of P really reached, which the
+    rows of the table at P need not be (#992). None when it cannot be read. A name of its own for what P reaches, which
+    the tests that fake the mount table patch (tests/lib/mount_reach.py); the bare folder's repair reads _mount_id
+    itself, so those fakes never decide it."""
+    return _mount_id(handle)
+
+
+class _MountRow(NamedTuple):
+    """A row of the mount table at P: mount id, parent id, the root of the mount in its file system, type and source
+    (the source as the table writes it, neither unescaped nor decoded), the device of its file system ("major:minor"),
+    which a FUSE program cannot choose as it chooses its type and source (#1496), and its super options, which the
+    kernel writes (user_fuse(), #1496 review)."""
+
+    mount: bytes
+    parent: bytes
+    root: bytes
+    kind: bytes
+    source: bytes
+    dev: bytes = b""
+    options: bytes = b""
+
+
+def user_fuse(kind: bytes | None, options: bytes) -> bool:
+    """Whether a mount of the mount table, by its type and super options, is a FUSE file system mounted by this user
+    (#1496 review): type `fuse`, `fuseblk` or `fuse.<subtype>`, with `user_id=<os.getuid()>` one of its super options,
+    which the kernel writes from the uid that mounted it (fusermount's caller), not the FUSE program. In the
+    launcher's mount namespace it is the usual file system the user's own processes can mount over a folder of theirs
+    (TB6), through fusermount; any other needs root, a mount the administrator allows the user (an fstab `user`
+    entry) or a setuid mount helper (residual-risks.md, R95). `fuseblk` is the same FUSE mount on a block
+    device (ntfs-3g, say): mounted by root (udisks) it carries user_id=0 and is not the user's."""
+    if kind is None or not (kind in (b"fuse", b"fuseblk") or kind.startswith(b"fuse.")):
+        return False
+    return b"user_id=" + str(os.getuid()).encode() in options.split(b",")
+
+
+class MountLook(NamedTuple):
+    """One look at the profile's folder P (Container._look_at_mountpoint): the rows of the mount table at P, the id of
+    the mount a handle on P reaches (None when it could not be read), and that mount's type when the table has a row
+    of it anywhere (a file system mounted over a folder above P, say)."""
+
+    rows: list[_MountRow]
+    reached: bytes | None
+    reached_kind: bytes | None
+    reached_options: bytes = b""  # that mount's super options, when the table has a row of it (#1496 review)
+
+    def reached_user_fuse(self) -> bool:
+        """Whether the mount a handle on P reaches is a FUSE file system mounted by this user (user_fuse())."""
+        return self.reached is not None and user_fuse(self.reached_kind, self.reached_options)
+
+    def visible(self) -> _MountRow | None:
+        """The mount visible at P: the one a handle on P reached when it is a row there (_reached_row), else the
+        table's (_visible_row)."""
+        reached = _reached_row(self.rows, self.reached)
+        return reached if reached is not None else _visible_row(self.rows)
+
+    def hidden(self) -> bool:
+        """Whether something is mounted at P and a handle on P is known to reach a mount that is none of the rows
+        there: P's branch is covered by a file system mounted over a folder above it (#992). Or two rows at P that no
+        row there covers are on different parent mounts and are not one mount at two places (the same device, mount
+        root, type and source): one of them was mounted at P inside a file system mounted over a folder above P, which
+        hides the other, and a handle on P reaches the one inside (#1496). Which of the two is P's own is not in the
+        table, so either is refused. A peer of the volume, which a shared mount tree adds under a folder above P
+        bind-mounted over itself (#992 review), or its copy under a recursive bind of that folder, is the volume: one
+        mount, not hidden."""
+        if not self.rows:
+            return False
+        if self.reached is not None and not any(row.mount == self.reached for row in self.rows):
+            return True
+        covered = {row.parent for row in self.rows}
+        tops = [row for row in self.rows if row.mount not in covered]
+        return any(one.parent != other.parent and _same_mount(one) != _same_mount(other) for one in tops for other in tops)
+
+
+def _same_mount(row: _MountRow) -> tuple[bytes, bytes, bytes, bytes]:
+    """What one mount shows at every place it is mounted (MountLook.hidden()): its root, type, source and device."""
+    return row.root, row.kind, row.source, row.dev
+
+
+def _visible_row(rows: list[_MountRow]) -> _MountRow | None:
+    """The mount visible at P by the table alone: the last row there that no other row there has as its parent."""
+    covered = {row.parent for row in rows}
+    visible = [row for row in rows if row.mount not in covered]
+    return visible[-1] if visible else None
+
+
+def _reached_row(rows: list[_MountRow], reached: bytes | None) -> _MountRow | None:
+    """The row at P of the mount a handle on P reached, when no other row there has it as its parent; None otherwise.
+    The table can have more than one row at P that no other row there covers: with a folder above P bind-mounted over
+    itself on a shared mount tree (the systemd default), a mount at P gets a peer at the same path under that bind,
+    each with its own parent, and only the one the lookup reaches is visible (#992 review). A row the handle reached
+    that another row at P covers was covered after the handle was taken: not visible. Compared with ==, row by row,
+    last first: a test's stand-in id (tests/lib/mount_reach.py) equals any id, and then means the table's last
+    uncovered row, as _visible_row() reads it."""
+    if reached is None:
+        return None
+    covered = {row.parent for row in rows}
+    for row in reversed(rows):
+        if row.mount not in covered and row.mount == reached:
+            return row
+    return None
+
+
 class Container:
     def __init__(self, mountpoint: Path):
         self.mountpoint = Path(mountpoint)
@@ -374,14 +682,54 @@ class Container:
         mounted there (SSHFS, say); with P.vault refused, that is not enough to watch it and unmount it (#964 review,
         round 2). gocryptfs keeps the encrypted directory's path as given, so the parent may be named resolved too.
         Only the mount visible at P counts: one mounted over the volume there (SSHFS on top) has the volume's row as its
-        parent, and that hidden row is not enough (round 3)."""
-        return self._serves_own(self._mounts_at_mountpoint())
+        parent, and that hidden row is not enough (round 3). The mount visible at P is the one a handle on P reaches
+        (_reached_row, #992), and it must serve the whole volume (mount root "/"): not the volume's row when a path
+        lookup of P reaches another mount (one over a folder above P, which a lock refuses as HiddenVolume), nor a bind
+        mount of one of its folders. Unlike own_volume_refusal(), the whole volume bind-mounted over itself at P is
+        accepted: it is still the profile's own volume, decrypted, and a lock takes both rows (#1001), so the
+        lock-on-exit watcher is started for it, as before #992."""
+        look = self._look_at_mountpoint()
+        top = _reached_row(look.rows, look.reached)
+        return top is not None and self._whole_own_volume(top)
 
-    def _serves_own(self, at_target: list[tuple[bytes, bytes, bytes, bytes]]) -> bool:
-        """serves_own_volume() on rows already read from the mount table at P (_mounts_at_mountpoint)."""
-        covered = {parent for _mount, parent, _type, _source in at_target}
-        visible = [row for row in at_target if row[0] not in covered]
-        return bool(visible) and visible[-1][2] == b"fuse.gocryptfs" and self._own_source(visible[-1][3])
+    def _serves_own(self, at_target: list[_MountRow], reached: bytes | None) -> bool:
+        """Whether the mount visible at P is this profile's own volume by the strict rule of _own_refusal(), on rows
+        already read from the mount table at P and the mount a handle on P reached (_look_at_mountpoint): the rule
+        mount_kinds() and own_volume_refusal() go by. serves_own_volume() is looser: it accepts the whole volume
+        bind-mounted over itself (#992 review)."""
+        return self._own_refusal(at_target, reached) is None
+
+    def _own_refusal(self, at_target: list[_MountRow], reached: bytes | None) -> str | None:
+        """Why the mount visible at P is not this profile's own volume, or None when it is (#801, #992). It is when it
+        is the mount a handle on P reaches (_reached_row: a file system mounted over a folder above P hides P's whole
+        branch, while the volume's row stays in the table), a gocryptfs volume served from this profile's own
+        P.vault/cipher with the whole of it (mount root "/": a bind mount of one of its folders has the volume's type
+        and source too), with no other row of the whole volume under it in the stack at P (the whole volume
+        bind-mounted over itself has the same fields: the volume under it is covered). A peer of the volume at the
+        same path, one a shared mount tree propagated under a folder above P bind-mounted over itself, is not under
+        it: the lookup reaches one of them, and an unmount at P takes both. `reached` None (the handle could not be
+        taken or its mount read) is not the volume."""
+        top = _reached_row(at_target, reached)
+        shown = top if top is not None else _visible_row(at_target)
+        if shown is None or shown.kind != b"fuse.gocryptfs" or not self._own_source(shown.source):
+            return "a volume of another encrypted folder is mounted at the profile's folder"
+        if shown.root != b"/":
+            return "a folder of the profile's volume, not the whole volume, is mounted at the profile's folder"
+        if top is None:
+            if reached is not None and any(row.mount == reached for row in at_target):
+                return "another mount was made over the profile's volume at its folder"
+            return "the profile's folder does not reach its volume: a file system is mounted over a folder above it"
+        by_id = {row.mount: row for row in at_target}
+        seen, below = {top.mount}, by_id.get(top.parent)
+        while below is not None and below.mount not in seen:
+            if self._whole_own_volume(below):
+                return "the profile's volume is mounted at its folder more than once"
+            seen.add(below.mount)
+            below = by_id.get(below.parent)
+        return None
+
+    def _whole_own_volume(self, row: _MountRow) -> bool:
+        return row.kind == b"fuse.gocryptfs" and row.root == b"/" and self._own_source(row.source)
 
     def _own_source(self, source: bytes) -> bool:
         """Whether a mount table's source field names this profile's own P.vault/cipher, as given or with its parent
@@ -389,20 +737,20 @@ class Container:
         sources = {str(self.cipher), str(self.root.parent.resolve() / self.root.name / self.cipher.name)}
         return unescape_mount_field(source) in sources
 
-    def own_volume_refusal(self) -> str | None:
+    def own_volume_refusal(self, handle: int | None = None) -> str | None:
         """From one read of the mount table: None when what is mounted at P is this profile's own volume (gocryptfs
-        alone at P, the mount visible there served from this profile's own P.vault/cipher, as serves_own_volume()
-        reads it), and otherwise why it is not. Another file system there, alone, over or under a volume, or nothing
+        alone at P, the mount visible there served from this profile's own P.vault/cipher, as _own_refusal() reads
+        it), and otherwise why it is not. Another file system there, alone, over or under a volume, or nothing
         any more, is never the open profile (#984); neither is a gocryptfs volume of another encrypted folder mounted
         at P, which the type field alone took for it (#801): an unlock would have said the profile was open and the
-        engine written there."""
-        rows = self._mounts_at_mountpoint()
-        kinds = [kind for _mount, _parent, kind, _source in rows]
+        engine written there. Nor is the volume's row when a path lookup of P reaches another mount (one over a
+        folder above P), nor a bind mount of the volume at P (#992). `handle`: a handle the caller holds on P, whose
+        mount is the one compared; without, one is taken for the look."""
+        look = self._look_at_mountpoint(handle=handle)
+        kinds = [row.kind for row in look.rows]
         if not kinds or any(kind != b"fuse.gocryptfs" for kind in kinds):
             return "another file system is mounted at the profile's folder"
-        if not self._serves_own(rows):
-            return "a volume of another encrypted folder is mounted at the profile's folder"
-        return None
+        return self._own_refusal(look.rows, look.reached)
 
     def gocryptfs_mounted(self, *, strict: bool = False) -> bool:
         """Whether a gocryptfs volume is mounted at the profile's directory, visible there or covered by another file
@@ -415,9 +763,39 @@ class Container:
         return any(kind == b"fuse.gocryptfs" for _mount, _parent, kind, _source in rows)
 
     def volume_alone(self) -> bool:
-        """Whether a gocryptfs volume alone is mounted at the profile's directory: one row of the mount table there, of
-        that type, as _protection_volume() takes the protection's own (not a second volume over the first either)."""
-        return [kind for _mount, _parent, kind, _source in self._mounts_at_mountpoint()] == [b"fuse.gocryptfs"]
+        """Whether this profile's own volume alone is mounted at the profile's directory, by the rule an unlock goes by
+        (_own_refusal(), #1494): the mount a handle on P reaches is the whole volume served from P.vault/cipher, with
+        no other row of it under it; and one thing more, every row at P is that whole volume. A peer of the volume at P
+        (a folder above P bind-mounted over itself on a shared mount tree, #992) is the volume. Not alone: another file
+        system over, under or instead of it, a second volume or a bind of the volume over or under it, a volume of
+        another encrypted folder alone, or under the profile's own (an unlock takes the own volume over it for the open
+        profile, #1438),
+        the volume hidden by a mount over a folder above P, and a handle on P that could not be taken or whose mount
+        could not be read (the watcher then waits its grace period, _Engine; a hidden volume never gets there, as
+        _Engine refuses it before it reads the engine's lock, #1496). With the volume's daemon gone, a handle
+        on P is still taken: O_PATH opens nothing in the file system it reaches. The undo of an interrupted protection
+        takes the protection's volume by the same rule (_alone_refusal, _protection_volume, #1512)."""
+        look = self._look_at_mountpoint()
+        return bool(look.rows) and self._alone_refusal(look.rows, look.reached) is None
+
+    def _alone_refusal(self, at_target: list[_MountRow], reached: bytes | None) -> str | None:
+        """Why the rows at P (at least one) and the mount a handle on P reached are not this profile's own whole volume
+        alone there, in words that say what is at P; None when they are. The one rule of volume_alone() (#1494) and of
+        the undo of an interrupted protection (_protection_volume, #1512): every row at P is the whole volume served
+        from P.vault/cipher (_whole_own_volume), and the unlock's rule (_own_refusal) takes the row the handle reached.
+        So a peer of the volume at P is the volume, whichever of the two the lookup reaches. What the table says of
+        each row is said first, as it is known whatever the handle reached: another file system, a volume of another
+        encrypted folder, a folder of the volume; then a handle whose mount could not be read; then the unlock's words
+        (the volume mounted more than once, hidden by a mount over a folder above P)."""
+        if any(row.kind != b"fuse.gocryptfs" for row in at_target):
+            return "another file system is mounted at the profile's folder"
+        if any(not self._own_source(row.source) for row in at_target):
+            return "a volume of another encrypted folder is mounted at the profile's folder"
+        if any(row.root != b"/" for row in at_target):
+            return "a folder of the profile's volume, not the whole volume, is mounted at the profile's folder"
+        if reached is None:
+            return "the profile's volume is mounted at its folder, and the mount that folder reaches cannot be read"
+        return self._own_refusal(at_target, reached)
 
     def mount_kinds(self, *, strict: bool = False) -> tuple[bool, bool]:
         """From one read of the mount table: (whether a gocryptfs volume is mounted at the profile's directory, as
@@ -428,26 +806,46 @@ class Container:
         (#984). Neither is gocryptfs alone at P whose visible volume is not served from this profile's own
         P.vault/cipher, by the rule an unlock goes by (own_volume_refusal(), _serves_own(), #801): it reads as
         (False, True), so `status` says locked with `other_mount`, and `nulavio run` and the AI Bridge start no engine
-        on it (#1438). With another file system at P too, the type field decides, as before. `strict`, for
+        on it (#1438). The profile's own whole volume at P whose visible mount, though served from P.vault/cipher, is
+        not cleanly that volume reads as (True, True), covered: it is still decrypted, so `status` says unlocked with
+        `other_mount`, and `nulavio run`, the AI Bridge and hold_for_engine() refuse it as another file system there,
+        as own_volume_refusal() does for an unlock (#992). That is the volume bind-mounted over itself, a bind mount
+        of one of its folders over it, the volume hidden by a file system mounted over a folder above P, a handle on P
+        that reached a row there covered since, and a handle on P whose mount could not be read (_own_volume_covered).
+        With another file system at P too, the type field decides, as before. `strict`, for
         `nulavio run`'s looks before it starts the engine: a mount table that cannot be read raises its OSError
         instead of reading as an empty one (paths.mountinfo_lines), and a directory that cannot be resolved (EACCES,
         ENOENT, a link loop) raises too, instead of being looked up as the path given (#1050)."""
-        rows = self._mounts_at_mountpoint(strict_table=strict, strict_path=strict)
-        kinds = [kind for _mount, _parent, kind, _source in rows]
+        look = self._look_at_mountpoint(strict_table=strict, strict_path=strict)
+        kinds = [row.kind for row in look.rows]
         gocryptfs, other = b"fuse.gocryptfs" in kinds, any(kind != b"fuse.gocryptfs" for kind in kinds)
-        if gocryptfs and not other and not self._serves_own(rows):
-            return False, True  # another encrypted folder's volume at P: never the open profile (#1438)
+        if gocryptfs and not other and not self._serves_own(look.rows, look.reached):
+            # Never the open profile (#1438, #992). The profile's own volume covered by a bind mount of it, or hidden
+            # by a mount over a folder above P, is still decrypted: covered (#992 review). Another encrypted folder's
+            # volume visible at P, or a bind mount of one of the volume's folders alone there, is not the volume.
+            return self._own_volume_covered(look.rows, look.reached), True
         return gocryptfs, other
+
+    def _own_volume_covered(self, at_target: list[_MountRow], reached: bytes | None) -> bool:
+        """Whether the profile's own whole volume has a row at P while the mount visible there (the one a handle on P
+        reaches, else the table's) is served from P.vault/cipher too, or P's branch is hidden by a mount above P and
+        the table's visible row is: the volume is still decrypted at P (mount_kinds(), #992)."""
+        top = _reached_row(at_target, reached)
+        shown = top if top is not None else _visible_row(at_target)
+        if shown is None or shown.kind != b"fuse.gocryptfs" or not self._own_source(shown.source):
+            return False
+        return any(self._whole_own_volume(row) for row in at_target)
 
     def _mounts_at_mountpoint(
         self, *, strict_table: bool = False, strict_path: bool = False
     ) -> list[tuple[bytes, bytes, bytes, bytes]]:
         """The mount table's rows at the profile's directory: (mount id, parent id, type, source), in its order. The
-        source is the table's field as it is, neither unescaped nor decoded: only _own_source() compares it (for
-        serves_own_volume(), an unlock of the open profile and the undo of a protection, #801), and gocryptfs_mounted()
-        reads the type alone (#996 review, round 3). `strict_table`: a mount table that cannot be read raises;
-        `strict_path`: so does a directory that cannot be resolved (mount_kinds()). A link loop at the directory raises
-        UnresolvedFolder either way (resolved_folder, #1109)."""
+        source is the table's field as it is, neither unescaped nor decoded. Its one reader, gocryptfs_mounted(), reads
+        the type alone (#996 review, round 3); the looks that compare the source with _own_source() (an unlock, the
+        open profile, the undo of a protection, #801, #1512) read P through _look_at_mountpoint(), with the mount a
+        handle on P reaches. `strict_table`: a mount table that cannot be read raises; `strict_path`: so does a
+        directory that cannot be resolved, as mount_kinds() asks of _look_at_mountpoint(). A link loop at the directory
+        raises UnresolvedFolder either way (resolved_folder, #1109)."""
         target = str(resolved_folder(self.mountpoint, strict=strict_path))
         at_target = []
         for line in mountinfo_lines(strict=strict_table):
@@ -456,6 +854,37 @@ class Container:
             if len(head) > 4 and len(fields) > 1 and unescape_mount_field(head[4]) == target:
                 at_target.append((head[0], head[1], fields[0], fields[1]))
         return at_target
+
+    def _look_at_mountpoint(
+        self, *, strict_table: bool = False, strict_path: bool = False, handle: int | None = None
+    ) -> MountLook:
+        """The rows at P as _mounts_at_mountpoint() reads them, with their mount root, and the mount that a handle on P
+        reaches (reached_mount_id, #992): `handle` when the caller holds one, else an O_PATH handle taken for this
+        look, which opens nothing in the file system it reaches. The handle comes before the table: a mount made at P
+        or over a folder above it after the handle was taken is in the table and is not what the handle reaches, so
+        it is never read as reached. A handle that cannot be taken reaches nothing (None)."""
+        target = resolved_folder(self.mountpoint, strict=strict_path)
+        if handle is not None:
+            reached = reached_mount_id(handle)
+        else:
+            reached = None
+            with contextlib.suppress(OSError):
+                held = os.open(target, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    reached = reached_mount_id(held)
+                finally:
+                    os.close(held)
+        rows, kind, options = [], None, b""
+        for line in mountinfo_lines(strict=strict_table):
+            before, _, after = line.partition(b" - ")
+            head, fields = before.split(b" "), after.split(b" ")
+            if len(head) > 4 and len(fields) > 1:
+                said = fields[2] if len(fields) > 2 else b""
+                if unescape_mount_field(head[4]) == str(target):
+                    rows.append(_MountRow(head[0], head[1], head[3], fields[0], fields[1], head[2], said))
+                if head[0] == reached:
+                    kind, options = fields[0], said
+        return MountLook(rows, reached, kind, options)
 
     def load_vault(self) -> Vault:
         self.check_root()
@@ -597,10 +1026,15 @@ class Container:
         Nor while an engine runs on the bare folder (_engine_in_bare): one started on the folder while it was writable
         (a protection stopped between making it writable for fusermount and the mount) would no longer create or
         replace a file in its profile, and the session breaks; the folder is made read-only once that engine is gone,
-        at the next launcher call (#1054)."""
+        at the next launcher call (#1054).
+
+        The handle's mount is compared with its parent's, by device and by mount id (#991, point 3): a bind mount at P
+        from the same disk has the parent's device, and its source folder was made 0500 (one left at P once a volume
+        over it was unmounted, or one detached between the handle and the look). A mount id that cannot be read leaves
+        the folder as it is, logged as `vault.bare-folder-unchecked`."""
         bare = os.open(self.mountpoint, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            if os.fstat(bare).st_dev == os.stat(self.mountpoint.parent).st_dev:
+            if os.fstat(bare).st_dev == os.stat(self.mountpoint.parent).st_dev and self._on_parent_mount(bare):
                 if _engine_in_bare(bare):
                     # Its owner keeps what it had, nobody else anything, nor a setuid, setgid or sticky bit (I9), as
                     # the 0500 took away (#1076 review, rounds 1 and 2). The mode as it is after that look: one changed
@@ -613,6 +1047,24 @@ class Container:
                 os.chmod(f"/proc/self/fd/{bare}", LOCKED_MODE)  # the handle's folder, also if a volume is mounted on it now
         finally:
             os.close(bare)
+
+    def _on_parent_mount(self, bare: int) -> bool:
+        """Whether the handle on P is on the same mount as P's parent, by mount id (#991, point 3), not the root of
+        another mount there. One that cannot be read is not, nor are two (#1502): logged, and the folder is left as it
+        is."""
+        try:
+            parent = os.open(self.mountpoint.parent, os.O_PATH | os.O_DIRECTORY)
+            try:
+                here, there = _mount_id(bare), _mount_id(parent)
+            finally:
+                os.close(parent)
+        except OSError as exc:
+            log.event("vault.bare-folder-unchecked", code=type(exc).__name__)
+            return False
+        if here is None or there is None:
+            log.event("vault.bare-folder-unchecked", code="mount-id-unreadable")
+            return False
+        return here == there
 
     def _restore_cipher_mode(self) -> None:
         """P.vault/cipher back to 0700 when it is not. gocryptfs gives the volume's root the mode of that folder, and
@@ -786,7 +1238,7 @@ class Container:
                     self.unmount(wait=2.0)
             raise StorageError("storage-failed", type(exc).__name__) from None
         try:
-            refusal = self.own_volume_refusal()
+            refusal = self.own_volume_refusal(volume)  # the mount this handle reached, not only the table (#992)
             if refusal:
                 raise StorageError("storage-failed", refusal)
             self._refuse_changed(vault)
@@ -1057,7 +1509,7 @@ class Container:
         """Whether the profile's own open volume has a record that names `vault`'s profile, states its generation as a
         whole number, and is no newer than it: what an unlock of the open profile checks (_already_open), read only,
         with no lock and nothing written or unmounted (`status`, #1061 review). False unless gocryptfs alone is at P
-        and serves it from this profile's own P.vault/cipher (serves_own_volume: another profile's volume mounted
+        and serves it from this profile's own P.vault/cipher (own_volume_refusal: another profile's volume mounted
         there would vouch for its own key file, round 2), and on any failure to read the record: the caller then
         reads the copy as unchecked. A record with no generation, or one that is no counter Nulavio writes (a
         fraction, a negative number, a bool), vouches for nothing: _refuse_older would read it as 0 or round it down
@@ -1066,8 +1518,8 @@ class Container:
         every read of it is: a larger one vouches for nothing, and is never read whole, which could end `nulavio vault
         status` for every profile with a MemoryError (round 3)."""
 
-        def own_volume() -> bool:  # one read of the mount table for both (#801)
-            return self.own_volume_refusal() is None
+        def own_volume(handle: int | None = None) -> bool:  # one read of the mount table for both (#801)
+            return self.own_volume_refusal(handle) is None
 
         if not own_volume():
             return False
@@ -1076,7 +1528,7 @@ class Container:
         except OSError:
             return False
         try:
-            if not own_volume() or not vault.profile_id:
+            if not own_volume(volume) or not vault.profile_id:  # the mount the handle reached (#992)
                 return False
             flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
             state_dir = os.open(STATE_DIR, flags, dir_fd=volume)
@@ -1324,24 +1776,37 @@ class Container:
         self._lock_bare_unless_busy(wait=UNMOUNT_LOCK_WAIT)
 
     def destroy(self) -> None:
-        """Delete the profile and its container (unmounted first). Never through a P.vault that is a link (#841)."""
+        """Delete the profile and its container (unmounted first). Never through a P.vault that is a link (#841).
+
+        Every look at the mount table is strict (#991): one that cannot be read is "storage-failed", never nothing
+        mounted, which skipped the unmount and walked and deleted through the open volume. Once the volume is gone,
+        anything still mounted at or below P or P.vault (another file system that was under the volume or was mounted
+        there once it went, #1001 review; one at a folder inside either) is the user's, never walked, made writable or
+        deleted through: "busy". P is then removed with a call that removes only an empty folder and fails on a mount
+        point (EBUSY, "busy"), as the undo removes it (#1190): the bare mount point is all this leaves there, and a file
+        system mounted at P after the look is not walked. P.vault is then deleted through handles, never on another
+        mount (_remove_tree, #991): one mounted in it after the look is "busy" too, and kept."""
         self.check_root()
-        if self.mounted():
-            self.unmount()
-            # The unmount stops, as locked, with only another file system left at P (under the volume, or mounted there
-            # once the volume went): the user's, never walked, made writable or deleted through. Read strictly: a table
-            # that cannot be read is not nothing mounted (#1001 review).
+
+        def look(ask):
             try:
-                left = self.mounted(strict=True)
-            except (OSError, RuntimeError) as exc:
+                return ask()
+            except (OSError, RuntimeError) as exc:  # a table that cannot be read; a link loop at P (UnresolvedFolder)
                 raise mount_check_failed(self.mountpoint.name, exc) from None
-            if left:
-                raise StorageError("busy", "another file system is still mounted at the profile's folder")
-        for top in (self.mountpoint, self.root):
-            if top.exists():
-                for dirpath, _dirs, _files in os.walk(top):
-                    os.chmod(dirpath, 0o700)
-                shutil.rmtree(top)
+
+        if look(lambda: self.mounted(strict=True)):
+            self.unmount()
+        folders = look(lambda: (resolved_folder(self.mountpoint), self.root.parent.resolve() / self.root.name))
+        if any(Path(mount).is_relative_to(folder) for mount in look(lambda: mounted_paths(strict=True)) for folder in folders):
+            raise StorageError("busy", "a file system is still mounted at or in the profile's folder or its vault folder")
+        try:
+            os.rmdir(self.mountpoint)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            code = "busy" if exc.errno == errno.EBUSY else "storage-failed"
+            raise StorageError(code, f"{printable(self.mountpoint.name)} cannot be removed ({exc.strerror})") from None
+        _remove_tree(self.root, code="busy")  # never through a file system mounted in P.vault since the look (#991)
 
 
 MIGRATION_ATTR = "user.nulavio.migration.v1"  # on the original directory and P.vault, before the rename
@@ -1499,8 +1964,17 @@ def _start_migration(path: Path, root: Path) -> bytes:
     there."""
     folder = resolved_folder(path)
     mounts = mounted_paths(strict=True)
-    if str(folder) in mounts or str(root.resolve()) in mounts:
-        raise StorageError("storage-failed", "a mounted directory cannot be used to stage a protection")
+    vault_folder = str(root.resolve())
+    if str(folder) in mounts or vault_folder in mounts:
+        # The mount point named, P first when both are mounts (#1526).
+        at_vault = str(folder) not in mounts
+        raise MountedAtProfile(vault_folder if at_vault else str(folder), at_vault=at_vault)
+    inside = sorted(mount for mount in mounts if _mounted_in(mount, folder))
+    if inside:
+        # The rename moves such a mount along, the copy reads its files into the volume, and the staged folder's
+        # deletion took them away through it (#991). Refused from the same read, before anything is made, with the
+        # first such mount point named (MountedInProfile).
+        raise MountedInProfile(inside[0])
     root.mkdir(mode=0o700, exist_ok=True)
     if any(root.iterdir()):
         raise StorageError("exists", printable(str(root)))
@@ -1621,7 +2095,7 @@ def _mark_complete(root: Path, operation: bytes) -> None:
 
 def _finish_migration(staging: Path, root: Path) -> None:
     _fsync_dir(root)  # also after a stop between publishing the receipt and syncing its directory
-    shutil.rmtree(staging)
+    _remove_tree(staging)  # never through a file system mounted in it since the strict look (#991)
     _fsync_dir(staging.parent)  # the receipt must survive as long as the staged folder can reappear
     os.removexattr(root, MIGRATION_ATTR)
     (root / MIGRATED).unlink()
@@ -1629,14 +2103,21 @@ def _finish_migration(staging: Path, root: Path) -> None:
 
 
 def _protection_volume(container: Container, *, strict: bool = False) -> bool:
-    """Whether a gocryptfs volume alone is mounted at P from this profile's own P.vault/cipher, which the undo takes
-    for the protection's (#1003); False with nothing there. Another file system at P, a second volume over the first,
-    or a lone volume of another encrypted folder (its source is not P.vault/cipher, #801) refuses ("storage-failed"):
-    see _undo. `strict` (_staged): a mount table that cannot be read raises its OSError instead of reading as nothing
-    at P.
+    """Whether the protection's own volume alone is mounted at P, which the undo takes for the one the protection
+    mounted there (#1003); False with nothing there. Alone goes by the rule the watcher's dead-daemon shortcut goes by
+    (Container._alone_refusal, volume_alone(), #1494, #1512): every row at P is the whole volume served from this
+    profile's own P.vault/cipher (#801), and the mount a handle on P reaches is one of them, with no other row of it
+    under it. So a peer of the volume at P (a folder above P bind-mounted over itself on a shared mount tree, #992:
+    two rows at P with different parents) is the volume, and the undo unmounts it at P, which takes both. Anything
+    else refuses ("storage-failed"), with words that say what is at P: another file system over, under or instead of
+    the volume, a volume of another encrypted folder alone or over or under it, a folder of the volume, the volume
+    mounted more than once, the volume hidden by a mount over a folder above P, and a handle on P whose mount could
+    not be read (see _undo). Until #1512 the check needed one gocryptfs row at P, and refused a peer as "another file
+    system", which is not what is there. `strict` (_staged): a mount table that cannot be read raises its OSError
+    instead of reading as nothing at P.
 
     A link at P is never what a protection leaves (encrypt_existing() refuses one, #1068 review), and the mount table
-    names the folder it leads to, as _mounts_at_mountpoint() resolves P: a volume mounted there was taken for the
+    names the folder it leads to, as _look_at_mountpoint() resolves P: a volume mounted there was taken for the
     protection's own when its source was P.vault/cipher, and the undo tried to unmount it at P (#1189). fusermount
     looks up P itself in the mount table, not where the link leads, so that failed ("busy", after the wait and the
     detach) with nothing unmounted. So P is read with lstat before the table is: with a link there, nothing mounted
@@ -1646,38 +2127,37 @@ def _protection_volume(container: Container, *, strict: bool = False) -> bool:
     nothing mounted there, False: the caller refuses the link itself ("profile-folder-refused", #1192) once the
     engine's lock is read, as before. Only a link: a real mount at P (a folder, or a file bind-mounted there) is read
     from the table as before. A P that cannot be looked up is read from the table as before too (ENOTCONN at the
-    protection's own volume whose daemon is gone, which the undo detaches); a link's own entry is in P's parent."""
+    protection's own volume whose daemon is gone, which the undo detaches: the handle on P is an O_PATH one, which
+    opens nothing in the volume, so it is still taken and its mount read); a link's own entry is in P's parent."""
     try:
         link = stat.S_ISLNK(os.lstat(container.mountpoint).st_mode)
     except OSError:
         link = False
-    rows = container._mounts_at_mountpoint(strict_table=strict)
+    look = container._look_at_mountpoint(strict_table=strict)
     if link:
-        if rows:
+        if look.rows:
             raise StorageError(
                 "storage-failed",
                 "the profile's folder is a link to a folder where a file system is mounted: the interrupted protection is "
                 "not undone",
             )
         return False
-    kinds = [kind for _mount, _parent, kind, _source in rows]
-    if len(kinds) > 1 or any(kind != b"fuse.gocryptfs" for kind in kinds):
-        raise StorageError(
-            "storage-failed", "another file system is mounted at the profile's folder: the interrupted protection is not undone"
-        )
-    if rows and not container._own_source(rows[0][3]):
-        raise StorageError(
-            "storage-failed",
-            "a volume of another encrypted folder is mounted at the profile's folder: the interrupted protection is not undone",
-        )
-    return bool(kinds)
+    if not look.rows:
+        return False
+    refusal = container._alone_refusal(look.rows, look.reached)
+    if refusal is not None:
+        raise StorageError("storage-failed", f"{refusal}: the interrupted protection is not undone")
+    return True
 
 
 def _undo(path: Path, staging: Path) -> None:
     """Put the profile back from staging: the new volume unmounted, P.vault and P removed, staging renamed to P.
 
     Only a gocryptfs volume alone at P is unmounted (#1003), and only when its source is this profile's own
-    P.vault/cipher (#801): it is taken for the one the protection mounted there. A lone gocryptfs volume of another
+    P.vault/cipher (#801): it is taken for the one the protection mounted there. Alone goes by the rule of
+    _protection_volume() (#1512): the volume with a peer at P (#992) is alone, and the unmount at P takes both rows;
+    the volume mounted more than once, hidden by a mount over a folder above P, or reached by a handle whose mount
+    could not be read is refused as below, with its own words. A lone gocryptfs volume of another
     encrypted folder mounted at P after the stop (unmounted too on main, and by the type field alone after #1003) is
     refused ("storage-failed") and left mounted, as another file system is. Another file system at P (the user's
     SSHFS mounted at a new folder P after the stop, alone or over a volume), or a second gocryptfs volume over the
@@ -1685,21 +2165,43 @@ def _undo(path: Path, staging: Path) -> None:
     refuses ("storage-failed") and leaves those mounts, P, P.vault and the staged files as they are. Unmounting the top
     one of two would leave P's clean-up deleting files through the one under it.
 
-    P itself is removed before anything in P.vault is (#1190, _remove_profile_folder): an empty folder only."""
+    P itself is removed before anything in P.vault is (#1190, _remove_profile_folder): an empty folder only. Anything
+    mounted at or in P.vault is refused ("storage-failed") before anything is unmounted or removed, and what is in
+    P.vault is deleted through handles, never on another mount (_remove_tree, #991).
+
+    The mount table is read strictly, here and in the unmount (#991): one that cannot be read is "storage-failed",
+    never nothing at P. At the first look that is before anything is unmounted or removed; in the unmount's own looks
+    the volume may be unmounted by then, and nothing is removed. Read leniently, with a copy killed midway and its
+    volume still at P, the undo skipped the unmount and refused the volume's files as a foreign folder at P
+    ("staging-refused", which a lock request goes on past)."""
     container = Container(path)
-    if _protection_volume(container):  # one read of the mount table for the check and the unmount (#1011 review)
-        container.unmount(lazy_after=True)
+    try:
+        volume = _protection_volume(container, strict=True)  # one read of the table for the check and the unmount
+    except UnresolvedFolder as exc:  # P a link loop (#1109): a failed look, as recover_interrupted() says it
+        raise mount_check_failed(path.name, exc) from None
+    except StorageError:  # another file system at P: its own words (a StorageError is a RuntimeError)
+        raise
+    except (OSError, RuntimeError) as exc:
+        raise mount_check_failed(path.name, exc) from None
+    # Anything mounted at or in P.vault (#991) is not the protection's to delete through: refused before anything is
+    # unmounted or removed, read strictly as the look above. One mounted there after this look is refused by the
+    # deletion itself (_remove_tree), with what is left of P.vault and the staged files kept.
+    try:
+        vault_folder = container.root.parent.resolve() / container.root.name
+        inside = any(Path(mount).is_relative_to(vault_folder) for mount in mounted_paths(strict=True))
+    except (OSError, RuntimeError) as exc:
+        raise mount_check_failed(path.name, exc) from None
+    if inside:
+        raise StorageError(
+            "storage-failed", "a file system is mounted in the profile's vault folder: the interrupted protection is not undone"
+        )
+    if volume:
+        container.unmount(lazy_after=True, strict=True)
         _left_by_protection(path, staging)  # check the directory the mount concealed
     _remove_profile_folder(path, staging)
     # Keep the root's stamp until the rename is durable. A second stop while removing a
     # partial volume can then be undone again, including when only an empty root remains.
-    for item in container.root.iterdir():
-        if item.is_dir() and not item.is_symlink():
-            for folder, _dirs, _files in os.walk(item):
-                os.chmod(folder, 0o700)
-            shutil.rmtree(item)
-        else:
-            item.unlink()
+    _remove_tree(container.root, keep_top=True)  # never through a file system mounted in P.vault since its look (#991)
     _fsync_dir(container.root)
     os.rename(staging, path)  # replaces only an empty directory (or an absent P)
     _fsync_dir(path.parent)
@@ -1973,12 +2475,7 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
                     vault.save()
                     container.init(vault)
                     container.mount(vault)
-                    for item in staging.iterdir():
-                        target = path / item.name
-                        if item.is_dir() and not item.is_symlink():
-                            shutil.copytree(item, target, symlinks=True)
-                        else:
-                            shutil.copy2(item, target, follow_symlinks=False)
+                    _copy_staged(staging, path)  # never through a file system mounted in it since the look (#991)
                     container.unmount()
                 except BaseException:
                     _undo(path, staging)
@@ -2120,11 +2617,9 @@ def _rekey_remove_staging(box: Container) -> None:
             if Container._is_mounted(where):
                 raise StorageError("busy", "a volume is still mounted for a new key")
             os.rmdir(where)  # empty, or this stops here
-    cipher = staging / "cipher"
-    if cipher.exists():
-        for dirpath, _dirs, _files in os.walk(cipher):
-            os.chmod(dirpath, 0o700)
-        shutil.rmtree(cipher)
+    # Through handles, never on another mount (_remove_tree, #991): a file system mounted in the new volume's
+    # encrypted folder is "busy", kept as it is, and the rest is removed the next time (recover_rekey).
+    _remove_tree(staging / "cipher", code="busy")
     for leftover in staging.iterdir():
         leftover.unlink()  # the new key file, its copy, a temporary one
     with contextlib.suppress(FileNotFoundError):
@@ -2285,10 +2780,7 @@ def _rekey_finish(box: Container) -> None:
         if (staging / name).exists():
             os.replace(staging / name, box.root / name)
     _fsync_dir(box.root)
-    if old_cipher.exists():
-        for dirpath, _dirs, _files in os.walk(old_cipher):
-            os.chmod(dirpath, 0o700)
-        shutil.rmtree(old_cipher)
+    _remove_tree(old_cipher, code="busy")  # never through a file system mounted in it (#991): kept, and "busy"
     _rekey_remove_staging(box)  # the marker first
     _fsync_dir(box.root)
 

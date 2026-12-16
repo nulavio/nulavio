@@ -48,6 +48,11 @@ from nulavio_launcher.ai.websocket import GUID, WebSocket, WebSocketError
 from nulavio_launcher.engine import EngineError
 from nulavio_launcher.ai.workspace import GUARD_READY, OLD_RAW_MARKER, TEMPORARY, WORKSPACE_PREFS, ProfileTarget, Workspace
 
+import lookup_guard
+
+# A test that looks a name up on this computer without pinning the lookup fails, naming the test and the name (#1530).
+load_tests = lookup_guard.load_tests
+
 
 def wait_for(predicate, timeout: float = 5.0) -> bool:
     """True once `predicate` is (work on another thread), False after `timeout` seconds."""
@@ -305,9 +310,12 @@ class AddressTest(unittest.TestCase):
 
     def test_the_shells_own_pages_are_internal_pages(self):
         # Audit A2: Settings, Vault and profile pages were reachable with local_resources alone.
-        for url in ("moz-extension://0e3a/settings/settings.html#profiles", "moz-extension://0e3a/vault/unlock.html",
-                    "view-source:https://example.org/"):  # fmt: skip
-            self.assertEqual(policy.classify_url(url).needs, ("local_resources", "debugging"), url)
+        # The wrapped host is public and not looked up on this computer (#1523): the source viewer needs the same
+        # either way, and the test no longer waits on this computer's resolver.
+        with mock.patch.object(policy, "_resolves_locally", return_value=False):
+            for url in ("moz-extension://0e3a/settings/settings.html#profiles", "moz-extension://0e3a/vault/unlock.html",
+                        "view-source:https://example.org/"):  # fmt: skip
+                self.assertEqual(policy.classify_url(url).needs, ("local_resources", "debugging"), url)
 
     def test_an_address_wrapped_by_an_internal_page_goes_by_what_it_shows(self):
         # LESIS afa509d1: view-source:https://… has no host of its own, so the site list let it through.
@@ -384,6 +392,59 @@ class AddressTest(unittest.TestCase):
         self.assertEqual(policy.origin("http://example.org:80/"), "http://example.org")
         self.assertEqual(policy.origin("http://example.org:443/"), "http://example.org:443")
         self.assertEqual(policy.origin("http://example.org:0/"), "http://example.org:0")  # not a default port
+
+
+class LookupGuardTest(Home):
+    """#1530: a test of this module that looks a name up on this computer without pinning the lookup fails, naming
+    itself and the name (lookup_guard, set as this module's load_tests). One that sets its lookup up runs as before."""
+
+    def run_guarded(self, case: type[unittest.TestCase]) -> tuple[unittest.TestResult, list[str]]:
+        """Runs `case`'s tests as this module's own are run, each into the same result; its result and their ids."""
+        loader = unittest.TestLoader()
+        tests = list(load_tests(loader, loader.loadTestsFromTestCase(case), None))
+        result = unittest.TestResult()
+        for test in tests:
+            test(result)
+        return result, [test.id() for test in tests]
+
+    def test_an_unpinned_lookup_of_example_org_fails_the_test_that_made_it(self):
+        # The guard answers in place of this computer's resolver: had it let the name through, this test's own guard
+        # would have seen it, and this test would fail.
+        class Unpinned(Home):
+            def test_classify_url(self):
+                # The name the guard does not look up counts as local, as one that does not resolve (fail closed).
+                self.assertIn("local_resources", policy.classify_url("https://example.org/").needs)
+
+            def test_bridge_lookup(self):
+                agent, _ = registry.add("unpinned", "other", "full_control", accept_full_control=True)
+                bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+                self.assertTrue(bridge._lookup("example.org"))  # looked up in the Bridge's own thread (#761)
+
+        result, ids = self.run_guarded(Unpinned)
+        self.assertEqual((result.testsRun, result.errors, result.skipped), (2, [], []))
+        failures = {test.id(): text for test, text in result.failures}
+        self.assertEqual(sorted(failures), sorted(ids))
+        for test_id, text in failures.items():
+            self.assertIn(f"{test_id} looked up 'example.org' on this computer", text)
+
+    def test_a_lookup_set_up_on_purpose_or_of_loopback_runs_as_before(self):
+        class OnPurpose(unittest.TestCase):
+            def test_pinned(self):
+                with mock.patch.object(policy.socket, "getaddrinfo", side_effect=OSError("no answer")):
+                    self.assertIn("local_resources", policy.classify_url("https://nas.example/").needs)
+                with mock.patch.object(policy, "_resolves_locally", return_value=False):
+                    self.assertEqual(policy.classify_url("https://example.org/").needs, ())
+
+            def test_loopback(self):
+                for host in (None, "127.0.0.1", "::1"):
+                    self.assertTrue(socket.getaddrinfo(host, 80, proto=socket.IPPROTO_TCP))
+
+        result, _ = self.run_guarded(OnPurpose)
+        self.assertEqual((result.testsRun, result.failures, result.errors, result.skipped), (2, [], [], []))
+        for host in (None, "", "localhost", "LOCALHOST.", "a.localhost", b"localhost", "127.0.0.1", "::1", "[::1]"):
+            self.assertTrue(lookup_guard.stays_here(host), host)
+        for host in ("example.org", b"example.org", "nas.example", "localhost.example", "127.0.0.1.example"):
+            self.assertFalse(lookup_guard.stays_here(host), host)
 
 
 class Approve(registry.Approver):
@@ -792,9 +853,12 @@ class PolicyTest(Home):
         bridge.owner = {"t1": "Trabalho", "t2": ""}
         for tab in ("t1", "t2"):
             bridge.elements[tab] = {"e1": "shared-1"}
+        # The host is not looked up on this computer (#1518): one that failed or timed out counted as local, and
+        # local_resources, blocked for a Restricted agent, refused both clicks before anything was asked.
         with (
             mock.patch.object(tools.Bridge, "_url_of", return_value="https://example.org/"),
             mock.patch.object(tools.Bridge, "_call_fn", return_value={"connected": True}),  # the look before asking
+            mock.patch.object(tools.Bridge, "_lookup", return_value=False),
         ):
             self.assertTrue(bridge.call("click", {"tab": "t1", "element": "e1"})["isError"])
             self.assertTrue(bridge.call("click", {"tab": "t2", "element": "e1"})["isError"])
@@ -4545,6 +4609,9 @@ class PageResultsTest(Home):
         stack.enter_context(mock.patch.object(tools.Bridge, "_url_of", return_value="https://example.org/"))
         stack.enter_context(mock.patch.object(tools.Bridge, "_open_dialog", return_value=None))
         stack.enter_context(mock.patch.object(tools.Bridge, "_title", return_value="t"))
+        # The tab's host is not looked up on this computer (#1523): each call made a real lookup of example.org, which
+        # a slow resolver could hold for up to LOCAL_LOOKUP_TIMEOUT. It is public here, as it would be on the web.
+        stack.enter_context(mock.patch.object(tools.Bridge, "_lookup", return_value=False))
         return bridge
 
     def assert_tool_error(self, result: dict) -> None:
@@ -6711,6 +6778,7 @@ class WorkspaceTest(Home):
         """storage.mountinfo_lines reading `table` as it is at each call, so a test can change what is mounted while the
         target starts. An OSError in it is a mount table that cannot be read (ENOMEM): a strict read raises it, a
         lenient one reads nothing mounted, as paths.mountinfo_lines does."""
+        from mount_reach import faked_reach
         from nulavio_launcher.vault import storage
 
         def lines(*, strict: bool = False) -> list[bytes]:
@@ -6721,7 +6789,13 @@ class WorkspaceTest(Home):
                 raise failure
             return []
 
-        return mock.patch.object(storage, "mountinfo_lines", side_effect=lines)
+        @contextlib.contextmanager
+        def faked():
+            # A faked table's visible row is what a handle on the folder reaches (#992, tests/lib/mount_reach.py).
+            with mock.patch.object(storage, "mountinfo_lines", side_effect=lines), faked_reach(storage):
+                yield
+
+        return faked()
 
     def test_a_protected_profile_is_not_locked_before_its_prefs_are_gone(self):
         """The auto-lock watcher sees the agent's engine exit and unmounts the volume under the profile's state lock.
@@ -9729,22 +9803,47 @@ class AssistantForgetKeyringTest(Home):
             f"#!{sys.executable} -I\nimport sys\nsys.stderr.write({self.NO_SERVICE + chr(10)!r})\nsys.exit(1)\n"
         )
         no_service.chmod(0o700)
-        for tool, code, words in (
-            (no_service, "keyring-clear-failed", "Unlock or start the system keyring, then try again"),
-            (self.home / "no-secret-tool-here", "keyring-unavailable", "then try again"),
+        missing = self.home / "no-secret-tool-here"
+        for locale, refusal, keyring, unlock, install in (
+            (
+                "en_US.UTF-8",
+                "the assistant was not removed",
+                "system keyring",
+                "Unlock or start the system keyring, then try again",
+                "Make sure the system keyring is installed and running",
+            ),
+            (
+                "pt_BR.UTF-8",
+                "O assistente não foi removido",
+                "chaveiro do sistema",
+                "Desbloqueie ou inicie o chaveiro do sistema e tente de novo",
+                "Verifique se o chaveiro do sistema está instalado",
+            ),
         ):
-            with self.subTest(code=code):
-                answer = self.forget(tool)
-                self.assertEqual(answer["error"], code)  # the code the Shell words, unchanged
-                detail = answer["detail"]
-                self.assertTrue(detail.startswith("the assistant was not removed"), detail)
-                self.assertIn("system keyring", detail)
-                self.assertIn(words, detail)
-                self.assertNotIn("\n", detail)
-                self.assertTrue(assistant.state()["configured"])
-                self.assertFalse(registry.get(state["agent"]["id"]).get("revoked"))
-        # What secret-tool wrote goes with the words, so the person can tell which keyring problem it is.
-        self.assertIn(self.NO_SERVICE, self.forget(no_service)["detail"])
+            for tool, code, words in (
+                (no_service, "keyring-clear-failed", unlock),
+                (missing, "keyring-unavailable", install),
+            ):
+                with self.subTest(locale=locale, code=code), mock.patch.dict(os.environ, {"LC_ALL": locale}):
+                    answer = self.forget(tool)
+                    self.assertEqual(answer["error"], code)  # the code the Shell words, unchanged
+                    detail = answer["detail"]
+                    self.assertTrue(detail.startswith(refusal), detail)
+                    self.assertIn(keyring, detail)
+                    self.assertIn(words, detail)
+                    self.assertIn("tente de novo" if locale.startswith("pt") else "then try again", detail)
+                    self.assertNotIn("\n", detail)
+                    pt = locale.startswith("pt")
+                    label = "detalhes" if pt else "details"
+                    if tool == no_service:
+                        self.assertIn("bloqueado" if pt else "locked", detail)
+                        self.assertIn(f"({label}: {self.NO_SERVICE})", detail)
+                    else:
+                        self.assertIn("secret-tool", detail)
+                        self.assertIn("a tempo" if pt else "in time", detail)
+                        self.assertNotIn(f"({label}:", detail)
+                    self.assertTrue(assistant.state()["configured"])
+                    self.assertFalse(registry.get(state["agent"]["id"]).get("revoked"))
 
 
 class AutonomyControlsTest(Home):

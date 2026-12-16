@@ -51,8 +51,13 @@ HEIR = "/profiles/new"  # the new profile that got profile 2's id after it was d
 
 
 def drive() -> dict:
+    from nulavio_launcher.vault import storage
+
+    # storage.MOUNTED_INSIDE as the helper writes it beside "storage-failed" (#1532), so that the Shell's copy cannot
+    # drift from it.
+    driver = ROOT / "tests" / "lib" / "routing_open_in_driver.mjs"
     done = subprocess.run(
-        ["node", str(ROOT / "tests" / "lib" / "routing_open_in_driver.mjs"), str(MODULE), str(ROUTER), str(PROFILES), str(VAULT)],
+        ["node", str(driver), str(MODULE), str(ROUTER), str(PROFILES), str(VAULT), storage.MOUNTED_INSIDE],
         capture_output=True,
         text=True,
         timeout=60,
@@ -118,11 +123,25 @@ class OpenInTest(unittest.TestCase):
         err_busy's words (files still in use) do not say: the real holdForStart answers "hold-busy" for it, the code
         the menus, the panel, Settings and the chooser show in words of its own. Any other refusal is passed on as the
         helper said it. Either way, no engine is started."""
-        for name, code in (("hold_busy", "hold-busy"), ("hold_storage_failed", "storage-failed")):
+        for name, code in (
+            ("hold_busy", "hold-busy"),
+            ("hold_storage_failed", "storage-failed"),
+            ("hold_other_what", "storage-failed"),
+        ):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["error"], case["tool"]), (code, ["hold-for-engine"]), case)
                 self.assertEqual((case["sent"], case["started"], case["helper"]), ([], [], []), case)
+
+    def test_a_hold_refused_for_a_mount_inside_the_staged_folder_is_staging_mounted_inside_and_starts_nothing(self):
+        """#1532: the hold meets a file system mounted at a folder inside the staged folder when it settles the profile,
+        and the helper says the entry and what it is beside "storage-failed" now. The real holdForStart, through the
+        real NulavioVault helper, says it as "staging-mounted-inside", whose words name that folder and say to move
+        nothing, as for the same refusal met by `status` (#1493); the link menu's bar and the pages show them. Nothing
+        is started, and no unlock page is offered."""
+        case = self.cases["hold_mounted_inside"]
+        self.assertEqual((case["error"], case["tool"]), ("staging-mounted-inside", ["hold-for-engine"]), case)
+        self.assertEqual((case["sent"], case["started"], case["helper"]), ([], [], []), case)
 
     def test_a_profile_deleted_as_its_lock_is_read_again_gets_no_engine_started(self):
         """#1106 review: nothing answered, and the profile is deleted in Settings (or its id given to a new profile)
@@ -357,6 +376,7 @@ class OpenInInterruptedProtectionTest(unittest.TestCase):
             "staged_folder_refused": "staging-refused",
             "staged_folder_unproven": "staging-unproven",
             "staged_profile_folder_refused": "profile-folder-refused",
+            "staged_mounted_inside": "staging-mounted-inside",  # a mount inside the staged folder (#1493)
             "staged_folder_refused_locked": "staging-refused",
             "staged_folder_refused_deleted": "invalid-profile",
         }
@@ -460,6 +480,21 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
         self.assertEqual((case["started"], case["sent"], case["tool"]), ([], [], ["hold-for-engine"]), case)
         self.assertEqual(case["pages"], ["vault/unlock.html"], case)
 
+    def test_a_hold_refused_for_a_mount_inside_the_staged_folder_holds_the_link_with_its_code(self):
+        """#1532: the rule's hold refused for a file system mounted inside the staged folder is "staging-mounted-inside"
+        (the real holdForStart and NulavioVault helper), which the blocked page says in that refusal's words, as for the
+        same refusal met by `status` (#1389, #1493); any other refusal of the hold stays "could not be opened"."""
+        case = self.cases["hold_mounted_inside"]
+        self.assertEqual((case["helper"], case["tool"], case["why"]), ([], ["hold-for-engine"], ["launch"]), case)
+        self.assert_held(case)
+        self.assertEqual(case["codes"], ["staging-mounted-inside"], case)
+        for name in ("hold_storage_failed", "hold_other_what"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["tool"], case["why"]), ([], ["hold-for-engine"], ["launch"]), case)
+                self.assert_held(case)
+                self.assertEqual(case["codes"], [None], case)
+
     def test_a_profile_deleted_as_its_lock_is_read_again_holds_the_link_as_missing(self):
         """#1106 review: deleted, or its id given to a new profile, while the lock state is read again before the
         start: held on the blocked page as for a destination that is gone, with no engine on its path."""
@@ -509,6 +544,7 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
             ("staged_folder_refused_locked", "staging-refused"),
             ("staged_folder_unproven", "staging-unproven"),
             ("staged_profile_folder_refused", "profile-folder-refused"),
+            ("staged_mounted_inside", "staging-mounted-inside"),  # #1493
         ):
             with self.subTest(name):
                 case = self.cases[name]
@@ -715,7 +751,7 @@ class RefusedAfterUnlockTest(unittest.TestCase):
     window failed the call as a failed unlock does, so the unlock page could not say the profile was unlocked. The
     window's refusal is answered now (`refused`, with no `opened`), and the helper's own refusal fails as before."""
 
-    STAGING = ("staging-refused", "staging-unproven", "profile-folder-refused")
+    STAGING = ("staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside")
 
     @classmethod
     def setUpClass(cls):
@@ -773,7 +809,7 @@ class HeldRefusalCodeTest(unittest.TestCase):
 
     def test_only_a_refusal_at_the_staging_path_is_kept(self):
         codes = drive()["held_codes"]
-        kept = ("staging-refused", "staging-unproven", "profile-folder-refused")
+        kept = ("staging-refused", "staging-unproven", "profile-folder-refused", "staging-mounted-inside")
         self.assertEqual({code: codes[code] for code in kept}, {code: code for code in kept})
         for code in ("migrating", "locked", "launch-failed", "<b>", "7", "null"):
             with self.subTest(code):
@@ -1622,7 +1658,7 @@ function life(answers, group) {
         }
         for (const each of gone) { menus.delete(each); }
       },
-      onClicked: clicked, onShown: listener,
+      onClicked: clicked, onShown: listener, onHidden: listener,
     },
     nulavioProfiles: { list: () => new Promise(resolve => lists.push(resolve)), onChanged: listener },
     nulavioRouting: {
