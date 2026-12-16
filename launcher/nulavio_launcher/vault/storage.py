@@ -1975,6 +1975,20 @@ class ChangedWhileStarting(StorageError):
         )
 
 
+class LinkTargetUnsettled(StorageError):
+    """A confined start of a P that is a link found, under the protection's lock, a staged entry beside the folder the
+    link leads to (#1561): a protection of that folder that was stopped and not settled yet. Starting P never settles
+    it (that looks beside the link's name), so the folder's own profile name or `nulavio vault --path` with it must.
+    Nothing was started or changed."""
+
+    def __init__(self):
+        super().__init__(
+            "link-target-unsettled",
+            "a protection of the folder this profile's link leads to was stopped and is not settled: nothing was "
+            "started or changed",
+        )
+
+
 def _descends_from(pid: int, ancestor: int) -> bool:
     """Whether `pid` is `ancestor` or one of its descendants, by the parents /proc names (at most 64 steps)."""
     for _step in range(64):
@@ -2080,16 +2094,36 @@ def hold_for_start(path: Path, *, protected: bool, wait: float | None = None) ->
     ChangedWhileStarting ("changed-while-starting"), and the lock is let go. A look that fails is "storage-failed".
 
     A P that is a link is locked beside the folder it leads to (_start_lock_base), the hold's `path`; a staged entry
-    is looked for beside both, as patch 0018 does, and the key file beside P as named, where `nulavio run` looked. The
-    link is read once: one changed to lead elsewhere during the start is the user's own doing, and a process in the
-    sandbox cannot reach the profiles folder.
+    is looked for beside both, as patch 0018 does, and the key file beside P as named, where `nulavio run` looked.
+    One beside the folder the link leads to is LinkTargetUnsettled ("link-target-unsettled"): an interrupted
+    protection of that folder, which only its own name or `nulavio vault --path` settles. That folder's key file and
+    staged entry are also looked at once before the wait: either changed under the lock (a protection of that folder
+    that ended or was undone while this start waited) is ChangedWhileStarting. A key file there that was there before
+    the wait is left as before #1561: `nulavio run` does not look beside the folder a link leads to, and starts it as a
+    plain profile. The link is read once: one changed to lead elsewhere during the start is the user's own doing, and
+    a process in the sandbox cannot reach the profiles folder.
 
     As engine patch 0018 does, a parent folder that cannot be written (EACCES, EPERM, EROFS) gives a hold with no
     lock when neither the lock file nor a staged entry is there: no protection can run in it. So does a parent that
     is not there: P is not either, and `nulavio run` says so."""
     named = Path(path)
     path = _start_lock_base(named)
-    stagings = {entry.with_name(entry.name + ".plaintext-migrating") for entry in (path, named)}
+    staging = path.with_name(path.name + ".plaintext-migrating")
+    stagings = {staging, named.with_name(named.name + ".plaintext-migrating")}
+    linked = path != named
+
+    def keyed(entry: Path) -> bool:
+        try:
+            os.stat(Container(entry).vault_path)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError as exc:
+            raise StorageError(
+                "storage-failed", f"{Container(entry).vault_path} cannot be looked up ({type(exc).__name__})"
+            ) from None
+        return True
+
+    seen = (keyed(path), _present(staging)) if linked else None  # the folder the link leads to, before the wait
     deadline = time.monotonic() + (MIGRATION_WAIT if wait is None else wait)
     while True:
         try:
@@ -2128,16 +2162,11 @@ def hold_for_start(path: Path, *, protected: bool, wait: float | None = None) ->
         fd = moved
     hold = StartHold(path, fd)
     try:
-        try:
-            os.stat(Container(named).vault_path)
-            keyed = True
-        except (FileNotFoundError, NotADirectoryError):
-            keyed = False
-        except OSError as exc:
-            raise StorageError(
-                "storage-failed", f"{Container(named).vault_path} cannot be looked up ({type(exc).__name__})"
-            ) from None
-        if any(_present(entry) for entry in stagings) or keyed != protected:
+        if linked and _present(staging):
+            raise LinkTargetUnsettled()
+        if any(_present(entry) for entry in stagings) or keyed(named) != protected:
+            raise ChangedWhileStarting()
+        if linked and (keyed(path), False) != seen:
             raise ChangedWhileStarting()
     except BaseException:
         hold.release()

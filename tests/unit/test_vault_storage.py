@@ -12656,11 +12656,17 @@ class StartHoldTest(unittest.TestCase):
         hold.release()
         self.assertIsNone(self.named_inode())
         self.assertTrue(self.free())
-        for staged in (self.staging, self.tmp / "linked.plaintext-migrating"):
+        # Beside the link's name: what `nulavio run` saw changed. Beside the folder it leads to: an interrupted
+        # protection of that folder, which starting the link never settles, and the refusal says so.
+        for staged, refused in (
+            (self.staging, storage.LinkTargetUnsettled),
+            (self.tmp / "linked.plaintext-migrating", storage.ChangedWhileStarting),
+        ):
             with self.subTest(staged=staged.name):
                 staged.mkdir()
-                with self.assertRaises(storage.ChangedWhileStarting):
+                with self.assertRaises(refused):
                     storage.hold_for_start(link, protected=False)
+                self.assertTrue(staged.is_dir())
                 staged.rmdir()
                 self.assertIsNone(self.named_inode())
                 self.assertTrue(self.free())
@@ -12670,6 +12676,69 @@ class StartHoldTest(unittest.TestCase):
         storage.hold_for_start(link, protected=True).release()
         with self.assertRaises(storage.ChangedWhileStarting):
             storage.hold_for_start(link, protected=False)
+        self.assertTrue(self.free())
+
+    def test_an_interrupted_protection_of_a_linked_folder_says_where_to_settle_it(self):
+        link = self.tmp / "linked"
+        link.symlink_to(self.path)
+        self.staging.mkdir()
+        with self.assertRaises(storage.LinkTargetUnsettled) as refused:
+            storage.hold_for_start(link, protected=False)
+        self.assertEqual(refused.exception.code, "link-target-unsettled")
+        said = vault_cli.refusal(refused.exception, str(refused.exception))
+        self.assertEqual(said, vault_cli.MESSAGES["link-target-unsettled"])
+        self.assertIn("the folder it leads to", said)
+        self.assertIn("nulavio vault status --path", said)
+        self.assertTrue(self.staging.is_dir())
+        self.assertIsNone(self.named_inode())
+        self.assertTrue(self.free())
+
+    def test_a_protection_of_a_linked_folder_that_ends_during_the_wait_refuses(self):
+        # The key file beside the folder the link leads to is looked at before the wait and again under the lock.
+        link = self.tmp / "linked"
+        link.symlink_to(self.path)
+        root = storage.Container(self.path).root
+
+        def protect() -> None:  # renamed away, key file written, copied, staged copy deleted
+            root.mkdir(mode=0o700)
+            storage.Container(self.path).vault_path.write_text("{}")
+
+        def finish() -> None:  # one already past its rename and key file when this start looked
+            self.staging.rmdir()
+
+        def undo() -> None:  # an undo of an interrupted one, by the folder's own name
+            self.staging.rmdir()
+            shutil.rmtree(root)
+
+        for name, before, during in (
+            ("protected", lambda: None, protect),
+            ("finished", lambda: (protect(), self.staging.mkdir()), finish),
+            ("undone", lambda: (protect(), self.staging.mkdir()), undo),
+        ):
+            shutil.rmtree(root, ignore_errors=True)
+            shutil.rmtree(self.staging, ignore_errors=True)
+            with self.subTest(name):
+                before()
+                held = storage._migration_lock(self.path, wait=False)
+
+                def end(held=held, during=during) -> None:
+                    during()
+                    storage._release(self.path, held)
+
+                timer = threading.Timer(0.2, end)
+                timer.start()
+                self.addCleanup(timer.join)
+                with self.assertRaises(storage.ChangedWhileStarting):
+                    storage.hold_for_start(link, protected=False, wait=10)
+                timer.join()
+                self.assertIsNone(self.named_inode())
+                self.assertTrue(self.free())
+        shutil.rmtree(root, ignore_errors=True)
+        # A folder protected before this start looked is started through the link as before #1561 (a plain start).
+        protect()
+        hold = storage.hold_for_start(link, protected=False)
+        self.assertIsNotNone(hold.fd)
+        hold.release()
         self.assertTrue(self.free())
 
     def test_a_link_at_p_that_leads_nowhere_or_into_a_loop_is_kept_as_named(self):
