@@ -69,8 +69,8 @@ MESSAGES = {
     # A confined start of a profile whose folder is a link, with an interrupted protection of the folder it leads to
     # that is not settled (storage.LinkTargetUnsettled, #1561): starting the link never settles it.
     "link-target-unsettled": "this profile's folder is a link, and a protection of the folder it leads to was stopped "
-    "and is not settled: nothing was started or changed. Use that folder by its own profile name, or run nulavio vault "
-    "status --path with that folder, which settles it; then start this profile again",
+    "and is not settled: nothing was started or changed. With Nulavio closed, run `nulavio vault status --path` with "
+    "that folder, or use it by its own profile name, which settles it; then start this profile again",
     # A lock request while an engine runs on the bare folder of a protected profile, nothing mounted there
     # (profiles.EngineOnBareFolder, #1073): never "locked", nor "open", which `status` does not say of it.
     "bare-folder-in-use": "this profile's encrypted files are not open, but Nulavio has its folder open without its "
