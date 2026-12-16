@@ -8,8 +8,10 @@ Same single source as the Track A launcher:
   the user (changes are stored as user prefs). Profile-specific values
   (e.g. the generated start page) are left to the launcher.
 * policies.json -> uBlock Origin installed from AMO (`normal_installed`:
-  the user can disable it; Firefox verifies the Mozilla signature), allowed
-  in private windows. Policies are visible to the user in about:policies.
+  the user can disable it but not remove it), allowed in private windows.
+  The first install is bound to the lock's SHA-256 and version (engine patch
+  0017 reads `install_hash` and `install_version`), and Firefox verifies the
+  Mozilla signature and the ID. Policies are visible to the user in about:policies.
   A new profile also starts with the lists of browser/distribution/content-filter.json
   switched on (cookie notices); see `registry_address`.
 
@@ -158,6 +160,9 @@ def policies() -> dict:
                 ublock.id: {
                     "installation_mode": "normal_installed",
                     "install_url": ublock.url,
+                    # Engine patch 0017: the first install fails unless the file has the lock's SHA-256 and version.
+                    "install_hash": f"sha256:{ublock.sha256}",
+                    "install_version": ublock.version,
                     "private_browsing": True,
                 }
             },
