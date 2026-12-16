@@ -11,8 +11,10 @@ Artificial passwords only.
 
 from __future__ import annotations
 
+import fcntl
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,12 +22,14 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from typing import NamedTuple
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
 from marionette import Marionette, MarionetteError
 from staged_mount import StagedMount
+from vault_interrupt import INTERRUPTED_MIGRATION
 
 from nulavio_launcher import profile
 from nulavio_launcher.vault import sodium, storage
@@ -38,6 +42,44 @@ READY = sodium.available() and storage.tools_available()
 
 def contains(directory: Path, needle: bytes) -> bool:
     return any(needle in p.read_bytes() for p in directory.rglob("*") if p.is_file())
+
+
+class LockRow(NamedTuple):
+    """One lock in /proc/locks. A lease's breaker (a process whose open waits for the lease to be given up) is listed
+    under the lease's row number, marked waiting, with no inode."""
+
+    row: str
+    waiting: bool
+    kind: str  # FLOCK, POSIX, OFDLCK, LEASE...
+    state: str  # ADVISORY for a lock; ACTIVE, BREAKING or BREAKER for a lease
+    pid: int
+    inode: int | None
+
+
+def lock_rows() -> list[LockRow]:
+    """The kernel's locks, read once. Matched by inode and PID, never by device: on Btrfs the device shown there is the
+    file system's, not the st_dev of a file in a subvolume."""
+    rows = []
+    for line in Path("/proc/locks").read_text().splitlines():
+        fields = line.split()
+        waiting = fields[1] == "->"
+        kind, state, _type, pid, where = fields[2 if waiting else 1 :][:5]
+        place = where.split(":")
+        rows.append(LockRow(fields[0], waiting, kind, state, int(pid), int(place[2]) if len(place) == 3 else None))
+    return rows
+
+
+def flock_by(pid: int, path: Path, *, waiting: bool = False) -> bool:
+    """Whether `pid` holds (or, `waiting`, waits for) a flock on the file now named `path`."""
+    try:
+        inode = os.stat(path, follow_symlinks=False).st_ino
+    except FileNotFoundError:
+        return False
+    return any(r.kind == "FLOCK" and r.waiting == waiting and r.pid == pid and r.inode == inode for r in lock_rows())
+
+
+def listing(folder: Path) -> tuple[int, list[str]]:
+    return os.lstat(folder).st_ino, sorted(p.name for p in folder.iterdir())
 
 
 def force_cleanup(tmp: Path) -> None:
@@ -332,6 +374,222 @@ class LockedGroupProfileTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertGreater(image.stat().st_size, 0)
         self.assertEqual(marker.read_text(), "keep")
+
+    def start_engine(self, folder: Path) -> subprocess.Popen:
+        """An engine started directly on the plain folder `folder` (--profile, as test_direct_start's) and kept running,
+        with Marionette on so that a test can see it opened the folder. Its process group, which this test started, is
+        killed after the test, the engine stopped or not."""
+        self.session.enable_marionette(folder)
+        process = self.session.track(
+            subprocess.Popen(
+                [str(self.session.engine.path), "--no-remote", "--profile", str(folder), "about:blank"],
+                env=self.session.env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                umask=0o077,  # not preexec_fn: this process runs the fixture server's thread
+                start_new_session=True,
+            )
+        )
+
+        def end() -> None:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=30)
+
+        self.addCleanup(end)
+        return process
+
+    def engine_in_init(self, name: str):
+        """An engine started on a new plain folder P and stopped inside nsToolkitProfileLock::Init: it holds
+        P.migrating.lock (patch 0018) and has not taken its profile lock yet. Not timed: this process holds a read lease
+        on P/.parentlock (F_SETLEASE), so the engine's open of that file for writing, the first step of its profile lock
+        (nsProfileLock::LockWithFcntl), waits in the kernel until the lease is given up. /proc/locks names the engine as
+        the lease's breaker, and it is sent SIGSTOP there, long before the kernel's lease-break-time would let it go on.
+        Returns P, the engine's process and PID, and `go_on`, which checks that the engine still holds the migration
+        lock, gives the lease up and sends SIGCONT."""
+        folder = self.session.tmp / name
+        folder.mkdir(mode=0o700)
+        (folder / "kept.txt").write_text("keep")
+        parentlock = folder / ".parentlock"
+        parentlock.touch(mode=0o600)
+        migration_lock = folder.with_name(name + ".migrating.lock")
+        # The kernel tells a lease's holder that an open waits for it with SIGIO, which would end this process.
+        self.addCleanup(signal.signal, signal.SIGIO, signal.signal(signal.SIGIO, signal.SIG_IGN))
+        lease = [os.open(parentlock, os.O_RDONLY | os.O_CLOEXEC)]
+
+        def give_up() -> None:
+            if lease:
+                os.close(lease.pop())
+
+        self.addCleanup(give_up)
+        fcntl.fcntl(lease[0], fcntl.F_SETLEASE, fcntl.F_RDLCK)  # raises when it cannot be had: never a silent pass
+        leased = os.fstat(lease[0]).st_ino
+        process = self.start_engine(folder)
+
+        def ours(pid: int) -> bool:
+            return pid == process.pid or pid in harness.descendants(process.pid)
+
+        def breaker() -> int | None:
+            if process.poll() is not None:
+                return -1
+            rows = lock_rows()
+            held = {r.row for r in rows if r.kind == "LEASE" and not r.waiting and r.pid == os.getpid() and r.inode == leased}
+            return next((r.pid for r in rows if r.kind == "LEASE" and r.waiting and r.row in held), None)
+
+        pid = harness.wait_until(breaker, timeout=90, interval=0.05)
+        self.assertTrue(pid and pid > 0, f"the engine never opened P/.parentlock (exit status {process.poll()})")
+        self.assertTrue(ours(pid), pid)
+        self.assertEqual(harness.signal_checked([pid], signal.SIGSTOP, ours), [pid])
+        self.assertTrue(harness.wait_until(lambda: (harness.proc_stat(pid) or ("gone",))[0] == "T", timeout=10, interval=0.05))
+        # Inside Init: the migration lock is the engine's, its profile lock (.parentlock, the lock link) not yet.
+        self.assertTrue(flock_by(pid, migration_lock), "the engine is at its profile lock without holding P.migrating.lock")
+        self.assertIsNone(profile.Profile(name=name, path=folder).running_pid(strict=True))
+
+        def go_on() -> None:
+            self.assertTrue(flock_by(pid, migration_lock), "the engine let P.migrating.lock go while it was stopped")
+            give_up()
+            self.assertEqual(harness.signal_checked([pid], signal.SIGCONT, ours), [pid])
+
+        return folder, process, pid, go_on
+
+    def test_engine_first_a_protection_waits_for_an_engine_taking_its_profile_lock(self):
+        """Engine first (#1037), the order test_direct_start's does not take: an engine on P inside
+        nsToolkitProfileLock::Init holds P.migrating.lock until it holds its profile lock (patch 0018). A protection
+        started then (storage.encrypt_existing, in a process of its own, as `nulavio vault encrypt` runs it) waits for
+        that lock and moves nothing. Once the engine has its profile lock and lets the migration lock go, the protection
+        reads P's engine under that lock and refuses (ProfileInUse), and the engine opens P as usual."""
+        if not harness.built_from_this_tree():
+            self.skipTest("needs an engine with patch 0018 (a build of this tree: NULAVIO_BUILT_FROM_TREE=1)")
+        folder, process, pid, go_on = self.engine_in_init("engine-first-protect")
+        staging = folder.with_name(folder.name + ".plaintext-migrating")
+        migration_lock = folder.with_name(folder.name + ".migrating.lock")
+        before = listing(folder)
+        script = self.session.tmp / "protect-engine-first.py"
+        script.write_text(INTERRUPTED_MIGRATION)  # "none": the whole protection, stopped nowhere
+        launcher = Path(storage.__file__).resolve().parents[2]
+        protection = subprocess.Popen(  # nosemgrep: nulavio-py-secret-in-argv -- artificial password of a throwaway test vault
+            [sys.executable, "-I", str(script), str(launcher), str(folder), "none", PASSWORD],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        def end() -> None:
+            if protection.poll() is None:
+                protection.kill()
+            protection.communicate(timeout=30)
+
+        self.addCleanup(end)
+        # It waits in the kernel for the engine's flock: /proc/locks lists it as that lock's waiter.
+        waits = harness.wait_until(
+            lambda: flock_by(protection.pid, migration_lock, waiting=True) or protection.poll() is not None,
+            timeout=60,
+            interval=0.05,
+        )
+        self.assertTrue(waits)
+        self.assertIsNone(protection.poll(), "the protection ended while the engine held the migration lock")
+        self.assertEqual(listing(folder), before)
+        self.assertFalse(staging.exists())
+        self.assertFalse(storage.Container(folder).root.exists())
+
+        go_on()
+        _out, err = protection.communicate(timeout=120)
+        self.assertEqual(protection.returncode, 1, err)
+        self.assertIn(f"ProfileInUse: profile '{folder.name}' is open (pid {pid})", err)
+        self.assertFalse(staging.exists())
+        self.assertFalse(storage.Container(folder).root.exists())
+        self.assertEqual(os.lstat(folder).st_ino, before[0])
+        self.assertEqual((folder / "kept.txt").read_text(), "keep")
+        client = self.session.connect(folder, process)
+        try:
+            self.assertEqual(client.chrome("return Services.dirsvc.get('ProfD', Ci.nsIFile).path;"), str(folder))
+            self.assertEqual(profile.Profile(name=folder.name, path=folder).running_pid(strict=True), pid)
+        finally:
+            client.quit()
+        self.assertEqual(process.wait(timeout=60), 0)
+
+    def test_engine_first_an_undo_refuses_while_an_engine_takes_its_profile_lock(self):
+        """Engine first (#1037), an interrupted protection's undo (storage.recover_interrupted): while an engine on P is
+        inside nsToolkitProfileLock::Init with P.migrating.lock held (patch 0018), the undo refuses as with a protection
+        running ("migrating", MigrationRunning) and settles nothing; once the engine holds its profile lock, it refuses
+        as "in-use" (EngineOnProfile). The staged folder is made by hand after the engine has looked for it, as
+        test_profile_chooser's test_02i makes one beside its engine: with patch 0018 no protection can leave one while
+        the engine holds that lock, and an engine that finds one does not start (test_direct_start)."""
+        if not harness.built_from_this_tree():
+            self.skipTest("needs an engine with patch 0018 (a build of this tree: NULAVIO_BUILT_FROM_TREE=1)")
+        folder, _process, pid, go_on = self.engine_in_init("engine-first-undo")
+        staging = folder.with_name(folder.name + ".plaintext-migrating")
+        migration_lock = folder.with_name(folder.name + ".migrating.lock")
+        staging.mkdir(mode=0o700)
+        (staging / "staged.txt").write_text("staged")
+        self.addCleanup(shutil.rmtree, staging, ignore_errors=True)
+        before = listing(folder)
+        staged = listing(staging)
+        with mock.patch.object(storage, "_undo", side_effect=AssertionError("undone under the engine")):
+            with self.assertRaises(storage.MigrationRunning):
+                storage.recover_interrupted(folder)
+            self.assertEqual(listing(folder), before)
+            self.assertEqual(listing(staging), staged)
+            self.assertEqual((staging / "staged.txt").read_bytes(), b"staged")
+            self.assertFalse(storage.Container(folder).root.exists())
+            go_on()
+            started = harness.wait_until(
+                lambda: profile.Profile(name=folder.name, path=folder).running_pid(strict=True) == pid, timeout=60, interval=0.05
+            )
+            self.assertTrue(started, "the engine did not take its profile lock")
+            self.assertTrue(harness.wait_until(lambda: not flock_by(pid, migration_lock), timeout=30, interval=0.05))
+            with self.assertRaises(storage.EngineOnProfile) as refused:
+                storage.recover_interrupted(folder)
+        self.assertEqual(refused.exception.code, "in-use")
+        self.assertIn(f"(pid {pid})", str(refused.exception))
+        self.assertEqual(os.lstat(folder).st_ino, before[0])
+        self.assertEqual((folder / "kept.txt").read_text(), "keep")
+        self.assertEqual(listing(staging), staged)
+        self.assertEqual((staging / "staged.txt").read_bytes(), b"staged")
+        self.assertFalse(storage.Container(folder).root.exists())
+
+    def test_engine_first_a_protection_and_an_undo_refuse_an_engine_on_the_profile(self):
+        """Engine first (#1037), once the engine has started on P and holds its profile lock: a protection
+        (storage.encrypt_existing, which reads P's engine again under the migration lock, #1478) refuses
+        (ProfileInUse), and so does an interrupted protection's undo (storage.recover_interrupted: "in-use",
+        EngineOnProfile, with a staged folder made by hand as in the test above). P stays where it is, the engine on it.
+        The launcher's reading of the engine's lock, not a patch's: so on any engine."""
+        folder = self.session.tmp / "engine-first-running"
+        folder.mkdir(mode=0o700)
+        (folder / "kept.txt").write_text("keep")
+        staging = folder.with_name(folder.name + ".plaintext-migrating")
+        process = self.start_engine(folder)
+        client = self.session.connect(folder, process)
+        try:
+            self.assertEqual(profile.Profile(name=folder.name, path=folder).running_pid(strict=True), process.pid)
+            inode = os.lstat(folder).st_ino
+            vault = Vault.create(storage.Container(folder).vault_path)
+            vault.add_password(PASSWORD, {"ops": 1, "mem": 8 * 1024 * 1024})
+            with self.assertRaises(profile.ProfileInUse) as in_use:
+                storage.encrypt_existing(folder, vault)
+            self.assertIn(f"is open (pid {process.pid})", str(in_use.exception))
+            self.assertFalse(staging.exists())
+            self.assertFalse(storage.Container(folder).root.exists())
+
+            staging.mkdir(mode=0o700)
+            (staging / "staged.txt").write_text("staged")
+            self.addCleanup(shutil.rmtree, staging, ignore_errors=True)
+            with (
+                mock.patch.object(storage, "_undo", side_effect=AssertionError("undone under the engine")),
+                self.assertRaises(storage.EngineOnProfile) as refused,
+            ):
+                storage.recover_interrupted(folder)
+            self.assertEqual(refused.exception.code, "in-use")
+            self.assertIn(f"(pid {process.pid})", str(refused.exception))
+            self.assertEqual(os.lstat(folder).st_ino, inode)
+            self.assertEqual((folder / "kept.txt").read_text(), "keep")
+            self.assertEqual(sorted(p.name for p in staging.iterdir()), ["staged.txt"])
+            self.assertEqual((staging / "staged.txt").read_bytes(), b"staged")
+            self.assertFalse(storage.Container(folder).root.exists())
+            self.assertEqual(client.chrome("return Services.dirsvc.get('ProfD', Ci.nsIFile).path;"), str(folder))
+        finally:
+            client.quit()
+        self.assertEqual(process.wait(timeout=60), 0)
 
     def test_engine_profile_menus_still_start_a_profile_without_a_password(self):
         """The lock check in front of launchInstance lets every other profile start as the engine meant."""
