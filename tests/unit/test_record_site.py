@@ -374,6 +374,60 @@ class WindowReadyTest(unittest.TestCase):
         self.assertEqual(reloads, 1)
 
 
+class SettingsPaneTest(unittest.TestCase):
+    """The Settings steps of the scenes on a fake chrome: what the page answers decides whether the scene goes on."""
+
+    BUTTON = "d.querySelector('#unlock')"
+
+    def point(self, in_view: bool):
+        chrome = unittest.mock.Mock(return_value=[100.0, 50.0, 1.5, in_view])
+        return record_site.prefs_point(unittest.mock.Mock(chrome=chrome), self.BUTTON)
+
+    def test_a_button_wholly_in_view_is_pointed_at_in_device_pixels(self):
+        self.assertEqual(self.point(True), (150.0, 75.0))
+
+    def test_a_button_not_wholly_in_view_fails_the_scene(self):
+        """The drawn cursor would point outside the frame (#1362)."""
+        with self.assertRaisesRegex(RuntimeError, r"not wholly in Settings' view: d\.querySelector\('#unlock'\)"):
+            self.point(False)
+
+    def pane(self, group):
+        """open_profiles_pane on a pane whose first-group check answers `group`; returns its error and the notes."""
+        rec = unittest.mock.Mock(notes=[])
+
+        def chrome(script):
+            if "nulavioHere" in script:
+                return group
+            return "moz-box-item" in script or None  # the pane is there; the other steps return nothing
+
+        with unittest.mock.patch.object(record_site.time, "sleep"):
+            try:
+                record_site.Scenes.open_profiles_pane(object.__new__(record_site.Scenes), rec, unittest.mock.Mock(chrome=chrome))
+                error = None
+            except RuntimeError as raised:
+                error = raised
+        return error, rec.notes
+
+    def test_a_pane_left_as_scrolled_notes_the_scroll(self):
+        self.assertEqual(self.pane([False, -12.0]), (None, [record_site.SETTINGS_NOTE]))
+        self.assertEqual(self.pane([False, 0.5]), (None, [record_site.SETTINGS_NOTE]))
+
+    def test_a_pane_scrolled_back_up_notes_that_too(self):
+        """#1362: the first scroll's note alone would say the list ends at the bottom, and it no longer does."""
+        self.assertEqual(self.pane([True, 0]), (None, [record_site.SETTINGS_NOTE, record_site.SETTINGS_BACK_NOTE]))
+
+    def test_a_first_group_still_under_the_search_field_fails_the_scene(self):
+        error, notes = self.pane([True, 3.0])
+        self.assertRegex(str(error), r"starts under the search field \(3\.0 px\)")
+        self.assertEqual(notes, [])
+
+    def test_a_group_or_search_field_not_found_says_so(self):
+        """A selector that matches nothing is not an overlap: the message names what was not found."""
+        error, notes = self.pane(None)
+        self.assertEqual(str(error), "Settings' first group or its search field was not found")
+        self.assertEqual(notes, [])
+
+
 class WatchTest(unittest.TestCase):
     """Recorder.watch on a fake clock: each frame takes 0.25 s."""
 
@@ -909,6 +963,9 @@ class SamplesTest(unittest.TestCase):
             self.assertIn(record_site.FIXTURE_NOTE, recording["notes"], key)
             in_settings = recording["scene"] in ("profile-opens", "protected-unlocks")
             self.assertEqual(record_site.SETTINGS_NOTE in recording["notes"], in_settings, key)
+            if record_site.SETTINGS_BACK_NOTE in recording["notes"]:  # it follows the scroll it says was undone
+                notes = recording["notes"]
+                self.assertEqual(notes.index(record_site.SETTINGS_BACK_NOTE), notes.index(record_site.SETTINGS_NOTE) + 1)
 
 
 class OutsideTheSuiteTest(unittest.TestCase):

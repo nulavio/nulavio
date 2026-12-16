@@ -616,6 +616,11 @@ SETTINGS_NOTE = (
     "Settings was scrolled by the script before the first frame, so that the list of profiles ends at the bottom"
     " (the search choice of a new profile, below it, lists providers)"
 )
+SETTINGS_BACK_NOTE = (
+    "that scroll left Settings' first group under its sticky search field, so the script then scrolled the pane back"
+    " up before the first frame until the group starts below the field: the list of profiles no longer ends at the"
+    " bottom, and the search choice of a new profile stays below the frame"
+)
 PASSWORD = "artificial pass 173"  # noqa: S105 -- a throwaway volume in a throwaway home
 SHELL = "resource://builtin-addons/nulavio-shell/modules"
 PRELUDE = (
@@ -1094,12 +1099,13 @@ class Scenes:
         return [c.format(first=t["first"], work=t["work"], bank=t["bank"]) for c in t["cap"][scene]]
 
     def open_profiles_pane(self, rec: Recorder, m) -> None:
-        """Settings at its Profiles pane in the selected tab, as Settings › Profiles shows it, scrolled so that the list
-        of profiles ends at the bottom: the new profile's search choice below it names providers, and a crop of that
-        list would show some of them and not the others (#173). Where the words above the list are longer (Brazilian
-        Portuguese since #941), that leaves the pane's first group, «Você está em», under the sticky search field: then
-        the pane is scrolled back up until the group starts below it, which moves the search choice further out of the
-        frame, never into it. A pane that cannot show the group whole fails the scene."""
+        """Settings at its Profiles pane in the selected tab, as Settings › Profiles shows it, with the new profile's
+        search choice below the frame: it names providers, and a crop of that list would show some of them and not the
+        others (#173). The pane is first scrolled so that the list of profiles ends at the bottom (SETTINGS_NOTE). Where
+        that leaves the pane's first group («Você está em», "You are in") under the sticky search field, as longer words
+        or rows above the list do, the pane is then scrolled back up until the group starts below the field
+        (SETTINGS_BACK_NOTE), which moves the search choice further out of the frame, never into it. A pane whose group
+        or search field is not found, or that cannot show the group whole, fails the scene."""
         m.navigate("about:preferences#nulavioProfiles")
         wait(
             lambda: m.chrome(PREFS_DOC + "return !!d?.querySelector('#nulavio-profile-list moz-box-item.nulavio-profile');"),
@@ -1109,22 +1115,28 @@ class Scenes:
         time.sleep(0.8)
         m.chrome(PREFS_DOC + "d.getElementById('nulavio-profile-new-template').scrollIntoView({block: 'end'});")
         time.sleep(0.3)
-        hidden = m.chrome(
+        found = m.chrome(
             PREFS_DOC
             + """const g = d.querySelector('setting-group[groupid="nulavioHere"]'), s = d.getElementById('search-container');
             if (!g || !s) return null;
             const under = () => s.getBoundingClientRect().bottom - g.getBoundingClientRect().top;
-            if (under() > 0) {
+            const back = under() > 0;
+            if (back) {
               g.style.scrollMarginTop = `${s.getBoundingClientRect().height}px`;
               g.scrollIntoView({block: 'start'});
               g.style.scrollMarginTop = '';
             }
-            return under();"""
+            return [back, under()];"""
         )
-        if hidden is None or hidden > 0.5:
+        if found is None:
+            raise RuntimeError("Settings' first group or its search field was not found")
+        back, hidden = found
+        if hidden > 0.5:
             raise RuntimeError(f"Settings' first group starts under the search field ({hidden} px)")
         time.sleep(0.3)
         rec.notes.append(SETTINGS_NOTE)
+        if back:
+            rec.notes.append(SETTINGS_BACK_NOTE)
 
     @staticmethod
     def row_button(name: str, action: str) -> str:
