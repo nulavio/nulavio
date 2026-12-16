@@ -386,7 +386,7 @@ class LockedGroupProfileTest(unittest.TestCase):
                 env=self.session.env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                preexec_fn=lambda: os.umask(0o077),
+                umask=0o077,  # not preexec_fn: this process runs the fixture server's thread
                 start_new_session=True,
             )
         )
@@ -524,10 +524,14 @@ class LockedGroupProfileTest(unittest.TestCase):
         (staging / "staged.txt").write_text("staged")
         self.addCleanup(shutil.rmtree, staging, ignore_errors=True)
         before = listing(folder)
+        staged = listing(staging)
         with mock.patch.object(storage, "_undo", side_effect=AssertionError("undone under the engine")):
             with self.assertRaises(storage.MigrationRunning):
                 storage.recover_interrupted(folder)
             self.assertEqual(listing(folder), before)
+            self.assertEqual(listing(staging), staged)
+            self.assertEqual((staging / "staged.txt").read_bytes(), b"staged")
+            self.assertFalse(storage.Container(folder).root.exists())
             go_on()
             started = harness.wait_until(
                 lambda: profile.Profile(name=folder.name, path=folder).running_pid(strict=True) == pid, timeout=60, interval=0.05
@@ -540,7 +544,9 @@ class LockedGroupProfileTest(unittest.TestCase):
         self.assertIn(f"(pid {pid})", str(refused.exception))
         self.assertEqual(os.lstat(folder).st_ino, before[0])
         self.assertEqual((folder / "kept.txt").read_text(), "keep")
-        self.assertEqual(sorted(p.name for p in staging.iterdir()), ["staged.txt"])
+        self.assertEqual(listing(staging), staged)
+        self.assertEqual((staging / "staged.txt").read_bytes(), b"staged")
+        self.assertFalse(storage.Container(folder).root.exists())
 
     def test_engine_first_a_protection_and_an_undo_refuse_an_engine_on_the_profile(self):
         """Engine first (#1037), once the engine has started on P and holds its profile lock: a protection
@@ -578,6 +584,8 @@ class LockedGroupProfileTest(unittest.TestCase):
             self.assertEqual(os.lstat(folder).st_ino, inode)
             self.assertEqual((folder / "kept.txt").read_text(), "keep")
             self.assertEqual(sorted(p.name for p in staging.iterdir()), ["staged.txt"])
+            self.assertEqual((staging / "staged.txt").read_bytes(), b"staged")
+            self.assertFalse(storage.Container(folder).root.exists())
             self.assertEqual(client.chrome("return Services.dirsvc.get('ProfD', Ci.nsIFile).path;"), str(folder))
         finally:
             client.quit()
