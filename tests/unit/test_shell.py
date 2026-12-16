@@ -1769,7 +1769,8 @@ class PortugueseWordPairsTest(unittest.TestCase):
         # A new page, panel or card string with a plain pair fails here: join it, or say why it stays plain.
         messages = {k: v["message"] for k, v in locale("pt_BR").items()}
         settings = "\n".join(p.read_text(encoding="utf-8") for p in sorted((SHELL / "settings").rglob("*")) if p.is_file())
-        on_settings = {key for key in messages if re.search(rf"\b{key}\b", settings)}
+        # Named as a string or in a data-i18n attribute ("placeholder:key"), not merely a variable of the same name.
+        on_settings = {key for key in messages if re.search(rf"[\"'`:]{key}[\"'`]", settings)}
         self.assertEqual(sorted(on_settings & set(self.JOINED)), [])
         self.assertEqual(sorted(set(self.PLAIN) & (on_settings | set(self.JOINED))), [])
         for key, message in messages.items():
