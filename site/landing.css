@@ -337,9 +337,10 @@ ul.unlock .soon b { color: var(--nv-color-text-secondary); }
 .guard-plate { display: flex; align-items: flex-end; padding-bottom: 0; overflow: clip; }
 /* The plate's floor cuts the capture under its last plain line and above the first finding's box (a certificate
    authority): the landing keeps the plain words and leaves the technical detail to the product. 12.8 % of the
-   picture's width is 50 px at true size; in pt and in en the box starts 48 to 50 px above the capture's end. */
-/* 396 px: the capture's 394 css px and its hairline outside them, so at its true size no pixel is scaled. */
-.guard-plate picture { display: block; width: 396px; max-width: 100%; }
+   picture's width is 52 px at true size; in pt and in en the box, its edge's shading included, starts 48 to 52 px
+   above the capture's end, and the last plain line ends 67 px or more above it (the run of 2026-12-16). */
+/* 408 px: the capture's 406 css px and its hairline outside them, so at its true size no pixel is scaled. */
+.guard-plate picture { display: block; width: 408px; max-width: 100%; }
 .guard-plate img {
   width: 100%; margin-bottom: -12.8%; border: 1px solid var(--nv-color-border-subtle); border-bottom: 0;
   border-radius: var(--nv-radius-md) var(--nv-radius-md) 0 0; box-shadow: var(--nv-elevation-2);
@@ -598,10 +599,10 @@ select.field { appearance: auto; }
   .top-inner { min-height: 64px; }
   .top-nav .wide { display: none; }
   .plate { padding: 14px; }
-  /* The Guard capture fills the card's width up to its true size (396 px with its hairline, never enlarged:
-     at 390 px it is about 0.78 of it) and is cut by one line. */
+  /* The Guard capture fills the card's width up to its true size (408 px with its hairline, never enlarged:
+     at 390 px it is about 0.74 of it) and is cut by one line. */
   .guard-plate { padding: 0; background: none; border-radius: 0; border-bottom: 1px solid var(--nv-color-border-subtle); }
-  .guard-plate picture { width: 100%; max-width: 396px; }
+  .guard-plate picture { width: 100%; max-width: 408px; }
   .guard-plate img { box-shadow: none; }
   .tile { width: 72px; height: 72px; }
 }
@@ -610,7 +611,7 @@ select.field { appearance: auto; }
    every word whole; the crop ends left of the address bar and runs off the right edge like the wide one. */
 @media (width < 520px) {
   .hero-shot { height: 232px; }
-  .hero-shot picture { width: 437px; }
+  .hero-shot picture { width: 438px; }
 }
 
 /* Narrow phones (below 380 px): three columns no longer hold "Trabalho" or "extensões", so each lane lies down:

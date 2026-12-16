@@ -1383,6 +1383,12 @@ class SiteTest(unittest.TestCase):
         self.assertEqual(len(widths), 1)
         self.assertIn(f".guard-plate picture {{ display: block; width: {widths.pop() + 2}px; max-width: 100%; }}", landing)
         self.assertRegex(landing, r"\.guard-plate img \{\s*width: 100%;[^}]*border: 1px solid")
+        # The phone hero's corner has no frame and sits at its true size too: a box one px narrower than the crop
+        # (437 px for the 438 px corner of the 162.0 run) resampled every glyph of the band and the tab list.
+        corner = {f["width"] // f["scale"] for f in manifest["files"] if f["file"].startswith("window-corner-")}
+        self.assertEqual(len(corner), 1)
+        phone = [d for m, s, d in css_rules(landing) if m == "@media (width < 520px)" and s == ".hero-shot picture"]
+        self.assertEqual(phone, [{"width": f"{corner.pop()}px"}])
 
     def test_no_landing_capture_is_drawn_wider_than_its_true_size(self):
         # site/AGENTS.md: a capture is never enlarged. A rule that sets a capture box's width replaces the width of
@@ -1686,6 +1692,43 @@ class SiteTest(unittest.TestCase):
                     self.assertNotEqual(spaces[-1:], ["nowrap"], "its label can wrap")
                     self.assertNotIn("nowrap", [d.get("white-space") for m, d in reaching if m and "print" not in m])
 
+    def test_portuguese_word_pairs_keep_together_on_the_short_pages(self):
+        """#1552: a line may break at the hyphen of a Portuguese pair, leaving «e-» at a line's end and «mail» or «lo.»
+        alone on the next one (the link page's button «Apagar meu e-mail» at 320 and 375 px with a 32 px minimum
+        font; the waitlist pages' paragraphs at 320 and 375 px without one). On the landing and the waitlist pages
+        every pair in the text has a word joiner (U+2060) after its hyphen: it is not drawn, and find in the page
+        still matches the plain pair. Never in an attribute, and never on another page or in English."""
+        pair = re.compile(r"[^\W\d_]-[^\W\d_]")
+        hidden = {"head", "script", "style", "svg", "code", "pre"}
+        short = {**LANDING, **WAITLIST, **LINK}
+        for page, locale in short.items():
+            tree = self.tree(page)
+            words = []
+            for node in tree.all():
+                with self.subTest(page=page, tag=node.tag):
+                    self.assertNotIn("\u2060", "".join(str(v) for v in node.attrs.values()))
+                if node.tag in hidden or any(p.tag in hidden for p in iter_parents(node)):
+                    continue
+                words += [c for c in node.children if isinstance(c, str)]
+            text = "\n".join(words)
+            with self.subTest(page=page):
+                self.assertNotIn("\u2060", "".join(n.text() for n in tree.all("head")), "not in the title")
+                if locale == "pt-BR":
+                    self.assertEqual(pair.findall(text), [], "every pair has its joiner")
+                    self.assertIn("e-\u2060mail", text)
+                else:
+                    self.assertNotIn("\u2060", text)
+                # The joiner sits only between a hyphen and the letter after it.
+                self.assertEqual(re.findall(r"(?<![^\W\d_]-)\u2060|\u2060(?![^\W\d_])", text), [])
+        button = next(n for n in self.tree("lista/link/index.html").all("button"))
+        self.assertEqual(button.text(), "Apagar meu e-\u2060mail")
+        self.assertIn(f"“{button.text()}”", self.tree("lista/index.html").root.text())
+        for path in sorted(self.out.rglob("*.html")):
+            page = path.relative_to(self.out).as_posix()
+            if page not in short:
+                with self.subTest(page=page):
+                    self.assertNotIn("\u2060", html_module.unescape(self.read(page)))
+
     def test_forced_colours_draw_the_landings_route_with_system_colours(self):
         """#902: forced colours paint every background as Canvas and drop gradients, so a mark the landing draws
         only with a background (a pseudo-element with no text) is lost while the text stays. Each one is drawn
@@ -1871,7 +1914,7 @@ class SiteTest(unittest.TestCase):
                 taken = {"en-US": "takes the laptop", "pt-BR": "levar o notebook"}[locale]
                 opening = next(" ".join(n.text().split()) for n in vault.walk() if n.tag == "p" and taken in n.text())
                 qualified = {"en-US": "or other files without one of its ways to open it.",
-                             "pt-BR": "nem os outros arquivos dele sem uma das formas de abri-lo."}  # fmt: skip
+                             "pt-BR": "nem os outros arquivos dele sem uma das formas de abri-\u2060lo."}  # fmt: skip
                 self.assertTrue(opening.endswith(qualified[locale]), opening)
         # #1188: Mullvad's and Tor's "strongest" ranks PrivacyTests.org's published browsers, not Nulavio's
         # results, which were measured apart: both cells name that source, its edition and the score.

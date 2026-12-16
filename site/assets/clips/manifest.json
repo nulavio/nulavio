@@ -22,7 +22,7 @@
     "profile-opens-pt-BR": {
       "scene": "profile-opens",
       "locale": "pt-BR",
-      "duration_s": 11.367,
+      "duration_s": 11.333,
       "video_px": [
         1280,
         800
@@ -45,9 +45,9 @@
       "loop_ms": 5000,
       "cuts": [
         {
-          "t": 3.943,
+          "t": 3.922,
           "to": "Trabalho",
-          "real_seconds_cut": 14.6
+          "real_seconds_cut": 9.0
         }
       ],
       "transcript": "Na tela: Configurações › Perfis, com «Pessoal» e «Trabalho»; clique em Abrir no «Trabalho»; a janela do «Trabalho» abre, com a faixa «Trabalho · Sem senha».",
@@ -57,62 +57,64 @@
           "text": "Em Configurações › Perfis, cada parte da vida tem o seu perfil."
         },
         {
-          "t": 3.943,
+          "t": 3.933,
           "text": "«Trabalho» abre numa janela só dele, com cor e nome próprios."
         },
         {
-          "t": 7.343,
+          "t": 7.333,
           "text": "Histórico, logins e cookies do «Trabalho» ficam separados dos do «Pessoal»."
         }
       ],
       "notes": [
+        "the personal profile's avatar and colour were set by the script to the personal template's (heart, lima) before the scene (NulavioProfiles.update): the engine gives the first profile of a group a random avatar",
         "Settings was scrolled by the script before the first frame, so that the list of profiles ends at the bottom (the search choice of a new profile, below it, lists providers)",
+        "that scroll left Settings' first group under its sticky search field, so the script then scrolled the pane back up before the first frame until the group starts below the field: the list of profiles no longer ends at the bottom, and the search choice of a new profile stays below the frame",
         "the work profile was created by the script (NulavioProfiles.create, template work) before the scene",
         "the tabs each window opened with were replaced by the script with fixture pages on loopback before that window's first frame (a window's own first page, the new tab, names a search engine)"
       ],
       "capture": {
-        "utc": "2026-11-28T03:50:07Z",
-        "buildid": "20261119020726",
-        "firefox": "160.0.1",
-        "script_blob": "2976ad4efa9f1d74e217d79dece73e413acc69a9"
+        "utc": "2026-12-16T05:23:38Z",
+        "buildid": "20261212110504",
+        "firefox": "162.0",
+        "script_blob": "69486548baa1fd9ebe9fd071092a38c3d69d1676"
       },
       "composed": {
-        "utc": "2026-12-12T00:54:55Z",
-        "commit": "204950e",
+        "utc": "2026-12-16T05:24:47Z",
+        "commit": "d9bfe74",
         "worktree_clean": true
       },
       "files": [
         {
           "file": "profile-opens-pt-BR.webm",
-          "bytes": 183774,
-          "sha256": "577b5796659cb908dd50ecc5d98d036373eb024308c7738ebde73e1336e9da5c"
+          "bytes": 186573,
+          "sha256": "17cbf55a579ac66afcd18b1d1e4f8ce73883630c3a8190ca09b5d805652d5eef"
         },
         {
           "file": "profile-opens-pt-BR.mp4",
-          "bytes": 293229,
-          "sha256": "3478da3e722da2477c750ae4034b6549704f16be27d1faee2f324f05524b8b7b"
+          "bytes": 284963,
+          "sha256": "79836d929eff8fb96b46f14e3643739a3858331e77f239f66358c1d54b9e4a09"
         },
         {
           "file": "profile-opens-pt-BR-loop.webp",
-          "bytes": 39568,
-          "sha256": "0b1ec908eaeec0c4c929949dc941958028ad008d08443b5945340f01da33a60c"
+          "bytes": 40098,
+          "sha256": "910d5cc5d31918bd0bd0555c19c976f8623fcb0f27b7b2cef7b4f9b32b525fba"
         },
         {
           "file": "profile-opens-pt-BR-poster.webp",
-          "bytes": 34178,
-          "sha256": "866768b0841f936cf8b65e79f3037d001756be972fc5d04009bef1be21b65c2b"
+          "bytes": 35162,
+          "sha256": "fef1b9a1e06c4222bad8104cec9b04f1672b2a629142e13c14a46a46e7e90dec"
         },
         {
           "file": "profile-opens-pt-BR.vtt",
           "bytes": 321,
-          "sha256": "e5087a23ef089faf5d56f79cadea0afd8e77d3bad589fa23591240d6a3ceae26"
+          "sha256": "5a16e7f6fe34af03cd8f299d46ef27359c8abdfa77e54bf4afe5acd67e3ddac2"
         }
       ]
     },
     "profile-opens-en-US": {
       "scene": "profile-opens",
       "locale": "en-US",
-      "duration_s": 11.4,
+      "duration_s": 11.3,
       "video_px": [
         1280,
         800
@@ -127,7 +129,7 @@
         1280,
         800
       ],
-      "frames_captured": 10,
+      "frames_captured": 19,
       "loop_s": [
         1.8,
         6.8
@@ -135,9 +137,9 @@
       "loop_ms": 5000,
       "cuts": [
         {
-          "t": 3.999,
+          "t": 3.893,
           "to": "Work",
-          "real_seconds_cut": 24.4
+          "real_seconds_cut": 9.1
         }
       ],
       "transcript": "On screen: Settings › Profiles, with “Personal” and “Work”; a click on Open for “Work”; the “Work” window opens, its band reading “Work · No password”.",
@@ -147,55 +149,56 @@
           "text": "In Settings › Profiles, each part of life has a profile of its own."
         },
         {
-          "t": 3.999,
+          "t": 3.9,
           "text": "“Work” opens in its own window, with its own colour and name."
         },
         {
-          "t": 7.399,
+          "t": 7.3,
           "text": "“Work” keeps its history, logins and cookies apart from “Personal”."
         }
       ],
       "notes": [
+        "the personal profile's avatar and colour were set by the script to the personal template's (heart, lima) before the scene (NulavioProfiles.update): the engine gives the first profile of a group a random avatar",
         "Settings was scrolled by the script before the first frame, so that the list of profiles ends at the bottom (the search choice of a new profile, below it, lists providers)",
         "the work profile was created by the script (NulavioProfiles.create, template work) before the scene",
         "the tabs each window opened with were replaced by the script with fixture pages on loopback before that window's first frame (a window's own first page, the new tab, names a search engine)"
       ],
       "capture": {
-        "utc": "2026-11-28T03:49:29Z",
-        "buildid": "20261119020726",
-        "firefox": "160.0.1",
-        "script_blob": "2976ad4efa9f1d74e217d79dece73e413acc69a9"
+        "utc": "2026-12-16T05:23:13Z",
+        "buildid": "20261212110504",
+        "firefox": "162.0",
+        "script_blob": "69486548baa1fd9ebe9fd071092a38c3d69d1676"
       },
       "composed": {
-        "utc": "2026-12-12T00:54:55Z",
-        "commit": "204950e",
+        "utc": "2026-12-16T05:24:47Z",
+        "commit": "d9bfe74",
         "worktree_clean": true
       },
       "files": [
         {
           "file": "profile-opens-en-US.webm",
-          "bytes": 151461,
-          "sha256": "de9f5d65c7bd0d1807f4214e33419162d77e7421b3792104c454e57d65164310"
+          "bytes": 178494,
+          "sha256": "5fd7d8d1816bdcd153cb423526eb31be13741bb868bbb0f53a3b18596ea8ffa4"
         },
         {
           "file": "profile-opens-en-US.mp4",
-          "bytes": 225908,
-          "sha256": "b5c8b2e4e516ba1c0754bdabbd64e6f1e0698055cebba80a83d25c36cc918b52"
+          "bytes": 277844,
+          "sha256": "717f40d78683b449320dacd2b228dfb37d9bb345627e7ff6af4f340fb4dc78eb"
         },
         {
           "file": "profile-opens-en-US-loop.webp",
-          "bytes": 37310,
-          "sha256": "3cb40c3fbd7f51974dff9ff036bc78c935f13712998da0c94d821a185cad2129"
+          "bytes": 39290,
+          "sha256": "21246a2fa215051123f5aeb73cc6e9a583659fd15155577b95a93fe1c03556eb"
         },
         {
           "file": "profile-opens-en-US-poster.webp",
-          "bytes": 31782,
-          "sha256": "5b064fe164240b68d60515219245b778a3157dba7a3c37599c84ae69600e1383"
+          "bytes": 32538,
+          "sha256": "0c39826a382bb1b2343f1090c5ab7b319bd646624d27c7944666f9cd17372412"
         },
         {
           "file": "profile-opens-en-US.vtt",
           "bytes": 318,
-          "sha256": "7743a10393b2dbe5bbefb0792e160186defaaef9e04999e93e2d07978420799b"
+          "sha256": "6cd0279a7b11c1dd4f17db88e7e46ca7a1e31e6598acd91ee901e20c43fe5788"
         }
       ]
     },
@@ -217,7 +220,7 @@
         1280,
         800
       ],
-      "frames_captured": 52,
+      "frames_captured": 55,
       "loop_s": [
         3.07,
         8.07
@@ -225,27 +228,28 @@
       "loop_ms": 5000,
       "cuts": [
         {
-          "t": 6.451,
+          "t": 6.442,
           "to": "Trabalho",
-          "real_seconds_cut": 0.8
+          "real_seconds_cut": 1.1
         }
       ],
-      "transcript": "Na tela: no perfil «Pessoal», o endereço «http://localhost:45807/intranet» é digitado; ele abre na janela do «Trabalho», cuja faixa diz «Aberto pela sua regra · Mudar».",
+      "transcript": "Na tela: no perfil «Pessoal», o endereço «http://localhost:32863/intranet» é digitado; ele abre na janela do «Trabalho», cuja faixa diz «Aberto pela sua regra · Mudar».",
       "captions": [
         {
           "t": 0.0,
           "text": "Uma regra manda a intranet do trabalho para o «Trabalho»."
         },
         {
-          "t": 3.07,
+          "t": 3.1,
           "text": "No perfil «Pessoal», digita-se o endereço dela."
         },
         {
-          "t": 6.451,
+          "t": 6.467,
           "text": "O link abre na janela do «Trabalho», e a faixa diz que foi a sua regra."
         }
       ],
       "notes": [
+        "the personal profile's avatar and colour were set by the script to the personal template's (heart, lima) before the scene (NulavioProfiles.update): the engine gives the first profile of a group a random avatar",
         "the work profile was created by the script (NulavioProfiles.create, template work) before the scene",
         "the routing rule (localhost opens in the work profile) was added by the script before the scene",
         "the personal profile's search engine was set by the script to a local test engine on loopback",
@@ -253,48 +257,48 @@
         "the tabs each window opened with were replaced by the script with fixture pages on loopback before that window's first frame (a window's own first page, the new tab, names a search engine)"
       ],
       "capture": {
-        "utc": "2026-11-28T03:48:42Z",
-        "buildid": "20261119020726",
-        "firefox": "160.0.1",
-        "script_blob": "2976ad4efa9f1d74e217d79dece73e413acc69a9"
+        "utc": "2026-12-16T05:22:49Z",
+        "buildid": "20261212110504",
+        "firefox": "162.0",
+        "script_blob": "69486548baa1fd9ebe9fd071092a38c3d69d1676"
       },
       "composed": {
-        "utc": "2026-12-12T00:54:55Z",
-        "commit": "204950e",
+        "utc": "2026-12-16T05:24:47Z",
+        "commit": "d9bfe74",
         "worktree_clean": true
       },
       "files": [
         {
           "file": "link-routed-pt-BR.webm",
-          "bytes": 195546,
-          "sha256": "414e51f7abe69e9b461e97639aac8b85a04e86a3245dfa6b2d316e7a26375259"
+          "bytes": 202194,
+          "sha256": "032ee168e79caec7d36c807a1bd0153ceb7c0f644ac46bfd396f85a557dd9ee3"
         },
         {
           "file": "link-routed-pt-BR.mp4",
-          "bytes": 305822,
-          "sha256": "ce30a4f313dc77f0c320d016ccc11d567f5ce43b5154aa3e1cf8eaeacd190296"
+          "bytes": 315062,
+          "sha256": "ea6b1ad7e21cb2cb1729369bc8645f7f5ca3d41ff789093195f84dba96042b10"
         },
         {
           "file": "link-routed-pt-BR-loop.webp",
-          "bytes": 42926,
-          "sha256": "d81aa5a56a52d36e3927afbfa8b406eb67e4fab18af8babf34203c904daf2838"
+          "bytes": 45280,
+          "sha256": "f2a376fd3ccf969515cbc6d9313628acba07687de25a672041b6f59dec8c4eec"
         },
         {
           "file": "link-routed-pt-BR-poster.webp",
-          "bytes": 35158,
-          "sha256": "5006f6b7131bf6198a1304ed84fe5fa90d473060358232e46c70584fa49a1916"
+          "bytes": 35710,
+          "sha256": "5b5b01f2985c2dcd8c16cc3e617ff713299cc61fc1d8b07e3d9cc4719702182e"
         },
         {
           "file": "link-routed-pt-BR.vtt",
           "bytes": 291,
-          "sha256": "1cc84b6f9a4f998aa7345d422885aff31f77c9e8472ac35b4dd36e31bdf4ca18"
+          "sha256": "3a75efa60faf2a8ad020d28bf4d51bb2af23306ceb059617ca01026f98c9b53b"
         }
       ]
     },
     "link-routed-en-US": {
       "scene": "link-routed",
       "locale": "en-US",
-      "duration_s": 11.7,
+      "duration_s": 11.733,
       "video_px": [
         1280,
         800
@@ -309,7 +313,7 @@
         1280,
         800
       ],
-      "frames_captured": 46,
+      "frames_captured": 55,
       "loop_s": [
         3.07,
         8.07
@@ -317,27 +321,28 @@
       "loop_ms": 5000,
       "cuts": [
         {
-          "t": 6.399,
+          "t": 6.407,
           "to": "Work",
-          "real_seconds_cut": 0.9
+          "real_seconds_cut": 1.1
         }
       ],
-      "transcript": "On screen: in the “Personal” profile, the address “http://localhost:43465/intranet” is typed; it opens in the “Work” window, whose band says “Opened by your rule · Change”.",
+      "transcript": "On screen: in the “Personal” profile, the address “http://localhost:36189/intranet” is typed; it opens in the “Work” window, whose band says “Opened by your rule · Change”.",
       "captions": [
         {
           "t": 0.0,
           "text": "A rule sends the work intranet to the “Work” profile."
         },
         {
-          "t": 3.07,
+          "t": 3.1,
           "text": "In the “Personal” profile, its address is typed."
         },
         {
-          "t": 6.399,
+          "t": 6.433,
           "text": "The link opens in the “Work” window, and the band says the rule did it."
         }
       ],
       "notes": [
+        "the personal profile's avatar and colour were set by the script to the personal template's (heart, lima) before the scene (NulavioProfiles.update): the engine gives the first profile of a group a random avatar",
         "the work profile was created by the script (NulavioProfiles.create, template work) before the scene",
         "the routing rule (localhost opens in the work profile) was added by the script before the scene",
         "the personal profile's search engine was set by the script to a local test engine on loopback",
@@ -345,48 +350,48 @@
         "the tabs each window opened with were replaced by the script with fixture pages on loopback before that window's first frame (a window's own first page, the new tab, names a search engine)"
       ],
       "capture": {
-        "utc": "2026-11-28T03:48:01Z",
-        "buildid": "20261119020726",
-        "firefox": "160.0.1",
-        "script_blob": "2976ad4efa9f1d74e217d79dece73e413acc69a9"
+        "utc": "2026-12-16T05:22:23Z",
+        "buildid": "20261212110504",
+        "firefox": "162.0",
+        "script_blob": "69486548baa1fd9ebe9fd071092a38c3d69d1676"
       },
       "composed": {
-        "utc": "2026-12-12T00:54:55Z",
-        "commit": "204950e",
+        "utc": "2026-12-16T05:24:47Z",
+        "commit": "d9bfe74",
         "worktree_clean": true
       },
       "files": [
         {
           "file": "link-routed-en-US.webm",
-          "bytes": 184946,
-          "sha256": "b6594284bf9aaedd70e1a0767a2c2c72f7d0a208f50356e3eb1963c46bc83aec"
+          "bytes": 193254,
+          "sha256": "75f6d069a0ffe3501fb946bf75a3f1b99d6f496b07fb35f63d2264b740d97600"
         },
         {
           "file": "link-routed-en-US.mp4",
-          "bytes": 294197,
-          "sha256": "f693177558ab591b3ec91707d03b7572dcd95cc479098f1631bed9818a1d4974"
+          "bytes": 296873,
+          "sha256": "2aa29c840aeec30d0fc698e7f0dea4d7b0fb4db305b869386c8634182d11d12e"
         },
         {
           "file": "link-routed-en-US-loop.webp",
-          "bytes": 39512,
-          "sha256": "c4a2e42d0d824b3484de2e334f00264d0676ffd31392bd3079daf54f583457bd"
+          "bytes": 42918,
+          "sha256": "8e640c77cde02486c474c15d12cb1744ef52434e4c7dbb2c4eaaf04940ecc140"
         },
         {
           "file": "link-routed-en-US-poster.webp",
-          "bytes": 32602,
-          "sha256": "de5c4449f304b7556a36c9e9cb2582d0aadb7bb584846c051c5ab6fb5790b3c1"
+          "bytes": 32952,
+          "sha256": "eaaf2092ed25ebc9daeb7119a183521d0c2abd4504678e17d5cb03ed248cd6a8"
         },
         {
           "file": "link-routed-en-US.vtt",
           "bytes": 293,
-          "sha256": "939911a714b992888b182d25ea78dd69cd4efc7f1514096fdfe92c67a7984852"
+          "sha256": "6d3fec337624e8ada1cfe9039e9e3f75be2b2d3fc3fbd869afc2e1f813fb96e6"
         }
       ]
     },
     "protected-unlocks-pt-BR": {
       "scene": "protected-unlocks",
       "locale": "pt-BR",
-      "duration_s": 12.9,
+      "duration_s": 13.233,
       "video_px": [
         1280,
         800
@@ -401,17 +406,17 @@
         1280,
         800
       ],
-      "frames_captured": 54,
+      "frames_captured": 55,
       "loop_s": [
-        6.811,
-        11.811
+        6.818,
+        11.818
       ],
       "loop_ms": 5000,
       "cuts": [
         {
-          "t": 9.29,
+          "t": 9.606,
           "to": "Bancos",
-          "real_seconds_cut": 16.5
+          "real_seconds_cut": 14.1
         }
       ],
       "transcript": "Na tela: Configurações › Perfis, com «Bancos» bloqueado; clique em Desbloquear; a página de desbloqueio pede a senha, que é digitada; ela diz «Bancos está desbloqueado e abrindo. Ele volta a bloquear quando você fechar a última janela dele.»; a janela do «Bancos» abre, com a faixa «Bancos · Protegido».",
@@ -421,62 +426,64 @@
           "text": "O perfil «Bancos» é protegido: os arquivos dele ficam cifrados enquanto está bloqueado."
         },
         {
-          "t": 4.516,
+          "t": 4.533,
           "text": "Para abri-lo, a senha do perfil."
         },
         {
-          "t": 9.29,
+          "t": 9.633,
           "text": "Desbloqueado, ele abre na sua própria janela."
         }
       ],
       "notes": [
+        "the personal profile's avatar and colour were set by the script to the personal template's (heart, lima) before the scene (NulavioProfiles.update): the engine gives the first profile of a group a random avatar",
         "Settings was scrolled by the script before the first frame, so that the list of profiles ends at the bottom (the search choice of a new profile, below it, lists providers)",
+        "that scroll left Settings' first group under its sticky search field, so the script then scrolled the pane back up before the first frame until the group starts below the field: the list of profiles no longer ends at the bottom, and the search choice of a new profile stays below the frame",
         "the protected profile was created by the script (NulavioVault.createProtected, an artificial password), then unlocked and locked again once to write its recording prefs inside its volume",
         "the tabs each window opened with were replaced by the script with fixture pages on loopback before that window's first frame (a window's own first page, the new tab, names a search engine)"
       ],
       "capture": {
-        "utc": "2026-11-28T03:51:35Z",
-        "buildid": "20261119020726",
-        "firefox": "160.0.1",
-        "script_blob": "2976ad4efa9f1d74e217d79dece73e413acc69a9"
+        "utc": "2026-12-16T05:24:45Z",
+        "buildid": "20261212110504",
+        "firefox": "162.0",
+        "script_blob": "69486548baa1fd9ebe9fd071092a38c3d69d1676"
       },
       "composed": {
-        "utc": "2026-12-12T00:54:55Z",
-        "commit": "204950e",
+        "utc": "2026-12-16T05:24:47Z",
+        "commit": "d9bfe74",
         "worktree_clean": true
       },
       "files": [
         {
           "file": "protected-unlocks-pt-BR.webm",
-          "bytes": 282346,
-          "sha256": "e1b0f05d61964e1225e5fd7a514a1c87db067fa2e8eaf21670004278afc51bed"
+          "bytes": 284189,
+          "sha256": "69a60df903b8e8935709452b7b73bc0bf1b06de47bbcdc4b1246fd91513c19be"
         },
         {
           "file": "protected-unlocks-pt-BR.mp4",
-          "bytes": 421880,
-          "sha256": "7e06dc8f39a3cf8d447d01149233433e0c6c0ff299750af2b4e2e9dd7258421a"
+          "bytes": 434505,
+          "sha256": "86dc5e1f72e208bee1a406cbe214465477ff554afc65a67c8f640803199d5da8"
         },
         {
           "file": "protected-unlocks-pt-BR-loop.webp",
-          "bytes": 37000,
-          "sha256": "28196fd140016f4ed3ffe9bdfe0db0bcb0007cbcf30a0d508b6f8913a530a7c9"
+          "bytes": 37078,
+          "sha256": "d49e6e84ad89b1eae497f2c014f737926d820dd278e9dfb4bb446c1dba58e897"
         },
         {
           "file": "protected-unlocks-pt-BR-poster.webp",
-          "bytes": 26506,
-          "sha256": "f6b2e6e7b742174818d41b6bc66a408b0a3e5fefe289e09d9068d6d791defb15"
+          "bytes": 27294,
+          "sha256": "41637f445d19db127db7c59279890c5143bb7f615ef7729b799b21aa5b95588d"
         },
         {
           "file": "protected-unlocks-pt-BR.vtt",
           "bytes": 278,
-          "sha256": "4a887d90b71f376400060da697b4a1102de1b2201f164937653fc9128f546d1f"
+          "sha256": "2b64eaa8a8ca952cc88ade2cd152dcaacc23aed84e71900f68733b0a8315debb"
         }
       ]
     },
     "protected-unlocks-en-US": {
       "scene": "protected-unlocks",
       "locale": "en-US",
-      "duration_s": 12.933,
+      "duration_s": 13.133,
       "video_px": [
         1280,
         800
@@ -491,17 +498,17 @@
         1280,
         800
       ],
-      "frames_captured": 51,
+      "frames_captured": 53,
       "loop_s": [
-        6.771,
-        11.771
+        6.886,
+        11.886
       ],
       "loop_ms": 5000,
       "cuts": [
         {
-          "t": 9.311,
+          "t": 9.528,
           "to": "Banking",
-          "real_seconds_cut": 21.6
+          "real_seconds_cut": 10.4
         }
       ],
       "transcript": "On screen: Settings › Profiles, with “Banking” locked; a click on Unlock; the unlock page asks for the password, which is typed; it says “Banking is unlocked and opening. It locks again when you close its last window.”; the “Banking” window opens, its band reading “Banking · Protected”.",
@@ -511,55 +518,57 @@
           "text": "The “Banking” profile is protected: its files stay encrypted while it is locked."
         },
         {
-          "t": 4.476,
+          "t": 4.6,
           "text": "To open it, the profile's password."
         },
         {
-          "t": 9.311,
+          "t": 9.533,
           "text": "Once unlocked, it opens in a window of its own."
         }
       ],
       "notes": [
+        "the personal profile's avatar and colour were set by the script to the personal template's (heart, lima) before the scene (NulavioProfiles.update): the engine gives the first profile of a group a random avatar",
         "Settings was scrolled by the script before the first frame, so that the list of profiles ends at the bottom (the search choice of a new profile, below it, lists providers)",
+        "that scroll left Settings' first group under its sticky search field, so the script then scrolled the pane back up before the first frame until the group starts below the field: the list of profiles no longer ends at the bottom, and the search choice of a new profile stays below the frame",
         "the protected profile was created by the script (NulavioVault.createProtected, an artificial password), then unlocked and locked again once to write its recording prefs inside its volume",
         "the tabs each window opened with were replaced by the script with fixture pages on loopback before that window's first frame (a window's own first page, the new tab, names a search engine)"
       ],
       "capture": {
-        "utc": "2026-11-28T03:50:55Z",
-        "buildid": "20261119020726",
-        "firefox": "160.0.1",
-        "script_blob": "2976ad4efa9f1d74e217d79dece73e413acc69a9"
+        "utc": "2026-12-16T05:24:10Z",
+        "buildid": "20261212110504",
+        "firefox": "162.0",
+        "script_blob": "69486548baa1fd9ebe9fd071092a38c3d69d1676"
       },
       "composed": {
-        "utc": "2026-12-12T00:54:55Z",
-        "commit": "204950e",
+        "utc": "2026-12-16T05:24:47Z",
+        "commit": "d9bfe74",
         "worktree_clean": true
       },
       "files": [
         {
           "file": "protected-unlocks-en-US.webm",
-          "bytes": 255298,
-          "sha256": "9c0493661a7e3ec19a0255c28802233fc33d231f3a0db5f81e8d9d4e704a01b5"
+          "bytes": 261028,
+          "sha256": "b9cf6c927458486924c1334a4a7cae823138602296948c594a0b664869aa3367"
         },
         {
           "file": "protected-unlocks-en-US.mp4",
-          "bytes": 395250,
-          "sha256": "b392f9f0d9e78b28d2620caeac6482f35df87ca11d971f805fafdb0f85a80448"
+          "bytes": 402582,
+          "sha256": "6f4f6781922c1925cb675b619ede6a3a871b30ca10db2dd37082f1db6c972b07"
         },
         {
           "file": "protected-unlocks-en-US-loop.webp",
-          "bytes": 34384,
-          "sha256": "30b5305c63f27004d2e55ae0a80f4b920cbee58a1b4d57f7b48a2013e423e726"
+          "bytes": 34606,
+          "sha256": "4172992c8abe4980c1ab98bf03e92b1473795f4e818cb7136e65ecf7a8649969"
         },
         {
           "file": "protected-unlocks-en-US-poster.webp",
-          "bytes": 26052,
-          "sha256": "01851d3985b4ed58234acddc024c3770d74980a9dfbfddc4c5920610f83423eb"
+          "bytes": 27116,
+          "sha256": "15e720c1d0ef074995126c809bcb51d122a32622ee8a53f93b017d2e21d95b25"
         },
         {
           "file": "protected-unlocks-en-US.vtt",
           "bytes": 275,
-          "sha256": "ca805f5fa143a0f37c8c052eef38fdb41928153de12b09ff0d0477f7a65849cf"
+          "sha256": "26d58af5d7c28a4fa000aa16e78ec6ce87352df4dae5548940682e287c56167f"
         }
       ]
     }

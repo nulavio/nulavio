@@ -105,7 +105,8 @@ CORNER, CORNER_GAP = (438, 260), 8  # CSS px of the 1366x768 window: the phone h
 # px of that picture). One rectangle, never scaled. The Guard review's top: from the line that names the profile
 # to the edge of the first finding, whose details (a certificate's fingerprint, a loopback proxy) stay out. A
 # width of None is the picture's whole width: the narrow review is as wide as the window went (394 css px in the
-# run of 2026-11-27; 390 if a build lets the window reach the width asked for).
+# run of 2026-11-27 on Firefox 160.0.1, 406 in the run of 2026-12-16 on 162.0; 390 if a build lets the window reach
+# the width asked for).
 CUTS = {
     "guard-top-narrow-{locale}-{theme}": (
         "guard-review-{locale}-narrow-{theme}",

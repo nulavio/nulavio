@@ -43,6 +43,11 @@ feature in the Gecko version Nulavio ships, not in Chrome or Baseline tables.
   Fluent strings: `browser/shell/l10n/{en-US,pt-BR}/`. The same keys and the
   same placeholders in both; the unit tests compare them.
 - Portuguese runs longer: check the pt-BR rendering for truncation and wrapping.
+- A hyphenated pt-BR pair («desfaça-as», «e-mail») in a page, panel or card
+  string gets a word joiner after the hyphen (`-\u2060`), so a line never ends
+  on «desfaça-»; not on the settings pages, `err_*` or Fluent strings, and any
+  other plain one is listed in `PortugueseWordPairsTest` (design system rule
+  13, #1552).
 - Security cues tell the truth: never a state the code has not confirmed
   ([CONTRIBUTING](../../../CONTRIBUTING.md) non-negotiable 5).
 

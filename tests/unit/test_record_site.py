@@ -374,6 +374,141 @@ class WindowReadyTest(unittest.TestCase):
         self.assertEqual(reloads, 1)
 
 
+class SettingsPaneTest(unittest.TestCase):
+    """The Settings steps of the scenes on a fake chrome: what the page answers decides whether the scene goes on."""
+
+    BUTTON = "d.querySelector('#unlock')"
+
+    def point(self, in_view: bool):
+        chrome = unittest.mock.Mock(return_value=[100.0, 50.0, 1.5, in_view])
+        return record_site.prefs_point(unittest.mock.Mock(chrome=chrome), self.BUTTON)
+
+    def test_a_button_wholly_in_view_is_pointed_at_in_device_pixels(self):
+        self.assertEqual(self.point(True), (150.0, 75.0))
+
+    def test_a_button_not_wholly_in_view_fails_the_scene(self):
+        """The drawn cursor would point outside the frame (#1362)."""
+        with self.assertRaisesRegex(RuntimeError, r"not wholly in Settings' view: d\.querySelector\('#unlock'\)"):
+            self.point(False)
+
+    def pane(self, group):
+        """open_profiles_pane on a pane whose first-group check answers `group`; returns its error and the notes."""
+        rec = unittest.mock.Mock(notes=[])
+
+        def chrome(script):
+            if "nulavioHere" in script:
+                return group
+            return "moz-box-item" in script or None  # the pane is there; the other steps return nothing
+
+        with unittest.mock.patch.object(record_site.time, "sleep"):
+            try:
+                record_site.Scenes.open_profiles_pane(object.__new__(record_site.Scenes), rec, unittest.mock.Mock(chrome=chrome))
+                error = None
+            except RuntimeError as raised:
+                error = raised
+        return error, rec.notes
+
+    def test_a_pane_left_as_scrolled_notes_the_scroll(self):
+        self.assertEqual(self.pane([False, -12.0]), (None, [record_site.SETTINGS_NOTE]))
+        self.assertEqual(self.pane([False, 0.5]), (None, [record_site.SETTINGS_NOTE]))
+
+    def test_a_pane_scrolled_back_up_notes_that_too(self):
+        """#1362: the first scroll's note alone would say the list ends at the bottom, and it no longer does."""
+        self.assertEqual(self.pane([True, 0]), (None, [record_site.SETTINGS_NOTE, record_site.SETTINGS_BACK_NOTE]))
+
+    def test_a_first_group_still_under_the_search_field_fails_the_scene(self):
+        error, notes = self.pane([True, 3.0])
+        self.assertRegex(str(error), r"starts under the search field \(3\.0 px\)")
+        self.assertEqual(notes, [])
+
+    def test_a_group_or_search_field_not_found_says_so(self):
+        """A selector that matches nothing is not an overlap: the message names what was not found."""
+        error, notes = self.pane(None)
+        self.assertEqual(str(error), "Settings' first group or its search field was not found")
+        self.assertEqual(notes, [])
+
+
+class PersonalLookTest(unittest.TestCase):
+    """#1362: the first profile of every scene gets the personal template's avatar and colour before the first frame,
+    on a fake chrome. The engine draws that profile's avatar at random, once a briefcase beside the work profile's."""
+
+    class Shot(Exception):
+        """Raised by the first step that films, prepares a window or creates a profile: the scene stops there."""
+
+    def test_the_constants_are_the_personal_template(self):
+        shell = (ROOT / "browser" / "shell" / "modules" / "NulavioProfiles.sys.mjs").read_text(encoding="utf-8")
+        avatar, color = record_site.PERSONAL_LOOK
+        self.assertIn(f'{{ id: "personal", avatar: "{avatar}", color: "{color}" }}', shell)
+        self.assertEqual(record_site.PERSONAL_LOOK, ("heart", "lima"))
+
+    def look(self, answers: list):
+        """personal_look on a chrome whose scripts answer `answers` in turn; returns the calls, the error and the notes."""
+        rec = unittest.mock.Mock(notes=[])
+        chrome = unittest.mock.Mock(side_effect=answers)
+        with (
+            unittest.mock.patch.object(record_site, "chrome_async", chrome),
+            unittest.mock.patch.object(record_site.time, "sleep"),
+        ):
+            try:
+                record_site.personal_look(rec, "m")
+                error = None
+            except RuntimeError as raised:
+                error = raised
+        return chrome.call_args_list, error, rec.notes
+
+    def test_the_current_profile_gets_heart_and_lima_and_the_band_is_waited_for(self):
+        calls, error, notes = self.look([7, False, True])
+        self.assertIsNone(error)
+        self.assertEqual(calls[0], unittest.mock.call("m", record_site.PERSONAL_SET, "heart", "lima"))
+        for word in ("P.ensureStore()", "P.current()", "P.update(here.id, {avatar: args[0], color: args[1]})"):
+            self.assertIn(word, record_site.PERSONAL_SET)
+        self.assertLess(record_site.PERSONAL_SET.index("P.ensureStore()"), record_site.PERSONAL_SET.index("P.current()"))
+        self.assertEqual(calls[1:], [unittest.mock.call("m", record_site.PERSONAL_SHOWN, "heart", "lima")] * 2)
+        self.assertEqual(notes, [record_site.PERSONAL_NOTE])
+
+    def test_a_current_profile_that_cannot_be_found_fails_the_scene(self):
+        calls, error, notes = self.look([None])
+        self.assertEqual(str(error), "the current profile was not found, so its avatar and colour cannot be set")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(notes, [])
+
+    def test_a_band_that_never_shows_them_fails_the_scene(self):
+        clock = iter(range(0, 1000, 10))
+        with unittest.mock.patch.object(record_site.time, "monotonic", lambda: next(clock)):
+            _calls, error, notes = self.look([7] + [False] * 10)
+        self.assertRegex(str(error), "the personal profile's avatar and colour in the band")
+        self.assertEqual(notes, [])
+
+    def test_each_scene_sets_it_before_it_creates_a_profile_prepares_a_window_or_films(self):
+        order = []
+
+        def step(name, stop=False):
+            def run(*_args, **_kwargs):
+                order.append(name)
+                if stop:
+                    raise self.Shot(name)
+
+            return run
+
+        for scene in record_site.SCENES:
+            with self.subTest(scene=scene):
+                order.clear()
+                rec = unittest.mock.Mock(notes=[], shot=step("shot", True), caption=step("caption", True))
+                session = unittest.mock.Mock(start=step("start"))
+                scenes = record_site.Scenes.__new__(record_site.Scenes)
+                with (
+                    unittest.mock.patch.object(record_site, "personal_look", step("personal")),
+                    unittest.mock.patch.object(record_site, "chrome_async", step("chrome", True)),
+                    unittest.mock.patch.object(record_site, "window_ready", step("window", True)),
+                    unittest.mock.patch.object(record_site, "prepare_profile", step("prepare", True)),
+                    unittest.mock.patch.object(record_site.time, "sleep"),
+                    self.assertRaises(self.Shot),
+                ):
+                    getattr(scenes, scene.replace("-", "_"))(rec, session, unittest.mock.Mock(), "en-US", [])
+                self.assertEqual(order[:2], ["start", "personal"])
+                self.assertEqual(order.count("personal"), 1)
+
+
 class WatchTest(unittest.TestCase):
     """Recorder.watch on a fake clock: each frame takes 0.25 s."""
 
@@ -909,6 +1044,15 @@ class SamplesTest(unittest.TestCase):
             self.assertIn(record_site.FIXTURE_NOTE, recording["notes"], key)
             in_settings = recording["scene"] in ("profile-opens", "protected-unlocks")
             self.assertEqual(record_site.SETTINGS_NOTE in recording["notes"], in_settings, key)
+            # Only where the scroll hid Settings' first group, so not in every Settings recording; once, after the scroll.
+            notes = recording["notes"]
+            if record_site.SETTINGS_BACK_NOTE in notes:
+                self.assertTrue(in_settings, key)
+                self.assertEqual(notes.count(record_site.SETTINGS_BACK_NOTE), 1, key)
+                self.assertEqual(notes.index(record_site.SETTINGS_BACK_NOTE), notes.index(record_site.SETTINGS_NOTE) + 1, key)
+            # Every scene sets the first profile's look right after its first start, before anything else (#1362).
+            self.assertEqual(notes.count(record_site.PERSONAL_NOTE), 1, key)
+            self.assertEqual(notes[0], record_site.PERSONAL_NOTE, key)
 
 
 class OutsideTheSuiteTest(unittest.TestCase):

@@ -616,6 +616,11 @@ SETTINGS_NOTE = (
     "Settings was scrolled by the script before the first frame, so that the list of profiles ends at the bottom"
     " (the search choice of a new profile, below it, lists providers)"
 )
+SETTINGS_BACK_NOTE = (
+    "that scroll left Settings' first group under its sticky search field, so the script then scrolled the pane back"
+    " up before the first frame until the group starts below the field: the list of profiles no longer ends at the"
+    " bottom, and the search choice of a new profile stays below the frame"
+)
 PASSWORD = "artificial pass 173"  # noqa: S105 -- a throwaway volume in a throwaway home
 SHELL = "resource://builtin-addons/nulavio-shell/modules"
 PRELUDE = (
@@ -635,6 +640,25 @@ BAND = (
     " if (!shown(e) || out.some(o => o.contains(e))) continue; out.push(e); }"
     "return out.map(e => e.textContent.trim().replace(/\\s+/g, ' ')).filter(Boolean);"
 )
+# The session's own profile is the first of the group, and the engine draws its avatar at random when the group store is
+# set up: a briefcase beside the work profile's would say both are one part of life. Each scene gives it the personal
+# template's avatar and colour (TEMPLATES in browser/shell/modules/NulavioProfiles.sys.mjs) before its first frame.
+PERSONAL_LOOK = ("heart", "lima")
+PERSONAL_NOTE = (
+    "the personal profile's avatar and colour were set by the script to the personal template's (heart, lima) before"
+    " the scene (NulavioProfiles.update): the engine gives the first profile of a group a random avatar"
+)
+# The store first, as create() does: before it, the current profile has no id.
+PERSONAL_SET = (
+    "await P.ensureStore(); const here = await P.current(); if (here?.id == null) return null;"
+    "await P.update(here.id, {avatar: args[0], color: args[1]}); return here.id;"
+)
+PERSONAL_SHOWN = (
+    f'const A = ChromeUtils.importESModule("{SHELL}/NulavioAvatars.sys.mjs").AVATAR_GLYPHS;'
+    "const row = document.querySelector('#nulavio-band .nv-band-row'); if (!row) return false;"
+    "return row.querySelector('.nv-band-flag svg')?.dataset.d === A[args[0]]"
+    " && !!row.querySelector('.nv-band-identity')?.style.getPropertyValue('--profile-fill').includes(`identity-${args[1]}`);"
+)
 
 
 def chrome_async(m, body: str, *args):
@@ -650,6 +674,16 @@ def chrome_async(m, body: str, *args):
     if "error" in result:
         raise RuntimeError(result["error"])
     return result["ok"]
+
+
+def personal_look(rec: Recorder, m) -> None:
+    """The current profile, the session's own, gets the personal template's avatar and colour (PERSONAL_LOOK) through
+    the Shell's own API, and the band shows them before anything is filmed. A current profile that cannot be found
+    fails the scene."""
+    if chrome_async(m, PERSONAL_SET, *PERSONAL_LOOK) is None:
+        raise RuntimeError("the current profile was not found, so its avatar and colour cannot be set")
+    wait(lambda: chrome_async(m, PERSONAL_SHOWN, *PERSONAL_LOOK), 30, "the personal profile's avatar and colour in the band")
+    rec.notes.append(PERSONAL_NOTE)
 
 
 def fixture_page(locale: str, path: str) -> bytes | None:
@@ -866,10 +900,16 @@ PREFS_DOC = "const d = gBrowser.selectedBrowser.contentDocument;"
 
 
 def prefs_point(m, element_js: str) -> tuple[float, float]:
-    """Centre of an element of the Settings page (a parent-process page, read through the chrome), in device pixels."""
+    """Centre of an element of the Settings page (a parent-process page, read through the chrome), in device pixels.
+    It does not scroll: an element that is not wholly in the page's view fails the scene, since the cursor drawn on it
+    would point outside the frame."""
     r = m.chrome(PREFS_DOC + f"const e = {element_js};"
                  "const r = e.getBoundingClientRect(); const o = gBrowser.selectedBrowser.getBoundingClientRect();"
-                 "return [o.x + r.x + r.width / 2, o.y + r.y + r.height / 2, devicePixelRatio];")  # fmt: skip
+                 "const inView = r.top >= 0 && r.left >= 0 && r.bottom <= d.defaultView.innerHeight"
+                 " && r.right <= d.defaultView.innerWidth;"
+                 "return [o.x + r.x + r.width / 2, o.y + r.y + r.height / 2, devicePixelRatio, inView];")  # fmt: skip
+    if not r[3]:
+        raise RuntimeError(f"not wholly in Settings' view: {element_js}")
     return (r[0] * r[2], r[1] * r[2])
 
 
@@ -1088,9 +1128,13 @@ class Scenes:
         return [c.format(first=t["first"], work=t["work"], bank=t["bank"]) for c in t["cap"][scene]]
 
     def open_profiles_pane(self, rec: Recorder, m) -> None:
-        """Settings at its Profiles pane in the selected tab, as Settings › Profiles shows it, scrolled so that the list
-        of profiles ends at the bottom: the new profile's search choice below it names providers, and a crop of that
-        list would show some of them and not the others (#173)."""
+        """Settings at its Profiles pane in the selected tab, as Settings › Profiles shows it, with the new profile's
+        search choice below the frame: it names providers, and a crop of that list would show some of them and not the
+        others (#173). The pane is first scrolled so that the list of profiles ends at the bottom (SETTINGS_NOTE). Where
+        that leaves the pane's first group («Você está em», "You are in") under the sticky search field, as longer words
+        or rows above the list do, the pane is then scrolled back up until the group starts below the field
+        (SETTINGS_BACK_NOTE), which moves the search choice further out of the frame, never into it. A pane whose group
+        or search field is not found, or that cannot show the group whole, fails the scene."""
         m.navigate("about:preferences#nulavioProfiles")
         wait(
             lambda: m.chrome(PREFS_DOC + "return !!d?.querySelector('#nulavio-profile-list moz-box-item.nulavio-profile');"),
@@ -1100,7 +1144,28 @@ class Scenes:
         time.sleep(0.8)
         m.chrome(PREFS_DOC + "d.getElementById('nulavio-profile-new-template').scrollIntoView({block: 'end'});")
         time.sleep(0.3)
+        found = m.chrome(
+            PREFS_DOC
+            + """const g = d.querySelector('setting-group[groupid="nulavioHere"]'), s = d.getElementById('search-container');
+            if (!g || !s) return null;
+            const under = () => s.getBoundingClientRect().bottom - g.getBoundingClientRect().top;
+            const back = under() > 0;
+            if (back) {
+              g.style.scrollMarginTop = `${s.getBoundingClientRect().height}px`;
+              g.scrollIntoView({block: 'start'});
+              g.style.scrollMarginTop = '';
+            }
+            return [back, under()];"""
+        )
+        if found is None:
+            raise RuntimeError("Settings' first group or its search field was not found")
+        back, hidden = found
+        if hidden > 0.5:
+            raise RuntimeError(f"Settings' first group starts under the search field ({hidden} px)")
+        time.sleep(0.3)
         rec.notes.append(SETTINGS_NOTE)
+        if back:
+            rec.notes.append(SETTINGS_BACK_NOTE)
 
     @staticmethod
     def row_button(name: str, action: str) -> str:
@@ -1119,13 +1184,14 @@ class Scenes:
         t, cap = TEXT[locale], self.caps(locale, "profile-opens")
         m = s.start()
         time.sleep(2)
+        personal_look(rec, m)  # before anything is shown or a window is prepared
         work = chrome_async(m, "return P.create({templateId: 'work', name: args[0]});", t["work"])
         path = Path(chrome_async(m, "return (await SPS.getProfile(args[0])).path;", work))
         prepare_profile(self.h, path, locale)
         window_ready(m, [fx.url(p) for p in PERSONAL_PAGES[locale]], locale)
         self.open_profiles_pane(rec, m)  # the selected tab becomes Settings
         row = self.row_button(t["work"], "open")
-        button = prefs_point(m, row)  # scrolls the row into view before the first frame
+        button = prefs_point(m, row)  # read before the first frame
         rec.caption(cap[0])
         rec.shot(m)
         rec.hold(1.8)
@@ -1155,6 +1221,7 @@ class Scenes:
         t, cap = TEXT[locale], self.caps(locale, "link-routed")
         m = s.start()
         time.sleep(2)
+        personal_look(rec, m)  # before anything is shown or a window is prepared
         work = chrome_async(m, "return P.create({templateId: 'work', name: args[0]});", t["work"])
         path = Path(chrome_async(m, "return (await SPS.getProfile(args[0])).path;", work))
         prepare_profile(self.h, path, locale)
@@ -1204,6 +1271,7 @@ class Scenes:
         t, cap = TEXT[locale], self.caps(locale, "protected-unlocks")
         m = s.start()
         time.sleep(2)
+        personal_look(rec, m)  # before anything is shown or a window is prepared
         caps = chrome_async(m, "return await V.capabilities();")
         if not (caps.get("storage") and caps.get("sodium")):
             raise RuntimeError(f"the Vault is not available here: {caps}")
@@ -1225,7 +1293,7 @@ class Scenes:
         self.open_profiles_pane(rec, m)
         row = self.row_button(t["bank"], "unlock")
         wait(lambda: m.chrome(PREFS_DOC + f"return !!({row});"), 20, "the Unlock button")
-        button = prefs_point(m, row)  # scrolls the row into view before the first frame
+        button = prefs_point(m, row)  # read before the first frame
         rec.caption(cap[0])
         rec.shot(m)
         rec.hold(2.8)  # the first caption says what stays encrypted (R89): long enough to read before the click

@@ -1,18 +1,18 @@
 {
   "schema": 1,
-  "commit": "9022b24",
-  "worktree_clean": false,
-  "buildid": "20261119020726",
-  "firefox": "160.0.1",
+  "commit": "0384531",
+  "worktree_clean": true,
+  "buildid": "20261212110504",
+  "firefox": "162.0",
   "script": "scripts/site/capture_site.py",
   "args": [
     "--locales",
     "pt-BR",
     "en-US",
     "--only",
-    "window"
+    "bands,guard,window"
   ],
-  "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+  "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
   "dom_changes": [
     "removed the remotecontrol attribute from the browser window's root element (automation cue)"
   ],
@@ -24,53 +24,53 @@
     "band-personal": {
       "pt-BR": {
         "transcript": "P Pessoal · Sem senha",
-        "port": 37399
+        "port": 46571
       },
       "en-US": {
         "transcript": "P Personal · No password",
-        "port": 38153
+        "port": 36963
       }
     },
     "band-private": {
       "pt-BR": {
         "transcript": "P Pessoal · Sem senha · Janela privativa · sem histórico · assistente desligado",
-        "port": 37399
+        "port": 46571
       },
       "en-US": {
         "transcript": "P Personal · No password · Private window · no browsing history · assistant off",
-        "port": 38153
+        "port": 36963
       }
     },
     "band-temporary": {
       "pt-BR": {
         "transcript": "Temporário · Sem senha · Temporário · apagado ao fechar",
-        "port": 37399
+        "port": 46571
       },
       "en-US": {
         "transcript": "Temporary · No password · Temporary · deleted on close",
-        "port": 38153
+        "port": 36963
       }
     },
     "fig-1": {
       "pt-BR": {
         "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «banco.example/extrato».",
-        "port": 41657,
+        "port": 46571,
         "state": "protected-unlocked"
       },
       "en-US": {
         "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «bank.example/statement».",
-        "port": 34297,
+        "port": 36963,
         "state": "protected-unlocked"
       }
     },
     "band-protected": {
       "pt-BR": {
         "transcript": "Bancos · Protegido",
-        "port": 41657
+        "port": 46571
       },
       "en-US": {
         "transcript": "Banking · Protected",
-        "port": 34297
+        "port": 36963
       }
     },
     "fig-5": {
@@ -104,10 +104,10 @@
     {
       "file": "band-personal-crop-en-US-dark.webp",
       "master": "docs/design/screenshots/site/band-personal-crop-en-US-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -117,7 +117,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "first (plain)",
       "figure": "fig-2",
       "state": "personal",
@@ -137,6 +137,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 0,
@@ -149,17 +150,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:06Z",
+      "date": "2026-12-16T08:19:09Z",
       "sha256": "b46f6fb9414b9314a155cf6992ddf3537ae8ba3e432249c0db11bce8b5ce2a5e",
       "bytes": 2898
     },
     {
       "file": "band-personal-crop-en-US-light.webp",
       "master": "docs/design/screenshots/site/band-personal-crop-en-US-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -169,7 +170,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "first (plain)",
       "figure": "fig-2",
       "state": "personal",
@@ -189,6 +190,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 0,
@@ -201,17 +203,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:05Z",
+      "date": "2026-12-16T08:19:08Z",
       "sha256": "4646af1f2588e17b179e00d612457589a003781b241e854af55e3759862acf6b",
       "bytes": 2938
     },
     {
       "file": "band-personal-crop-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/band-personal-crop-pt-BR-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -221,7 +223,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "first (plain)",
       "figure": "fig-2",
       "state": "personal",
@@ -241,6 +243,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 0,
@@ -253,17 +256,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:15:47Z",
+      "date": "2026-12-16T08:17:10Z",
       "sha256": "49e3f7a255ac9a017bb687c0f0416ece5cda8b12731f27771e70b28b67f27f38",
       "bytes": 2480
     },
     {
       "file": "band-personal-crop-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/band-personal-crop-pt-BR-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -273,7 +276,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "first (plain)",
       "figure": "fig-2",
       "state": "personal",
@@ -293,6 +296,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 0,
@@ -305,17 +309,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:15:46Z",
+      "date": "2026-12-16T08:17:09Z",
       "sha256": "0548c716c53e4ae9a6b1bae957bdd05c6b13a963e9c32a5b2b28288fdfb11ce7",
       "bytes": 2554
     },
     {
       "file": "band-personal-en-US-dark.webp",
       "master": "docs/design/screenshots/site/band-personal-en-US-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -325,7 +329,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "first (plain)",
       "figure": "fig-2",
       "state": "personal",
@@ -357,17 +361,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:06Z",
+      "date": "2026-12-16T08:19:09Z",
       "sha256": "a4f99640b615260e06929d678be6065bb782e59d3790a5450006da739e8be397",
       "bytes": 2910
     },
     {
       "file": "band-personal-en-US-light.webp",
       "master": "docs/design/screenshots/site/band-personal-en-US-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -377,7 +381,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "first (plain)",
       "figure": "fig-2",
       "state": "personal",
@@ -409,17 +413,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:05Z",
+      "date": "2026-12-16T08:19:08Z",
       "sha256": "992920b8a8240321feb3ae7462f004bc8f9a2aada103150e22d8f82143cc8093",
       "bytes": 2982
     },
     {
       "file": "band-personal-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/band-personal-pt-BR-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -429,7 +433,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "first (plain)",
       "figure": "fig-2",
       "state": "personal",
@@ -461,17 +465,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:15:47Z",
+      "date": "2026-12-16T08:17:10Z",
       "sha256": "c266c4925aed43d12922b7b58e8670f7632e041cf493bf208eb4e59357afb8a0",
       "bytes": 2522
     },
     {
       "file": "band-personal-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/band-personal-pt-BR-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -481,7 +485,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "first (plain)",
       "figure": "fig-2",
       "state": "personal",
@@ -513,17 +517,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:15:46Z",
+      "date": "2026-12-16T08:17:09Z",
       "sha256": "48da92725072b48331d434fe109ce9170c4bc3f14ea3cf6bf14060d4ca42ce06",
       "bytes": 2590
     },
     {
       "file": "band-personal-strip-en-US-dark.webp",
       "master": "docs/design/screenshots/site/band-personal-strip-en-US-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -533,7 +537,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "first (plain)",
       "figure": "fig-2",
       "state": "personal",
@@ -544,6 +548,7 @@
         640
       ],
       "transcript": "P Personal · No password",
+      "transcript_of": "the whole band",
       "band_data": {
         "temporary": "false",
         "private": "false",
@@ -565,17 +570,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:10Z",
+      "date": "2026-12-16T08:19:12Z",
       "sha256": "f92f8cacfcc9f3325a957eaab96bd7dd8a10b4b69bced7873fd03f05414a9b9e",
       "bytes": 2892
     },
     {
       "file": "band-personal-strip-en-US-light.webp",
       "master": "docs/design/screenshots/site/band-personal-strip-en-US-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -585,7 +590,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "first (plain)",
       "figure": "fig-2",
       "state": "personal",
@@ -596,6 +601,7 @@
         640
       ],
       "transcript": "P Personal · No password",
+      "transcript_of": "the whole band",
       "band_data": {
         "temporary": "false",
         "private": "false",
@@ -617,17 +623,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:08Z",
+      "date": "2026-12-16T08:19:11Z",
       "sha256": "ab54e1bf7607394de0bd6aaa4ccfff68af5d4a99c93684acac50d73b4259caba",
       "bytes": 2954
     },
     {
       "file": "band-personal-strip-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/band-personal-strip-pt-BR-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -637,7 +643,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "first (plain)",
       "figure": "fig-2",
       "state": "personal",
@@ -648,6 +654,7 @@
         640
       ],
       "transcript": "P Pessoal · Sem senha",
+      "transcript_of": "the whole band",
       "band_data": {
         "temporary": "false",
         "private": "false",
@@ -669,17 +676,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:15:51Z",
+      "date": "2026-12-16T08:17:13Z",
       "sha256": "54bce17fbfb2b0867f7a56fde46a392e99a889d4745f7320a35c0537d7da58a9",
       "bytes": 2502
     },
     {
       "file": "band-personal-strip-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/band-personal-strip-pt-BR-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -689,7 +696,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "first (plain)",
       "figure": "fig-2",
       "state": "personal",
@@ -700,6 +707,7 @@
         640
       ],
       "transcript": "P Pessoal · Sem senha",
+      "transcript_of": "the whole band",
       "band_data": {
         "temporary": "false",
         "private": "false",
@@ -721,17 +729,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:15:49Z",
+      "date": "2026-12-16T08:17:12Z",
       "sha256": "daa36ffcd5ac51b3d1c364850573c0a47c953a33a076f280f908f9aadbf8eeb2",
       "bytes": 2560
     },
     {
       "file": "band-private-crop-en-US-dark.webp",
       "master": "docs/design/screenshots/site/band-private-crop-en-US-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -741,7 +749,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "first (plain), private window",
       "figure": "fig-2",
       "state": "private",
@@ -761,6 +769,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 4,
@@ -773,17 +782,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:15Z",
+      "date": "2026-12-16T08:19:17Z",
       "sha256": "401b4c3e8149f698e628a62ea795b028d6ec5cdc027c37122ffa6c4e84b665b0",
       "bytes": 4102
     },
     {
       "file": "band-private-crop-en-US-light.webp",
       "master": "docs/design/screenshots/site/band-private-crop-en-US-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -793,7 +802,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "first (plain), private window",
       "figure": "fig-2",
       "state": "private",
@@ -813,6 +822,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 4,
@@ -825,17 +835,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:14Z",
+      "date": "2026-12-16T08:19:16Z",
       "sha256": "401b4c3e8149f698e628a62ea795b028d6ec5cdc027c37122ffa6c4e84b665b0",
       "bytes": 4102
     },
     {
       "file": "band-private-crop-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/band-private-crop-pt-BR-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -845,7 +855,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "first (plain), private window",
       "figure": "fig-2",
       "state": "private",
@@ -865,6 +875,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 4,
@@ -877,17 +888,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:15:56Z",
+      "date": "2026-12-16T08:17:18Z",
       "sha256": "a5c1338bb5a99c48bdb30fc0fc5b1d38db1bd7ca16bd0d4b067fdc62d175fd62",
       "bytes": 3610
     },
     {
       "file": "band-private-crop-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/band-private-crop-pt-BR-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -897,7 +908,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "first (plain), private window",
       "figure": "fig-2",
       "state": "private",
@@ -917,6 +928,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 4,
@@ -929,17 +941,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:15:55Z",
+      "date": "2026-12-16T08:17:17Z",
       "sha256": "a5c1338bb5a99c48bdb30fc0fc5b1d38db1bd7ca16bd0d4b067fdc62d175fd62",
       "bytes": 3610
     },
     {
       "file": "band-private-en-US-dark.webp",
       "master": "docs/design/screenshots/site/band-private-en-US-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -949,7 +961,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "first (plain), private window",
       "figure": "fig-2",
       "state": "private",
@@ -981,17 +993,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:15Z",
+      "date": "2026-12-16T08:19:17Z",
       "sha256": "ead711c20062bda16e67f48d704ede9f958aabd583e83a6d7f3254d39f783661",
       "bytes": 10252
     },
     {
       "file": "band-private-en-US-light.webp",
       "master": "docs/design/screenshots/site/band-private-en-US-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -1001,7 +1013,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "first (plain), private window",
       "figure": "fig-2",
       "state": "private",
@@ -1033,17 +1045,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:14Z",
+      "date": "2026-12-16T08:19:16Z",
       "sha256": "ead711c20062bda16e67f48d704ede9f958aabd583e83a6d7f3254d39f783661",
       "bytes": 10252
     },
     {
       "file": "band-private-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/band-private-pt-BR-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -1053,7 +1065,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "first (plain), private window",
       "figure": "fig-2",
       "state": "private",
@@ -1085,17 +1097,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:15:56Z",
+      "date": "2026-12-16T08:17:18Z",
       "sha256": "ace5f9cad92fa24804c3def580bf049c0d69c08a3acc8ee3ebb363ee3a8bd281",
       "bytes": 9770
     },
     {
       "file": "band-private-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/band-private-pt-BR-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -1105,7 +1117,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "first (plain), private window",
       "figure": "fig-2",
       "state": "private",
@@ -1137,17 +1149,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:15:55Z",
+      "date": "2026-12-16T08:17:17Z",
       "sha256": "ace5f9cad92fa24804c3def580bf049c0d69c08a3acc8ee3ebb363ee3a8bd281",
       "bytes": 9770
     },
     {
       "file": "band-private-seal-en-US-dark.webp",
       "master": "docs/design/screenshots/site/band-private-seal-en-US-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -1157,7 +1169,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "first (plain), private window",
       "figure": "fig-2",
       "state": "private",
@@ -1177,6 +1189,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 942.5833129882812,
@@ -1189,17 +1202,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:15Z",
+      "date": "2026-12-16T08:19:17Z",
       "sha256": "1c9847aa8101eb7752dbddd6d98f1705fc2ce6a7c5dd35d50dab3eda76b3a0a4",
       "bytes": 5336
     },
     {
       "file": "band-private-seal-en-US-light.webp",
       "master": "docs/design/screenshots/site/band-private-seal-en-US-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -1209,7 +1222,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "first (plain), private window",
       "figure": "fig-2",
       "state": "private",
@@ -1229,6 +1242,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 942.5833129882812,
@@ -1241,17 +1255,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:14Z",
+      "date": "2026-12-16T08:19:16Z",
       "sha256": "1c9847aa8101eb7752dbddd6d98f1705fc2ce6a7c5dd35d50dab3eda76b3a0a4",
       "bytes": 5336
     },
     {
       "file": "band-private-seal-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/band-private-seal-pt-BR-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -1261,7 +1275,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "first (plain), private window",
       "figure": "fig-2",
       "state": "private",
@@ -1281,6 +1295,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 932.5166625976562,
@@ -1293,17 +1308,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:15:56Z",
+      "date": "2026-12-16T08:17:18Z",
       "sha256": "ec3c870d7f5e540edefb486350f1abb24712b0a0c852d8b42a23e3f5a61dc051",
       "bytes": 5250
     },
     {
       "file": "band-private-seal-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/band-private-seal-pt-BR-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -1313,7 +1328,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "first (plain), private window",
       "figure": "fig-2",
       "state": "private",
@@ -1333,6 +1348,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 932.5166625976562,
@@ -1345,32 +1361,32 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:15:55Z",
+      "date": "2026-12-16T08:17:17Z",
       "sha256": "ec3c870d7f5e540edefb486350f1abb24712b0a0c852d8b42a23e3f5a61dc051",
       "bytes": 5250
     },
     {
       "file": "band-protected-crop-en-US-dark.webp",
       "master": "docs/design/screenshots/site/band-protected-crop-en-US-dark.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "bank.example",
       "profile_changes": [
         "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
         "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of bank.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
       ],
-      "port": 34297,
+      "port": 36963,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1390,6 +1406,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 0,
@@ -1402,32 +1419,32 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:52Z",
-      "sha256": "b7509622621337e9a190d526d876f0012e89cd4e39998eef0bd4b5a44de66063",
-      "bytes": 2822
+      "date": "2026-12-16T08:20:11Z",
+      "sha256": "270f0275a515247ae87f34ab52342a4bffd7a76afeb45a88ec9f402a6e20a935",
+      "bytes": 2898
     },
     {
       "file": "band-protected-crop-en-US-light.webp",
       "master": "docs/design/screenshots/site/band-protected-crop-en-US-light.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "bank.example",
       "profile_changes": [
         "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
         "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of bank.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
       ],
-      "port": 34297,
+      "port": 36963,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1447,6 +1464,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 0,
@@ -1459,32 +1477,32 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:51Z",
-      "sha256": "7bd2a9efc35f6bd845a4d2b97fc9800cb64132e1e65e2f4a3b203476fe41dafd",
-      "bytes": 2864
+      "date": "2026-12-16T08:20:09Z",
+      "sha256": "58e4335bb6f4424af2593bbb0b2f1a4905db0e2061158159db250a7c61e7afb7",
+      "bytes": 2888
     },
     {
       "file": "band-protected-crop-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/band-protected-crop-pt-BR-dark.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "banco.example",
       "profile_changes": [
         "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
         "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of banco.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
       ],
-      "port": 41657,
+      "port": 46571,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1504,6 +1522,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 0,
@@ -1516,32 +1535,32 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:15Z",
+      "date": "2026-12-16T08:18:13Z",
       "sha256": "0eefb8db9217bd9618ff528e213462c04f8a1ef01029224541b3e2944232990f",
       "bytes": 2860
     },
     {
       "file": "band-protected-crop-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/band-protected-crop-pt-BR-light.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "banco.example",
       "profile_changes": [
         "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
         "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of banco.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
       ],
-      "port": 41657,
+      "port": 46571,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1561,6 +1580,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 0,
@@ -1573,32 +1593,32 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:14Z",
+      "date": "2026-12-16T08:18:12Z",
       "sha256": "d82b2de0089af4893cc94f740e87d4925b60d35c20f0cafe176a0e158badfbcb",
       "bytes": 2946
     },
     {
       "file": "band-protected-en-US-dark.webp",
       "master": "docs/design/screenshots/site/band-protected-en-US-dark.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "bank.example",
       "profile_changes": [
         "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
         "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of bank.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
       ],
-      "port": 34297,
+      "port": 36963,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1630,32 +1650,32 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:52Z",
-      "sha256": "27519fb16d871e73e09329dfd5d90bb578bcf534dda4588d7464a54b496f1108",
-      "bytes": 2858
+      "date": "2026-12-16T08:20:11Z",
+      "sha256": "0b3578f73b296a3afa57c3c2fa7e1e7960353394c5115e8e9a2cab72f8b9d4dd",
+      "bytes": 2850
     },
     {
       "file": "band-protected-en-US-light.webp",
       "master": "docs/design/screenshots/site/band-protected-en-US-light.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "bank.example",
       "profile_changes": [
         "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
         "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of bank.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
       ],
-      "port": 34297,
+      "port": 36963,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1687,32 +1707,32 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:51Z",
-      "sha256": "c6290f12eefb8d99cd1a974282d74f4aed73cbfcf8aaf4050e84a8a17a415391",
-      "bytes": 2896
+      "date": "2026-12-16T08:20:09Z",
+      "sha256": "f098162fa84f9972ce8587b59250b540f4f732f9b6df007e1458e60f36fa45fc",
+      "bytes": 2906
     },
     {
       "file": "band-protected-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/band-protected-pt-BR-dark.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "banco.example",
       "profile_changes": [
         "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
         "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of banco.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
       ],
-      "port": 41657,
+      "port": 46571,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1744,32 +1764,32 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:15Z",
+      "date": "2026-12-16T08:18:13Z",
       "sha256": "5312b292e738f71082388ef137bb7a777a277c808bf808133223e40c8d692705",
       "bytes": 2888
     },
     {
       "file": "band-protected-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/band-protected-pt-BR-light.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "banco.example",
       "profile_changes": [
         "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
         "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of banco.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
       ],
-      "port": 41657,
+      "port": 46571,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1801,17 +1821,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:14Z",
+      "date": "2026-12-16T08:18:12Z",
       "sha256": "a94c1c50c6d4ae966d539b1a4e6d40ae89f952246ac3cc5493f71801dc45460d",
       "bytes": 2934
     },
     {
       "file": "band-protected-strip-en-US-dark.webp",
       "master": "docs/design/screenshots/site/band-protected-strip-en-US-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -1821,7 +1841,12 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "host": "bank.example",
+      "profile_changes": [
+        "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of bank.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
+      "port": 36963,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1832,6 +1857,7 @@
         640
       ],
       "transcript": "Banking · Protected",
+      "transcript_of": "the whole band",
       "band_data": {
         "temporary": "false",
         "private": "false",
@@ -1853,17 +1879,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:19:24Z",
+      "date": "2026-12-16T08:20:14Z",
       "sha256": "540e599888fd7d5566526ce35fe8bb54c320cb1f835f8f0aa72873874e139760",
       "bytes": 2846
     },
     {
       "file": "band-protected-strip-en-US-light.webp",
       "master": "docs/design/screenshots/site/band-protected-strip-en-US-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -1873,7 +1899,12 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "host": "bank.example",
+      "profile_changes": [
+        "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of bank.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
+      "port": 36963,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1884,6 +1915,7 @@
         640
       ],
       "transcript": "Banking · Protected",
+      "transcript_of": "the whole band",
       "band_data": {
         "temporary": "false",
         "private": "false",
@@ -1905,17 +1937,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:19:22Z",
+      "date": "2026-12-16T08:20:13Z",
       "sha256": "b2585f76ac8673dcf0494c846d228387bb5602f9fb73fcf20f7e81ad18d331a9",
       "bytes": 2884
     },
     {
       "file": "band-protected-strip-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/band-protected-strip-pt-BR-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -1925,7 +1957,12 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "host": "banco.example",
+      "profile_changes": [
+        "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of banco.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
+      "port": 46571,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1936,6 +1973,7 @@
         640
       ],
       "transcript": "Bancos · Protegido",
+      "transcript_of": "the whole band",
       "band_data": {
         "temporary": "false",
         "private": "false",
@@ -1957,17 +1995,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:17:01Z",
+      "date": "2026-12-16T08:18:16Z",
       "sha256": "6363057c3942f82c4647433986b9c7ffe2a384f3ce8964f72ffc22e24983a007",
       "bytes": 2868
     },
     {
       "file": "band-protected-strip-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/band-protected-strip-pt-BR-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -1977,7 +2015,12 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "host": "banco.example",
+      "profile_changes": [
+        "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of banco.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
+      "port": 46571,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1988,6 +2031,7 @@
         640
       ],
       "transcript": "Bancos · Protegido",
+      "transcript_of": "the whole band",
       "band_data": {
         "temporary": "false",
         "private": "false",
@@ -2009,17 +2053,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:17:00Z",
+      "date": "2026-12-16T08:18:15Z",
       "sha256": "2d9806422c810af77fa7b21a7d6f3fbe1fcc7607d4d12c4ac056c93d649d083a",
       "bytes": 2946
     },
     {
       "file": "band-temporary-crop-en-US-dark.webp",
       "master": "docs/design/screenshots/site/band-temporary-crop-en-US-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2029,7 +2073,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "temporary (nulavio-tools temporary api)",
       "figure": "fig-2",
       "state": "temporary",
@@ -2049,6 +2093,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 4,
@@ -2061,17 +2106,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:41Z",
+      "date": "2026-12-16T08:19:38Z",
       "sha256": "8fb4318f0033f56e7e8a5815f9e07d9b3f059dc6047e26da5ba447afd821153f",
       "bytes": 3200
     },
     {
       "file": "band-temporary-crop-en-US-light.webp",
       "master": "docs/design/screenshots/site/band-temporary-crop-en-US-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2081,7 +2126,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "temporary (nulavio-tools temporary api)",
       "figure": "fig-2",
       "state": "temporary",
@@ -2101,6 +2146,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 4,
@@ -2113,17 +2159,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:40Z",
+      "date": "2026-12-16T08:19:36Z",
       "sha256": "780e8ef905910a8dcf29b9903343a3637d46962c9298c16e916f0e0e62a362ff",
       "bytes": 3494
     },
     {
       "file": "band-temporary-crop-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/band-temporary-crop-pt-BR-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2133,7 +2179,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "temporary (nulavio-tools temporary api)",
       "figure": "fig-2",
       "state": "temporary",
@@ -2153,6 +2199,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 4,
@@ -2165,17 +2212,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:16:20Z",
+      "date": "2026-12-16T08:17:39Z",
       "sha256": "049dbb977e5cef3b41069afd41b2a1975b0610f8c88aab4da8c50ef62bf1be94",
       "bytes": 2764
     },
     {
       "file": "band-temporary-crop-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/band-temporary-crop-pt-BR-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2185,7 +2232,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "temporary (nulavio-tools temporary api)",
       "figure": "fig-2",
       "state": "temporary",
@@ -2205,6 +2252,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 4,
@@ -2217,17 +2265,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:16:19Z",
+      "date": "2026-12-16T08:17:38Z",
       "sha256": "78eddcd233736ad17e23d9dd987afd9188c7d5850f8397da60035338814ea034",
       "bytes": 3012
     },
     {
       "file": "band-temporary-en-US-dark.webp",
       "master": "docs/design/screenshots/site/band-temporary-en-US-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2237,7 +2285,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "temporary (nulavio-tools temporary api)",
       "figure": "fig-2",
       "state": "temporary",
@@ -2269,17 +2317,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:41Z",
+      "date": "2026-12-16T08:19:38Z",
       "sha256": "0acd2287e4c220b3d6b143d4d4fe5384acd1111545af29278b1afa0c9ee38c1d",
       "bytes": 6510
     },
     {
       "file": "band-temporary-en-US-light.webp",
       "master": "docs/design/screenshots/site/band-temporary-en-US-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2289,7 +2337,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "temporary (nulavio-tools temporary api)",
       "figure": "fig-2",
       "state": "temporary",
@@ -2321,17 +2369,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:40Z",
+      "date": "2026-12-16T08:19:36Z",
       "sha256": "dd19751ecd7f1fcb80378aef709b12e3ddbe402ad5a109a7e909326c329aeb4d",
       "bytes": 6642
     },
     {
       "file": "band-temporary-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/band-temporary-pt-BR-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2341,7 +2389,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "temporary (nulavio-tools temporary api)",
       "figure": "fig-2",
       "state": "temporary",
@@ -2373,17 +2421,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:16:20Z",
+      "date": "2026-12-16T08:17:39Z",
       "sha256": "ff609af38784fb2df97f7979a726c6b6f76b72a8040c87a19c4b06fb90c4b222",
       "bytes": 6302
     },
     {
       "file": "band-temporary-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/band-temporary-pt-BR-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2393,7 +2441,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "temporary (nulavio-tools temporary api)",
       "figure": "fig-2",
       "state": "temporary",
@@ -2425,17 +2473,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:16:19Z",
+      "date": "2026-12-16T08:17:38Z",
       "sha256": "8552051a800875b6df1d2f4b34bc11d1694a74225c1177aa092eca745c0cd614",
       "bytes": 6446
     },
     {
       "file": "band-temporary-seal-en-US-dark.webp",
       "master": "docs/design/screenshots/site/band-temporary-seal-en-US-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2445,7 +2493,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "temporary (nulavio-tools temporary api)",
       "figure": "fig-2",
       "state": "temporary",
@@ -2465,6 +2513,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 1070.5833740234375,
@@ -2477,17 +2526,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:41Z",
+      "date": "2026-12-16T08:19:38Z",
       "sha256": "3cb14b50738eaccdb48627d7e2852a0d1a4ac2e77b2a278580f8d9a1873a3135",
       "bytes": 3026
     },
     {
       "file": "band-temporary-seal-en-US-light.webp",
       "master": "docs/design/screenshots/site/band-temporary-seal-en-US-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2497,7 +2546,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "temporary (nulavio-tools temporary api)",
       "figure": "fig-2",
       "state": "temporary",
@@ -2517,6 +2566,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 1070.5833740234375,
@@ -2529,17 +2579,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:40Z",
+      "date": "2026-12-16T08:19:36Z",
       "sha256": "0ec3df546b5d6a1c05e1df32ba3f2931dc0c652550b2708566b0cf2a04e6bee2",
       "bytes": 2930
     },
     {
       "file": "band-temporary-seal-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/band-temporary-seal-pt-BR-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2549,7 +2599,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "temporary (nulavio-tools temporary api)",
       "figure": "fig-2",
       "state": "temporary",
@@ -2569,6 +2619,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 1052.5333251953125,
@@ -2581,17 +2632,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:16:20Z",
+      "date": "2026-12-16T08:17:39Z",
       "sha256": "95065a5a1345fcd29056b52a8ea7440386ef3f310078092eff66a09908ddf33d",
       "bytes": 3260
     },
     {
       "file": "band-temporary-seal-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/band-temporary-seal-pt-BR-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2601,7 +2652,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "temporary (nulavio-tools temporary api)",
       "figure": "fig-2",
       "state": "temporary",
@@ -2621,6 +2672,7 @@
         "agentStatus": "paused",
         "activity": "false"
       },
+      "transcript_of": "the whole band",
       "scale": 2,
       "crop_css": {
         "x": 1052.5333251953125,
@@ -2633,17 +2685,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:16:19Z",
+      "date": "2026-12-16T08:17:38Z",
       "sha256": "c298784ed676de9522f0883e4c3c26e4844dc053a7ab40d5b16df270c6c0ea9a",
       "bytes": 3156
     },
     {
       "file": "band-temporary-strip-en-US-dark.webp",
       "master": "docs/design/screenshots/site/band-temporary-strip-en-US-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2653,7 +2705,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "temporary (nulavio-tools temporary api)",
       "figure": "fig-2",
       "state": "temporary",
@@ -2664,6 +2716,7 @@
         640
       ],
       "transcript": "Temporary · No password · Temporary · deleted on close",
+      "transcript_of": "the whole band",
       "band_data": {
         "temporary": "true",
         "private": "false",
@@ -2685,17 +2738,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:44Z",
+      "date": "2026-12-16T08:19:41Z",
       "sha256": "16c01ee4d83ef0f72a06819734ca0a75785a17d038ec7c719d2d59018cf816c2",
       "bytes": 3018
     },
     {
       "file": "band-temporary-strip-en-US-light.webp",
       "master": "docs/design/screenshots/site/band-temporary-strip-en-US-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2705,7 +2758,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "port": 36963,
       "profile": "temporary (nulavio-tools temporary api)",
       "figure": "fig-2",
       "state": "temporary",
@@ -2716,6 +2769,7 @@
         640
       ],
       "transcript": "Temporary · No password · Temporary · deleted on close",
+      "transcript_of": "the whole band",
       "band_data": {
         "temporary": "true",
         "private": "false",
@@ -2737,17 +2791,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:18:43Z",
+      "date": "2026-12-16T08:19:40Z",
       "sha256": "250967afb62e9829cf3b1b8410b69eedef46cf59a6229ddbcfcc9a602a6e5cb4",
       "bytes": 2928
     },
     {
       "file": "band-temporary-strip-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/band-temporary-strip-pt-BR-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2757,7 +2811,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "temporary (nulavio-tools temporary api)",
       "figure": "fig-2",
       "state": "temporary",
@@ -2768,6 +2822,7 @@
         640
       ],
       "transcript": "Temporário · Sem senha · Temporário · apagado ao fechar",
+      "transcript_of": "the whole band",
       "band_data": {
         "temporary": "true",
         "private": "false",
@@ -2789,17 +2844,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:16:23Z",
+      "date": "2026-12-16T08:17:42Z",
       "sha256": "6629df7477b4858777aa0be3bc0797d8f2f1bd6d5a5f012d3ced05f33c4af3af",
       "bytes": 3254
     },
     {
       "file": "band-temporary-strip-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/band-temporary-strip-pt-BR-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2809,7 +2864,7 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "port": 46571,
       "profile": "temporary (nulavio-tools temporary api)",
       "figure": "fig-2",
       "state": "temporary",
@@ -2820,6 +2875,7 @@
         640
       ],
       "transcript": "Temporário · Sem senha · Temporário · apagado ao fechar",
+      "transcript_of": "the whole band",
       "band_data": {
         "temporary": "true",
         "private": "false",
@@ -2841,17 +2897,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:16:22Z",
+      "date": "2026-12-16T08:17:41Z",
       "sha256": "09b52606a7beb3df94d76a159991a35a13e9338762fca26ce536fd76a2662015",
       "bytes": 3174
     },
     {
       "file": "guard-review-en-US-800-dark.webp",
       "master": "docs/design/screenshots/site/guard-review-en-US-800-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2884,17 +2940,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:20:04Z",
-      "sha256": "7d55c33c66d0cad333bd4e02881e99f3b14e344465ce10bf6d84a667091e5857",
-      "bytes": 97990
+      "date": "2026-12-16T08:20:47Z",
+      "sha256": "225972ed1f847a8d4efbd134cfd1bf336fe002188684f0baa1eb665025d37008",
+      "bytes": 97506
     },
     {
       "file": "guard-review-en-US-800-light.webp",
       "master": "docs/design/screenshots/site/guard-review-en-US-800-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2927,17 +2983,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:19:43Z",
-      "sha256": "2e70711b5cff4e263d048d37c2c0254017e23a63a4a171954dccd02999f9190a",
-      "bytes": 95990
+      "date": "2026-12-16T08:20:28Z",
+      "sha256": "ec898d0ef3f0cb1e9b4fe3e8d50dda1cfc93c0af3ce7214f93edc61f71554098",
+      "bytes": 95908
     },
     {
       "file": "guard-review-en-US-narrow-dark.webp",
       "master": "docs/design/screenshots/site/guard-review-en-US-narrow-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2952,7 +3008,7 @@
       "locale": "en-US",
       "theme": "dark",
       "viewport_css": [
-        394,
+        406,
         900
       ],
       "transcript": "On screen: «Changes made outside Nulavio», with a card for each change: «Certificate authority added», «Program registered for extensions: net.nulavio.guard_test», «Protective setting changed», «Protective setting changed», «Protective setting changed», «user.js changed».",
@@ -2962,25 +3018,25 @@
       "crop_css": {
         "x": 0,
         "y": 0,
-        "w": 394.0,
+        "w": 406.0,
         "h": 1770.2333984375
       },
-      "width": 788,
+      "width": 812,
       "height": 3540,
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:20:09Z",
-      "sha256": "c33253bfb06d4e437c04465d9f9bc601b6a2a2c91bf245cb37483e67539e97a5",
-      "bytes": 91672
+      "date": "2026-12-16T08:20:53Z",
+      "sha256": "3bb0e1ebd72dad0a9835fa931080b0313f973e0b922c7a1118d34def006237fc",
+      "bytes": 91398
     },
     {
       "file": "guard-review-en-US-narrow-light.webp",
       "master": "docs/design/screenshots/site/guard-review-en-US-narrow-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -2995,7 +3051,7 @@
       "locale": "en-US",
       "theme": "light",
       "viewport_css": [
-        394,
+        406,
         900
       ],
       "transcript": "On screen: «Changes made outside Nulavio», with a card for each change: «Certificate authority added», «Program registered for extensions: net.nulavio.guard_test», «Protective setting changed», «Protective setting changed», «Protective setting changed», «user.js changed».",
@@ -3005,25 +3061,25 @@
       "crop_css": {
         "x": 0,
         "y": 0,
-        "w": 394.0,
+        "w": 406.0,
         "h": 1770.2333984375
       },
-      "width": 788,
+      "width": 812,
       "height": 3540,
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:19:47Z",
-      "sha256": "37b4298a0a927f17e25ba2cbf244f15213730533d9b5d3ddf257e995f8bc6b43",
-      "bytes": 89528
+      "date": "2026-12-16T08:20:35Z",
+      "sha256": "41ac8b3fd9942cfb650cc1f97f5ae8ff4189324d55cabe672067ef11034a2d63",
+      "bytes": 90800
     },
     {
       "file": "guard-review-pt-BR-800-dark.webp",
       "master": "docs/design/screenshots/site/guard-review-pt-BR-800-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -3056,17 +3112,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:17:40Z",
-      "sha256": "6e7f5bd1c8477f07bc6eb6b1bde86829926b0c035c5b6e439c6e5f81fb5b9571",
-      "bytes": 102276
+      "date": "2026-12-16T08:18:51Z",
+      "sha256": "2aeaa977b0c76f81711e7453ca01e1e7ae67c7669ca3508c84dc87be5c0a7f77",
+      "bytes": 100310
     },
     {
       "file": "guard-review-pt-BR-800-light.webp",
       "master": "docs/design/screenshots/site/guard-review-pt-BR-800-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -3099,17 +3155,17 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:17:19Z",
-      "sha256": "cac2972b07502c9a3fa0c8ea530bdec75b61ca9d87b47215fdc934b7de77bdf1",
-      "bytes": 100632
+      "date": "2026-12-16T08:18:31Z",
+      "sha256": "c157b6872905bbe4254a90ef7c03293c7a28e862722d92801a2717973cc4bd51",
+      "bytes": 98808
     },
     {
       "file": "guard-review-pt-BR-narrow-dark.webp",
       "master": "docs/design/screenshots/site/guard-review-pt-BR-narrow-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -3124,7 +3180,7 @@
       "locale": "pt-BR",
       "theme": "dark",
       "viewport_css": [
-        394,
+        406,
         900
       ],
       "transcript": "Na tela: «Mudanças feitas fora do Nulavio», com um cartão para cada mudança: «Autoridade certificadora adicionada», «Programa registrado para extensões: net.nulavio.guard_test», «Configuração de proteção alterada», «Configuração de proteção alterada», «Configuração de proteção alterada», «user.js alterado».",
@@ -3134,25 +3190,25 @@
       "crop_css": {
         "x": 0,
         "y": 0,
-        "w": 394.0,
+        "w": 406.0,
         "h": 1857.2333984375
       },
-      "width": 788,
+      "width": 812,
       "height": 3714,
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:17:45Z",
-      "sha256": "4af1bf5685022f234b2096e348074b77cf0a4eee2c67b82f9b41b9b8d1372e98",
-      "bytes": 98886
+      "date": "2026-12-16T08:18:56Z",
+      "sha256": "5c2e21ea2661e965657e2afd5e59f89284f0774da7e611e5c065d5efbebafea4",
+      "bytes": 98154
     },
     {
       "file": "guard-review-pt-BR-narrow-light.webp",
       "master": "docs/design/screenshots/site/guard-review-pt-BR-narrow-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -3167,7 +3223,7 @@
       "locale": "pt-BR",
       "theme": "light",
       "viewport_css": [
-        394,
+        406,
         900
       ],
       "transcript": "Na tela: «Mudanças feitas fora do Nulavio», com um cartão para cada mudança: «Autoridade certificadora adicionada», «Programa registrado para extensões: net.nulavio.guard_test», «Configuração de proteção alterada», «Configuração de proteção alterada», «Configuração de proteção alterada», «user.js alterado».",
@@ -3177,25 +3233,25 @@
       "crop_css": {
         "x": 0,
         "y": 0,
-        "w": 394.0,
+        "w": 406.0,
         "h": 1857.2333984375
       },
-      "width": 788,
+      "width": 812,
       "height": 3714,
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:17:23Z",
-      "sha256": "36b8bc2551f85b0c2273bd9b80345f6a09d228339376e9c8884ed771bf921f30",
-      "bytes": 97344
+      "date": "2026-12-16T08:18:37Z",
+      "sha256": "e74498c8214fbcc6cc9fda35eaf1ee7b3adb5bc4637ae28ecb33cd774b2d4fce",
+      "bytes": 96332
     },
     {
       "file": "guard-top-narrow-en-US-dark.webp",
       "master": "docs/design/screenshots/site/guard-top-narrow-en-US-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -3210,7 +3266,7 @@
       "locale": "en-US",
       "theme": "dark",
       "viewport_css": [
-        394,
+        406,
         900
       ],
       "transcript": "On screen: «Changes made outside Nulavio», with a card for each change: «Certificate authority added», «Program registered for extensions: net.nulavio.guard_test», «Protective setting changed», «Protective setting changed», «Protective setting changed», «user.js changed».",
@@ -3220,26 +3276,27 @@
       "crop_css": {
         "x": 0,
         "y": 60,
-        "w": 394,
+        "w": 406,
         "h": 226
       },
-      "width": 788,
+      "width": 812,
       "height": 452,
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:20:09Z",
-      "sha256": "42dd9034a358363dcf92696996fe17e809d7818aba6a443d1e8235bc23b37dd3",
-      "bytes": 20362,
-      "cut_of": "guard-review-en-US-narrow-dark.webp"
+      "date": "2026-12-16T08:20:53Z",
+      "sha256": "febc2bd3038e4ddad7e05539cd1968326f211b0dd4e762d64e18863450e16cc8",
+      "bytes": 20434,
+      "cut_of": "guard-review-en-US-narrow-dark.webp",
+      "transcript_of": "guard-review-en-US-narrow-dark.webp"
     },
     {
       "file": "guard-top-narrow-en-US-light.webp",
       "master": "docs/design/screenshots/site/guard-top-narrow-en-US-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -3254,7 +3311,7 @@
       "locale": "en-US",
       "theme": "light",
       "viewport_css": [
-        394,
+        406,
         900
       ],
       "transcript": "On screen: «Changes made outside Nulavio», with a card for each change: «Certificate authority added», «Program registered for extensions: net.nulavio.guard_test», «Protective setting changed», «Protective setting changed», «Protective setting changed», «user.js changed».",
@@ -3264,26 +3321,27 @@
       "crop_css": {
         "x": 0,
         "y": 60,
-        "w": 394,
+        "w": 406,
         "h": 226
       },
-      "width": 788,
+      "width": 812,
       "height": 452,
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:19:47Z",
-      "sha256": "6830a642084658db953667df9428cec2b47f09bcaaa1a8d4d39474cdf07a6fb0",
-      "bytes": 20358,
-      "cut_of": "guard-review-en-US-narrow-light.webp"
+      "date": "2026-12-16T08:20:35Z",
+      "sha256": "97594db5a819c325b470d64b27e5832ba2b1a8f3c5d8d3263c27a732c7c58e48",
+      "bytes": 20306,
+      "cut_of": "guard-review-en-US-narrow-light.webp",
+      "transcript_of": "guard-review-en-US-narrow-light.webp"
     },
     {
       "file": "guard-top-narrow-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/guard-top-narrow-pt-BR-dark.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -3298,7 +3356,7 @@
       "locale": "pt-BR",
       "theme": "dark",
       "viewport_css": [
-        394,
+        406,
         900
       ],
       "transcript": "Na tela: «Mudanças feitas fora do Nulavio», com um cartão para cada mudança: «Autoridade certificadora adicionada», «Programa registrado para extensões: net.nulavio.guard_test», «Configuração de proteção alterada», «Configuração de proteção alterada», «Configuração de proteção alterada», «user.js alterado».",
@@ -3308,26 +3366,27 @@
       "crop_css": {
         "x": 0,
         "y": 60,
-        "w": 394,
+        "w": 406,
         "h": 247.5
       },
-      "width": 788,
+      "width": 812,
       "height": 495,
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:17:45Z",
-      "sha256": "5768707746551c74691f516c77df744090a877514aac2efe11b155c56786ce1d",
-      "bytes": 21666,
-      "cut_of": "guard-review-pt-BR-narrow-dark.webp"
+      "date": "2026-12-16T08:18:56Z",
+      "sha256": "18d3dd9e3c15e37ed09482bcd3dbba63093e4316d37029287bb6b280e19d68b4",
+      "bytes": 21634,
+      "cut_of": "guard-review-pt-BR-narrow-dark.webp",
+      "transcript_of": "guard-review-pt-BR-narrow-dark.webp"
     },
     {
       "file": "guard-top-narrow-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/guard-top-narrow-pt-BR-light.png",
-      "commit": "9022b24",
+      "commit": "0384531",
       "worktree_clean": true,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
@@ -3342,7 +3401,7 @@
       "locale": "pt-BR",
       "theme": "light",
       "viewport_css": [
-        394,
+        406,
         900
       ],
       "transcript": "Na tela: «Mudanças feitas fora do Nulavio», com um cartão para cada mudança: «Autoridade certificadora adicionada», «Programa registrado para extensões: net.nulavio.guard_test», «Configuração de proteção alterada», «Configuração de proteção alterada», «Configuração de proteção alterada», «user.js alterado».",
@@ -3352,35 +3411,36 @@
       "crop_css": {
         "x": 0,
         "y": 60,
-        "w": 394,
+        "w": 406,
         "h": 247.5
       },
-      "width": 788,
+      "width": 812,
       "height": 495,
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:17:23Z",
-      "sha256": "6929a2f3034082268ef3c2a4929dae1c5a4d3c430d4e9f49caea5839b1bd4e03",
-      "bytes": 21578,
-      "cut_of": "guard-review-pt-BR-narrow-light.webp"
+      "date": "2026-12-16T08:18:37Z",
+      "sha256": "a3ae47ef32b4afeaf4068539777302ab926fee0f3b777c1665d899c44e4fa4d8",
+      "bytes": 21548,
+      "cut_of": "guard-review-pt-BR-narrow-light.webp",
+      "transcript_of": "guard-review-pt-BR-narrow-light.webp"
     },
     {
       "file": "window-corner-en-US-dark.webp",
       "master": "docs/design/screenshots/site/window-corner-en-US-dark.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "bank.example",
       "profile_changes": [
         "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
@@ -3394,7 +3454,7 @@
         1366,
         768
       ],
-      "port": 34297,
+      "port": 36963,
       "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «bank.example/statement».",
       "band_data": {
         "temporary": "false",
@@ -3408,38 +3468,39 @@
       "profile": "protected (gocryptfs volume, unlocked by password)",
       "identity_box": "verifiedDomain",
       "crop_note": "top-left corner, ends 8 css px left of the address bar",
+      "transcript_of": "the whole window",
       "scale": 2,
       "crop_css": {
         "x": 0,
         "y": 0,
-        "w": 437,
+        "w": 438,
         "h": 260
       },
-      "width": 874,
+      "width": 876,
       "height": 520,
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:45Z",
-      "sha256": "b5d3ea1ee17fad234eac5feae057ab96381f8a5607fd623b3b72b461c313c19f",
-      "bytes": 11398
+      "date": "2026-12-16T08:20:03Z",
+      "sha256": "8bb31352ab4e8271fbfb47328e0fc329cdc49842fe6f40b3e654e9b08520f073",
+      "bytes": 12276
     },
     {
       "file": "window-corner-en-US-light.webp",
       "master": "docs/design/screenshots/site/window-corner-en-US-light.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "bank.example",
       "profile_changes": [
         "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
@@ -3453,7 +3514,7 @@
         1366,
         768
       ],
-      "port": 34297,
+      "port": 36963,
       "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «bank.example/statement».",
       "band_data": {
         "temporary": "false",
@@ -3467,38 +3528,39 @@
       "profile": "protected (gocryptfs volume, unlocked by password)",
       "identity_box": "verifiedDomain",
       "crop_note": "top-left corner, ends 8 css px left of the address bar",
+      "transcript_of": "the whole window",
       "scale": 2,
       "crop_css": {
         "x": 0,
         "y": 0,
-        "w": 437,
+        "w": 438,
         "h": 260
       },
-      "width": 874,
+      "width": 876,
       "height": 520,
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:44Z",
-      "sha256": "128c35b48014cf76bd3bb45d390d4c6ce052242bc427583a0433015d64a3cc4c",
-      "bytes": 11842
+      "date": "2026-12-16T08:20:02Z",
+      "sha256": "27f44d3a1ab704f7d13120a75d68ef01cd286bb3b70bb1abfc0d400cd3952f37",
+      "bytes": 12744
     },
     {
       "file": "window-corner-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/window-corner-pt-BR-dark.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "banco.example",
       "profile_changes": [
         "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
@@ -3512,7 +3574,7 @@
         1366,
         768
       ],
-      "port": 41657,
+      "port": 46571,
       "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «banco.example/extrato».",
       "band_data": {
         "temporary": "false",
@@ -3526,38 +3588,39 @@
       "profile": "protected (gocryptfs volume, unlocked by password)",
       "identity_box": "verifiedDomain",
       "crop_note": "top-left corner, ends 8 css px left of the address bar",
+      "transcript_of": "the whole window",
       "scale": 2,
       "crop_css": {
         "x": 0,
         "y": 0,
-        "w": 437,
+        "w": 438,
         "h": 260
       },
-      "width": 874,
+      "width": 876,
       "height": 520,
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:08Z",
-      "sha256": "5251ad49d5a39d3f1a113b8b19c57c22e8e65543b5a10e2a2d0bbef9ff237a64",
-      "bytes": 11630
+      "date": "2026-12-16T08:18:06Z",
+      "sha256": "c719c4cf942790333e7dc2195e1c69b7f439f78bb3ae9f96cde25e55da0d2177",
+      "bytes": 12364
     },
     {
       "file": "window-corner-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/window-corner-pt-BR-light.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "banco.example",
       "profile_changes": [
         "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
@@ -3571,7 +3634,7 @@
         1366,
         768
       ],
-      "port": 41657,
+      "port": 46571,
       "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «banco.example/extrato».",
       "band_data": {
         "temporary": "false",
@@ -3585,38 +3648,39 @@
       "profile": "protected (gocryptfs volume, unlocked by password)",
       "identity_box": "verifiedDomain",
       "crop_note": "top-left corner, ends 8 css px left of the address bar",
+      "transcript_of": "the whole window",
       "scale": 2,
       "crop_css": {
         "x": 0,
         "y": 0,
-        "w": 437,
+        "w": 438,
         "h": 260
       },
-      "width": 874,
+      "width": 876,
       "height": 520,
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:07Z",
-      "sha256": "3d9f0e1279ec07ff83fab2cc46bef5441f41401915ddfa2a5db91b346bcb9ec8",
-      "bytes": 12022
+      "date": "2026-12-16T08:18:05Z",
+      "sha256": "1d6610235f828b7e046bae26bfaf3a79e41a44d00cee2e1a23bae904a1a7982c",
+      "bytes": 12764
     },
     {
       "file": "window-crop-en-US-dark.webp",
       "master": "docs/design/screenshots/site/window-crop-en-US-dark.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "bank.example",
       "profile_changes": [
         "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
@@ -3630,7 +3694,7 @@
         900,
         640
       ],
-      "port": 34297,
+      "port": 36963,
       "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «bank.example/statement».",
       "band_data": {
         "temporary": "false",
@@ -3643,6 +3707,7 @@
       },
       "profile": "protected (gocryptfs volume, unlocked by password)",
       "identity_box": "verifiedDomain",
+      "transcript_of": "the whole window",
       "scale": 2,
       "crop_css": {
         "x": 0,
@@ -3655,26 +3720,26 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:48Z",
-      "sha256": "7ef11e294aecc51f38c39f1951b6f5a2e78593f83ccce2b4f148460d2dd63aef",
-      "bytes": 31434
+      "date": "2026-12-16T08:20:07Z",
+      "sha256": "7170664169914e36666b2239b59115b7eb85e7c8fb01951ae976b1c7df902021",
+      "bytes": 32372
     },
     {
       "file": "window-crop-en-US-light.webp",
       "master": "docs/design/screenshots/site/window-crop-en-US-light.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "bank.example",
       "profile_changes": [
         "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
@@ -3688,7 +3753,7 @@
         900,
         640
       ],
-      "port": 34297,
+      "port": 36963,
       "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «bank.example/statement».",
       "band_data": {
         "temporary": "false",
@@ -3701,6 +3766,7 @@
       },
       "profile": "protected (gocryptfs volume, unlocked by password)",
       "identity_box": "verifiedDomain",
+      "transcript_of": "the whole window",
       "scale": 2,
       "crop_css": {
         "x": 0,
@@ -3713,26 +3779,26 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:47Z",
-      "sha256": "6c00e9849bc1e0091a6f375e24ff0a37ae4a9fcc2d3a381246c10f18310c72bc",
-      "bytes": 30866
+      "date": "2026-12-16T08:20:06Z",
+      "sha256": "65c08ff494139259687f1028764069cd7e30e64a6e089da2834bbcfdf7a8acae",
+      "bytes": 31924
     },
     {
       "file": "window-crop-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/window-crop-pt-BR-dark.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "banco.example",
       "profile_changes": [
         "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
@@ -3746,7 +3812,7 @@
         900,
         640
       ],
-      "port": 41657,
+      "port": 46571,
       "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «banco.example/extrato».",
       "band_data": {
         "temporary": "false",
@@ -3759,6 +3825,7 @@
       },
       "profile": "protected (gocryptfs volume, unlocked by password)",
       "identity_box": "verifiedDomain",
+      "transcript_of": "the whole window",
       "scale": 2,
       "crop_css": {
         "x": 0,
@@ -3771,26 +3838,26 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:11Z",
-      "sha256": "323cdc684817e2e1e50bca50a1e2b5538ea98aed11209f615a2c67f828d6968f",
-      "bytes": 32694
+      "date": "2026-12-16T08:18:09Z",
+      "sha256": "336981ae54e1eda5b76a462ffb209c9bbf79c65f412cc17c6e31d35342a3797f",
+      "bytes": 33532
     },
     {
       "file": "window-crop-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/window-crop-pt-BR-light.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "banco.example",
       "profile_changes": [
         "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
@@ -3804,7 +3871,7 @@
         900,
         640
       ],
-      "port": 41657,
+      "port": 46571,
       "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «banco.example/extrato».",
       "band_data": {
         "temporary": "false",
@@ -3817,6 +3884,7 @@
       },
       "profile": "protected (gocryptfs volume, unlocked by password)",
       "identity_box": "verifiedDomain",
+      "transcript_of": "the whole window",
       "scale": 2,
       "crop_css": {
         "x": 0,
@@ -3829,26 +3897,26 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:10Z",
-      "sha256": "b23cf0503233fb13690b5c548a137bfd97f1c3cc290aaecb9aa9df4f0d1a94a8",
-      "bytes": 32368
+      "date": "2026-12-16T08:18:08Z",
+      "sha256": "2290ab8f1f66aa79dc3db7fd1f8a86f878848acd2ffab5300e1796c593df4024",
+      "bytes": 33182
     },
     {
       "file": "window-en-US-dark.webp",
       "master": "docs/design/screenshots/site/window-en-US-dark.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "bank.example",
       "profile_changes": [
         "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
@@ -3862,7 +3930,7 @@
         1366,
         768
       ],
-      "port": 34297,
+      "port": 36963,
       "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «bank.example/statement».",
       "band_data": {
         "temporary": "false",
@@ -3882,26 +3950,26 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:45Z",
-      "sha256": "0cce82c022d3e5ff55ccf4d2043c98cb238896ad7c9167e255e9a517052fbd43",
-      "bytes": 58384
+      "date": "2026-12-16T08:20:03Z",
+      "sha256": "317331e0f3ceabcd26ef40106a214e4512b18952f0ecab6d570d9103acd40bcc",
+      "bytes": 59678
     },
     {
       "file": "window-en-US-light.webp",
       "master": "docs/design/screenshots/site/window-en-US-light.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "bank.example",
       "profile_changes": [
         "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
@@ -3915,7 +3983,7 @@
         1366,
         768
       ],
-      "port": 34297,
+      "port": 36963,
       "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «bank.example/statement».",
       "band_data": {
         "temporary": "false",
@@ -3935,26 +4003,26 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:44Z",
-      "sha256": "39d729202957a8ec2f7149e628d85bc3bef2e03153093ccd49a239373f0bf41b",
-      "bytes": 57714
+      "date": "2026-12-16T08:20:02Z",
+      "sha256": "471d89874a153908da933c85c6655ec74830a5aac70ddc7900d5b4dcc81ff01c",
+      "bytes": 59202
     },
     {
       "file": "window-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/window-pt-BR-dark.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "banco.example",
       "profile_changes": [
         "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
@@ -3968,7 +4036,7 @@
         1366,
         768
       ],
-      "port": 41657,
+      "port": 46571,
       "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «banco.example/extrato».",
       "band_data": {
         "temporary": "false",
@@ -3988,26 +4056,26 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:08Z",
-      "sha256": "9ec41d448603058a4cc94f6825b49bb0427f1c66e8dbd1c1f1841ce70a88d4de",
-      "bytes": 60734
+      "date": "2026-12-16T08:18:06Z",
+      "sha256": "8ce7d145b032eed69519f652bb93178b1c087eaf868172d4e785124d8777ea64",
+      "bytes": 61674
     },
     {
       "file": "window-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/window-pt-BR-light.png",
-      "commit": "9022b24",
-      "worktree_clean": false,
-      "buildid": "20261119020726",
-      "firefox": "160.0.1",
+      "commit": "0384531",
+      "worktree_clean": true,
+      "buildid": "20261212110504",
+      "firefox": "162.0",
       "script": "scripts/site/capture_site.py",
       "args": [
         "--locales",
         "pt-BR",
         "en-US",
         "--only",
-        "window"
+        "bands,guard,window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
       "host": "banco.example",
       "profile_changes": [
         "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
@@ -4021,7 +4089,7 @@
         1366,
         768
       ],
-      "port": 41657,
+      "port": 46571,
       "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «banco.example/extrato».",
       "band_data": {
         "temporary": "false",
@@ -4041,9 +4109,9 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-30T14:26:07Z",
-      "sha256": "ddbd2f0d1b1d86290431542433c71f1356dc3e6990e34542756440f22350a90a",
-      "bytes": 60328
+      "date": "2026-12-16T08:18:05Z",
+      "sha256": "ba0224cd72ab7e45dceaca35d99cda1fb9744a0217a63f6e1fd7a2b39121fdcb",
+      "bytes": 61562
     }
   ]
 }
