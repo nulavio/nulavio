@@ -9,6 +9,6 @@
   "built_with": {
     "mozconfig_sha256": "2e45964e937939f184ab80d921ffd36b857432838fb2b8e667999d5bc0287fdb",
     "variant_sha256": "913ccfc5fe248ffbaa52157c6c41f4d4aa56e32b22a4d2a4390c76d225762390",
-    "patch_stack_sha256": "d3cf9b4223a4f235fe672c085acdab66c74853419def1ae3608605209eabf4b0"
+    "patch_stack_sha256": "a09b58fa3aee58383455df50c6ce929526571ef9e7789a0caed099b2fe8c0b84"
   }
 }

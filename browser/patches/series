@@ -17,3 +17,4 @@
 0015-lna-an-agents-engine-refuses-a-local-page-before-sending.patch
 0016-rfp-the-audio-noise-on-what-a-node-reads-in-an-offline-rendering.patch
 0017-policies-an-extensions-first-install-is-bound-to-a-hash-and-version.patch
+0018-profiles-coordinate-profile-lock-with-vault-migration.patch
