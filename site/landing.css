@@ -611,7 +611,7 @@ select.field { appearance: auto; }
    every word whole; the crop ends left of the address bar and runs off the right edge like the wide one. */
 @media (width < 520px) {
   .hero-shot { height: 232px; }
-  .hero-shot picture { width: 437px; }
+  .hero-shot picture { width: 438px; }
 }
 
 /* Narrow phones (below 380 px): three columns no longer hold "Trabalho" or "extensões", so each lane lies down:
