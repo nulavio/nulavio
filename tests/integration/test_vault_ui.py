@@ -1685,6 +1685,68 @@ class VaultUiTest(unittest.TestCase):
         self.tidy_staging(staging)
         self.assertFalse(staging.exists())
 
+    def test_16m_the_phone_pages_pairing_is_refused_beside_a_staged_folder_with_a_file_system_mounted_inside_it(self):
+        """#1547: the phone page's start of a pairing, confirmed with the current password, for a protected profile with
+        a file system mounted inside its staged folder. The helper's `phone-pair-start` hands it to a phone session
+        (spawn_phone_session), which settles the profile first and refuses it as "storage-failed" with the entry and
+        what it is beside the code (#1544 review); the helper passes that answer on, and the Shell says it as
+        "staging-mounted-inside" (helper()), which phoneStart throws to the page. The page says
+        err_staging_mounted_inside, which names the staged folder, as an error, never the words for any
+        "storage-failed", and shows no QR code: no phone added, the same key file, the profile closed, nothing started,
+        and the folder, the mount and its file as they were.
+
+        As in test_16h and test_16j, the folder is made by the test once the page was read (beside it the first read is
+        refused, test_16i): an empty folder of this user's with another container's volume mounted inside it
+        (tests/lib/staged_mount.py), no protection's. It is taken away before the profile is read again."""
+        msg = lambda key: self.m.execute("return browser.i18n.getMessage(arguments[0]);", [key])  # noqa: E731
+        profile_id, _code = self.create_via_api("Celular montado", password=PASSWORD, keyring=False)
+        path = self.profile_path(profile_id)
+        box = storage.Container(path)
+        staging = path.with_name(path.name + ".plaintext-migrating")
+        self.addCleanup(self.tidy_staging, staging)  # after the mount's clean-up, registered after it
+        staged = self.staged_mount(path, "16m")
+        self.open_page(f"vault/phone.html?p={profile_id}")
+        self.wait_state("idle")
+        self.assertTrue(self.m.execute("return !document.getElementById('start-form').hidden;"), "no pairing offered")
+        self.assertEqual(self.m.execute("return document.querySelectorAll('#phones button').length;"), 0)
+        key_file = box.vault_path.read_bytes()  # as it is once the page read it
+        staging.mkdir(mode=0o700)
+        staged.mount()
+        said = msg("err_staging_mounted_inside")  # the page's own words, in the engine's language
+        self.assertIn(".plaintext-migrating", said)
+        self.assertNotEqual(said, msg("err_storage_failed"))
+
+        self.type_into("current", PASSWORD)
+        self.click("#start-form button[type=submit]")
+        # The words first: the page says phoneStarting while it waits, with no QR code yet either.
+        self.assertTrue(harness.wait_until(lambda: self.status_text() == said, 120), self.status_text())
+        self.assertEqual(self.status_line()["level"], "error")
+        self.wait_state("error")
+        page = self.m.execute(
+            "return {qr: document.querySelector('#qr svg') !== null,"
+            " pairing: document.getElementById('pairing').checkVisibility(),"
+            " compare: document.getElementById('compare').checkVisibility(),"
+            " phones: document.querySelectorAll('#phones button').length};"
+        )
+        self.assertEqual(page, {"qr": False, "pairing": False, "compare": False, "phones": 0}, page)
+        self.shoot("16m-phone-pair-staging-mounted-inside")
+        # Refused before anything was made: the same key file, the profile closed and nothing started.
+        self.assertEqual(box.vault_path.read_bytes(), key_file)
+        self.assertFalse(box.mounted())
+        self.assertEqual(list(path.iterdir()), [])
+        self.assertEqual(self.engines(path), [], "started beside the staged folder")
+        staged.assert_kept()
+
+        # The folder made here goes before the profile is read again, which would settle it otherwise.
+        staged.release()
+        self.tidy_staging(staging)
+        self.assertFalse(staging.exists())
+        status = self.call("return V.status(args[0]);", profile_id)
+        self.assertEqual((status["encrypted"], status["locked"]), (True, True), status)
+        self.assertEqual(sorted(m["method"] for m in status["methods"]), ["password", "recovery-code"], status)  # no phone
+        self.assertEqual(box.vault_path.read_bytes(), key_file)
+        self.call("await P.remove(args[0]);", profile_id)
+
     def test_17_an_unfinished_recovery_code_replacement_is_undone_and_the_unlock_page_says_so(self):
         """#187: a new recovery code never typed back (the page left) is undone by the next unlock with
         the password; the page says so and stays open to be read."""
