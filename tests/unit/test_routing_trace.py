@@ -226,12 +226,43 @@ class SummaryTest(unittest.TestCase):
         )
         sender = [{"what": "sendCommandLine", "at": (T0 + 0.015) * 1000, "args": [], "took": 1000.0, "threw": "E"}]
         summary = routing_trace.summarize(
-            "/page/moved-running", T0, bus_note="b", messages=routing_trace.parse_monitor(text), sender=sender
+            "/page/moved-running",
+            T0,
+            bus_note="b",
+            messages=routing_trace.parse_monitor(text),
+            snapshot=({}, {":1.1": 4242}, None),
+            pid_labels={4242: "Pessoal"},
+            sender=sender,
         )
         self.assertIn("D-Bus: 2 OpenURL with /page/moved-running, 2 OpenURL in all", summary)
         self.assertIn("; return after ? s\n", summary)  # when it came is not known: not taken for a late one
         self.assertIn("; no reply (Pessoal's sendCommandLine had given up at +1.015 s)", summary)
         self.assertNotIn("not summarized", summary)
+
+    def test_another_instances_call_during_pessoals_send_is_not_marked(self):
+        # Bancos (:1.4) calls the stalled Trabalho while Pessoal's send is waiting: its late return is not one Pessoal
+        # gave up on, though it falls inside that send.
+        text = "\n".join(
+            [
+                open_url(T0 + 0.01, ":1.1", ":1.7", 41, LINE),
+                open_url(T0 + 0.5, ":1.4", ":1.7", 7, ["/", "--profiles-updated"]),
+                f"method return time={T0 + 25.3:.6f} sender=:1.7 -> destination=:1.1 serial=9 reply_serial=41",
+                f"method return time={T0 + 25.31:.6f} sender=:1.7 -> destination=:1.4 serial=10 reply_serial=7",
+            ]
+        )
+        sender = [{"what": "sendCommandLine", "at": (T0 + 0.005) * 1000, "args": [], "took": 25010.0, "threw": "E"}]
+        summary = routing_trace.summarize(
+            "/page/moved-running",
+            T0,
+            bus_note="b",
+            messages=routing_trace.parse_monitor(text),
+            snapshot=({}, {":1.1": 4242, ":1.4": 4343}, None),
+            pid_labels={4242: "Pessoal", 4343: "Bancos"},
+            sender=sender,
+        )
+        self.assertIn("return after 25.290 s (Pessoal's sendCommandLine had given up at +25.015 s)", summary)
+        self.assertIn("['--profiles-updated']; return after 24.810 s\n", summary)
+        self.assertEqual(summary.count("given up"), 1)
 
     def test_a_send_that_threw_on_an_error_reply_is_not_marked(self):
         # The cold half's kind: Trabalho is not there, the bus answers with an error at once, and the send's record ends

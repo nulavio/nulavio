@@ -387,6 +387,8 @@ def _given_up(call: dict, sender: object) -> float | None:
 
 
 def _reply(call: dict, t0: float, sender: object = None) -> str:
+    """`sender` is Pessoal's records, passed only for a call Pessoal made: another instance's call to a stalled
+    receiver can fall inside a send Pessoal gave up on, and is not one it waited for."""
     if call["reply"] is None:
         text = "no reply"
     else:
@@ -444,13 +446,21 @@ def summarize(
         lines.append(f"  D-Bus: {bus_note}")
     else:
         owners = Owners(messages, owners_snapshot)
+
+        def pessoals(c: dict) -> object:
+            if not c["sender"]:
+                return None
+            labels = {label_of_name(n, profiles) for n in owners.names(c["sender"], c["time"] or 0.0)}
+            labels.add(pid_labels.get(pids.get(c["sender"])))
+            return sender if "Pessoal" in labels else None
+
         calls = open_urls(messages, since=t0 - 0.1)  # the monitor's clock and the test's are the same one
         carrying = [c for c in calls if c["line"] and any(path in a for a in c["line"]["argv"])]
         note = f"; {snapshot_note}" if snapshot_note else ""
         lines.append(f"  D-Bus: {len(carrying)} OpenURL with {path}, {len(calls)} OpenURL in all ({bus_note}{note})")
         for c in calls:
             argv = c["line"]["argv"][1:] if c["line"] else "undecoded"
-            reply = _reply(c, t0, sender)
+            reply = _reply(c, t0, pessoals(c))
             mark = "*" if c in carrying else " "
             who = _who(c["sender"], c["time"], t0, owners, profiles, pids, pid_labels)
             to = _who(c["destination"], c["time"], t0, owners, profiles, pids, pid_labels)
@@ -458,7 +468,7 @@ def summarize(
         other = open_urls(messages, since=t0 - 0.1, others=True)
         lines.append(f"  D-Bus: {len(other)} other calls to /org/mozilla/ objects")
         for c in other:
-            reply = _reply(c, t0, sender)  # the client's proxy loads the properties first, with the same timeout
+            reply = _reply(c, t0, pessoals(c))  # the client's proxy loads the properties first, with the same timeout
             who = _who(c["sender"], c["time"], t0, owners, profiles, pids, pid_labels)
             to = _who(c["destination"], c["time"], t0, owners, profiles, pids, pid_labels)
             lines.append(f"    {_at(c['time'], t0)} {who} -> {to}: {c['member']}; {reply}")
