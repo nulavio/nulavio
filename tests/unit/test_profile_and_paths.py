@@ -1987,7 +1987,7 @@ class GuardAtLaunchTest(TempHome):
 
 
 class ConfinedStartHoldTest(TempHome):
-    """#1561: `nulavio run --confined` holds the protection's lock beside the profile from before it looks at the
+    """#1561: `nulavio run --confined` holds the protection's lock beside the profile from before it looks inside the
     profile until its engine holds the profile's lock (storage.hold_for_start), and lets it go on every refusal."""
 
     def setUp(self):

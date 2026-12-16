@@ -12440,7 +12440,7 @@ while not os.path.exists(stop):
 
 class StartHoldTest(unittest.TestCase):
     """#1561: a confined start's hold of the protection's lock beside P (storage.hold_for_start, StartHold). The lock is
-    held from before `nulavio run --confined` looks at P until its engine holds P's lock; what that run saw is read
+    held from before `nulavio run --confined` looks inside P until its engine holds P's lock; what that run saw is read
     again under it; and once bubblewrap has a copy of the lock (`--sync-fd`), it is let go only when our engine has P
     or nothing else can hold it."""
 
