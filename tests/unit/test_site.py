@@ -1673,6 +1673,25 @@ class SiteTest(unittest.TestCase):
                         self.assertNotIn("nowrap", [d.get("flex-wrap") for m, d in reaching])
             self.assertGreater(containers, 0, page)
 
+    def test_the_waitlist_pages_body_buttons_wrap_whatever_size_their_text_is(self):
+        """#1546: the link page's one button («Apagar meu e-mail», «Delete my email») kept its label on one line, so
+        under a 32 px minimum font it ran past a 320 px screen and the page scrolled sideways; #902 had let only the
+        header's button wrap. No button or button-styled link in a waitlist page's main content keeps `nowrap`."""
+        for page in [*WAITLIST, *LINK]:
+            html = self.read(page)
+            sheets = re.findall(r'<link rel="stylesheet" href="/assets/([\w.-]+\.css)"', html)
+            rules = [r for sheet in sheets for r in css_rules((self.out / "assets" / sheet).read_text(encoding="utf-8"))]
+            mains = self.tree(page).all("main")
+            self.assertEqual(len(mains), 1, page)
+            buttons = [n for n in mains[0].walk() if n.tag == "button" or "btn" in n.classes()]
+            self.assertEqual(len(buttons), 1, page)
+            for node in buttons:
+                reaching = [(m, d) for m, s, d in rules if any(selector_matches(p.strip(), node) for p in s.split(","))]
+                spaces = [d["white-space"] for m, d in reaching if m == "" and "white-space" in d]
+                with self.subTest(node=f"{page}: <{node.tag} class={sorted(node.classes())}>"):
+                    self.assertNotEqual(spaces[-1:], ["nowrap"], "its label can wrap")
+                    self.assertNotIn("nowrap", [d.get("white-space") for m, d in reaching if m and "print" not in m])
+
     def test_forced_colours_draw_the_landings_route_with_system_colours(self):
         """#902: forced colours paint every background as Canvas and drop gradients, so a mark the landing draws
         only with a background (a pseudo-element with no text) is lost while the text stays. Each one is drawn

@@ -450,6 +450,154 @@ class DistributionTest(unittest.TestCase):
         self.assertTrue(ublock["private_browsing"])
         self.assertNotIn("*", settings, "do not block user-installed extensions by default")
 
+    # #624, #643: the policy named the pinned file but passed neither its SHA-256 nor its version, so the build's
+    # first install of uBlock Origin was checked for Mozilla's signature and the ID only, while the documents said
+    # it was pinned by SHA-256. Engine patch 0017 reads these two keys.
+    PATCH_0017 = ROOT / "browser" / "patches" / "0017-policies-an-extensions-first-install-is-bound-to-a-hash-and-version.patch"
+
+    def test_policies_bind_the_first_install_to_the_lock(self):
+        lock = make_distribution.extensions.load_lock()["ublock-origin"]
+        ublock = make_distribution.policies()["policies"]["ExtensionSettings"][lock.id]
+        self.assertEqual(ublock["install_url"], lock.url)
+        self.assertEqual(ublock["install_hash"], f"sha256:{lock.sha256}")
+        self.assertEqual(ublock["install_version"], lock.version)
+        # The form the patch's schema accepts: anything else makes the engine drop the whole entry.
+        self.assertRegex(ublock["install_hash"], r"\Asha256:[0-9a-f]{64}\Z")
+        # Policy, then the digests the Shell compares the policies in effect with (make_distribution --own-policies).
+        own = json.loads((ROOT / "browser" / "shell" / "shared" / "own-policies.json").read_text(encoding="utf-8"))
+        self.assertEqual(own, make_distribution.own_policies())
+
+    def test_patch_0017_passes_the_policys_hash_and_version(self):
+        """The keys the policy writes are the ones the patch adds to the schema and hands to the install.
+
+        The engine's validator strips keys its schema does not name (allowAdditionalProperties), so a key the
+        schema hunk lacks would be dropped without a word and the install would go on without the check."""
+        self.assertIn(self.PATCH_0017, apply_patches.series())
+        text = self.PATCH_0017.read_text(encoding="utf-8")
+        added = "\n".join(line[1:] for line in text.splitlines() if line.startswith("+") and not line.startswith("+++"))
+        files = re.findall(r"(?m)^\+\+\+ b/(\S+)", text)
+        self.assertEqual(
+            files,
+            [
+                "browser/components/enterprisepolicies/Policies.sys.mjs",
+                "browser/components/enterprisepolicies/schemas/policies-schema.json",
+            ],
+        )
+        lock = make_distribution.extensions.load_lock()["ublock-origin"]
+        ublock = make_distribution.policies()["policies"]["ExtensionSettings"][lock.id]
+        for key, option in (("install_hash", "hash"), ("install_version", "version")):
+            with self.subTest(key=key):
+                self.assertIn(key, ublock)
+                self.assertIn(f'"{key}": {{', added)
+                self.assertIn(f"{option}: extensionSettings[extensionID].{key},", added)
+        schema = re.search(r'"install_hash": \{\s*"type": "string",\s*"pattern": "(.+)"\s*\}', added)
+        self.assertIsNotNone(schema, "the schema hunk gives install_hash a pattern")
+        self.assertRegex(ublock["install_hash"], json.loads(f'"{schema.group(1)}"'))
+        self.assertNotRegex(f"sha256:{lock.sha256.upper()}", json.loads(f'"{schema.group(1)}"'))
+        # Nothing the patch adds turns a check off: no flag, no pref, no removed line.
+        self.assertNotRegex(text, r"(?m)^-(?!--)")
+
+    def test_the_documents_say_what_the_first_install_is_bound_to(self):
+        # #624: "a test that fails if policies.json and the docs disagree about what is pinned". Each document that
+        # says the build's first install is pinned names the keys that pin it, and the policy carries them.
+        ublock = make_distribution.policies()["policies"]["ExtensionSettings"]["uBlock0@raymondhill.net"]
+        self.assertIn("install_hash", ublock)
+        self.assertIn("install_version", ublock)
+        for name in (
+            "docs/security/threat-model.md",
+            "docs/architecture/extension-model.md",
+            "docs/security/hardening.md",
+            "docs/security/residual-risks.md",
+            "browser/distribution/extensions.lock.json",
+        ):
+            with self.subTest(document=name):
+                text = (ROOT / name).read_text(encoding="utf-8")
+                self.assertIn("patch 0017", text)
+        lock = json.loads((ROOT / "browser" / "distribution" / "extensions.lock.json").read_text(encoding="utf-8"))
+        self.assertIn("install_hash", lock["comment"])
+
+    def test_review_i5_says_what_each_extension_install_checks(self):
+        # #1553, #624: REVIEW.md I5 said every extension XPI was pinned "by SHA-256, size, AMO host and Mozilla
+        # signature", but each path that installs one checks a different part. I5 names each path and what it
+        # checks, and each claim is read here from the code it describes.
+        review = (ROOT / "REVIEW.md").read_text(encoding="utf-8")
+        i5 = review[review.index("**I5-supply-chain.**") : review.index("**I6-patch-policy.**")].splitlines()
+        start = next(n for n, line in enumerate(i5) if line.startswith("- extension XPIs"))
+        self.assertIn("with permission changes reviewed", i5[start])
+        self.assertIn("the Nulavio build installs only files Mozilla signed", i5[start])
+        self.assertIn("ac_add_options MOZ_REQUIRE_SIGNING=1", MOZCONFIG.read_text(encoding="utf-8").splitlines())
+        # Another engine (the launcher on a system Firefox) is not built with that flag: its Guard reads the pref.
+        self.assertIn("`xpinstall.signatures.required`", i5[start])
+        rules = json.loads((ROOT / "browser" / "config" / "guard-rules.json").read_text(encoding="utf-8"))["rules"]
+        self.assertIn(("xpinstall.signatures.required", False), {(r.get("pref"), r.get("value")) for r in rules})
+        paths = {}
+        for line in i5[start + 1 :]:
+            if not line.startswith("  - "):
+                break
+            key = next(k for k in ("`extensions.py`", "patch 0017", "`NulavioPasswords.sys.mjs`", "language pack") if k in line)
+            paths[key] = line
+        self.assertEqual(len(paths), 4, paths)
+
+        launcher = (ROOT / "launcher" / "nulavio_launcher" / "extensions.py").read_text(encoding="utf-8")
+        for said, code in (
+            ("SHA-256", "digest.hexdigest() != entry.sha256"),
+            ("size", "received != entry.size"),
+            ("host allow-list", "final.hostname not in ALLOWED_HOSTS"),
+            ("redirects", "class _NoCrossHostRedirect"),
+        ):
+            with self.subTest(path="launcher", said=said):
+                self.assertIn(said, paths["`extensions.py`"])
+                self.assertIn(code, launcher)
+
+        policy = make_distribution.policies()["policies"]["ExtensionSettings"][self.UBLOCK]
+        patch = self.PATCH_0017.read_text(encoding="utf-8")
+        for said, key, option in (("SHA-256", "install_hash", "hash"), ("version", "install_version", "version")):
+            with self.subTest(path="policy", said=said):
+                self.assertIn(said, paths["patch 0017"])
+                self.assertIn(key, policy)
+                self.assertIn(f"+                  {option}: extensionSettings[extensionID].{key},", patch)
+        self.assertIn("add-on ID", paths["patch 0017"])
+        self.assertIn(" id: extensionID,", patch)
+
+        source = (ROOT / "browser" / "shell" / "modules" / "NulavioPasswords.sys.mjs").read_text(encoding="utf-8")
+        call = source[source.index("AddonManager.getInstallForURL(pinned.url, {") :]
+        call = call[: call.index("});")]
+        self.assertIn("hash: `sha256:${pinned.sha256}`,", call)
+        self.assertIn("version: pinned.version,", call)
+        self.assertIn("addon.id !== pinned.id", source)
+        for said in ("SHA-256", "version", "add-on ID after the install"):
+            with self.subTest(path="shell", said=said):
+                self.assertIn(said, paths["`NulavioPasswords.sys.mjs`"])
+
+        # Neither engine path compares the size on its own (a file of another size has another SHA-256).
+        self.assertNotIn("size", call)
+        for key in ("patch 0017", "`NulavioPasswords.sys.mjs`"):
+            self.assertNotIn("size", paths[key])
+
+        engine = (ROOT / "launcher" / "nulavio_launcher" / "engine.py").read_text(encoding="utf-8")
+        self.assertIn('candidate = engine.path.parent / "langpacks" /', engine)
+        self.assertIn("not downloaded", paths["language pack"])
+
+    def test_the_documents_agree_on_whether_the_pin_was_seen_on_a_build(self):
+        # The engine's refusal of a file that differs was read in the Firefox source; test_content_filter_pin is
+        # what sees it on a build. Each line that names that test says the same about whether it has run, so that
+        # one document does not state as seen what another says is not yet verified.
+        not_run = re.compile(r"(?i)not yet (?:been )?run|not verified on a build yet")
+        said = {}
+        for name in (
+            "docs/security/changelog.md",
+            "docs/architecture/extension-model.md",
+            "docs/security/threat-model.md",
+            "docs/security/hardening.md",
+            "docs/security/residual-risks.md",
+        ):
+            text = (ROOT / name).read_text(encoding="utf-8")
+            for number, line in enumerate(text.splitlines(), 1):
+                if "test_content_filter_pin" in line:
+                    said[f"{name}:{number}"] = bool(not_run.search(line))
+        self.assertEqual(len(said), 5, said)
+        self.assertEqual(len(set(said.values())), 1, said)
+
     UBLOCK = "uBlock0@raymondhill.net"
     # What Helium switches on, of uBlock Origin's own lists: cookie, newsletter and notification notices, uBlock's
     # annoyances, AdGuard's ads list and tracking parameters in addresses.
