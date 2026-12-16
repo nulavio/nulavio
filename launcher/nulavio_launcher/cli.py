@@ -385,14 +385,29 @@ def _start(args: argparse.Namespace, eng, prof, supervise: bool, box, hold) -> i
         # protection's lock until the engine holds the profile's (#1561), and stays bubblewrap's parent until it exits,
         # with its exit status; a plain profile's browser still outlives Ctrl+C and a closed terminal (its own session).
         output = None if args.engine_output else subprocess.DEVNULL
-        child = confine.start(command, hold, env=engine_mod.launch_env(), stdout=output, stderr=output,
-                              start_new_session=True)  # fmt: skip
         previous = {}
+        interrupted: list[int] = []
         try:
+            if hold is not None and not supervise:
+                # A Ctrl+C before the hand-over waits for it, so the lock is let go under our engine rather than left
+                # with bubblewrap until the browser closes (R97); a second one stops waiting. A Python handler: the
+                # engine does not inherit it.
+                def wait_for_hand_over(signum, _frame):
+                    if interrupted:
+                        raise KeyboardInterrupt
+                    interrupted.append(signum)
+
+                previous[signal.SIGINT] = signal.signal(signal.SIGINT, wait_for_hand_over)
+            child = confine.start(command, hold, env=engine_mod.launch_env(), stdout=output, stderr=output,
+                                  start_new_session=True)  # fmt: skip
             if supervise:
                 previous = {sig: signal.signal(sig, lambda *_: child.terminate()) for sig in (signal.SIGINT, signal.SIGTERM)}
             if hold is not None:
                 hold.hand_over()
+            if not supervise and signal.SIGINT in previous:
+                signal.signal(signal.SIGINT, previous.pop(signal.SIGINT))
+            if interrupted:
+                return 130  # Ctrl+C before the hand-over, now done: the browser goes on
             child.wait()
         except KeyboardInterrupt:
             return 130  # unsupervised only (supervised, Ctrl+C ends the engine): the browser goes on

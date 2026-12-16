@@ -2106,9 +2106,11 @@ class ConfinedStartHoldTest(TempHome):
                     code, said = self.run_cli(*extra)
                     self.assertEqual(code, 0, said)
 
-    def started(self, code: int, *, interrupt: bool = False):
+    def started(self, code: int, *, interrupts: int = 0, interrupt_wait: bool = False):
         """A real start with stand-ins for bubblewrap's process and the engine's lock: the engine's lock names the
-        stand-in on the third read after the start. Returns (exit status, what was said, what the start saw)."""
+        stand-in on the third read after the start. `interrupts`: Ctrl+C pressed that many times at the first wait for
+        the hand-over (the SIGINT handler then in place is called); `interrupt_wait`: Ctrl+C while waiting for the
+        browser. Returns (exit status, what was said, what the start saw)."""
         seen: dict = {"reads": 0}
         path = self.prof.path
 
@@ -2121,6 +2123,9 @@ class ConfinedStartHoldTest(TempHome):
 
             def wait(self, timeout=None):
                 seen["at_wait"] = (os.path.lexists(path.with_name("work.migrating.lock")), seen_free())
+                seen["handler_at_wait"] = signal.getsignal(signal.SIGINT)
+                if interrupt_wait:
+                    raise KeyboardInterrupt
                 self.returncode = code
                 return code
 
@@ -2148,7 +2153,14 @@ class ConfinedStartHoldTest(TempHome):
             seen["reads"] += 1
             return Child.pid if seen["reads"] >= 3 else None
 
-        sleep = mock.patch.object(storage.time, "sleep", side_effect=KeyboardInterrupt) if interrupt else contextlib.nullcontext()
+        def sleep(_interval):
+            if seen.get("pressed") is None:
+                seen["pressed"] = 0
+                for _ in range(interrupts):
+                    signal.getsignal(signal.SIGINT)(signal.SIGINT, None)  # raises KeyboardInterrupt when it is not waited
+                    seen["pressed"] += 1
+
+        sleep = mock.patch.object(storage.time, "sleep", side_effect=sleep)
         release = mock.patch.object(storage, "_release", wraps=storage._release)
         with (
             mock.patch.object(confine, "wrap", side_effect=self.wrapped),
@@ -2176,13 +2188,36 @@ class ConfinedStartHoldTest(TempHome):
                 self.assertEqual(seen["at_wait"], (False, True), "the lock was not let go once the engine held the profile")
                 self.assert_let_go()
 
-    def test_ctrl_c_before_the_hand_over_leaves_the_browser_and_the_lock_to_bubblewrap(self):
-        status, said, seen = self.started(0, interrupt=True)
+    def test_ctrl_c_before_the_hand_over_waits_for_it_then_leaves_the_browser(self):
+        before = signal.getsignal(signal.SIGINT)
+        status, said, seen = self.started(0, interrupts=1)
         self.assertEqual(status, 130, said)
+        self.assertEqual(seen["pressed"], 1)
+        self.assertEqual(seen["reads"], 3, "the hand-over was not waited for")
+        self.assertNotIn("at_wait", seen)  # the browser is not waited for
+        self.assertGreaterEqual(seen["released"], 1)
+        self.assert_let_go()
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+    def test_ctrl_c_during_the_browser_returns_130_with_the_lock_let_go(self):
+        before = signal.getsignal(signal.SIGINT)
+        status, said, seen = self.started(0, interrupt_wait=True)
+        self.assertEqual(status, 130, said)
+        self.assertEqual(seen["at_wait"], (False, True))
+        self.assertIs(seen["handler_at_wait"], before)  # Ctrl+C acts at once again once the hand-over is done
+        self.assert_let_go()
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+    def test_a_second_ctrl_c_before_the_hand_over_leaves_the_browser_and_the_lock_to_bubblewrap(self):
+        before = signal.getsignal(signal.SIGINT)
+        status, said, seen = self.started(0, interrupts=2)
+        self.assertEqual(status, 130, said)
+        self.assertEqual(seen["pressed"], 1)  # the second raised
         self.assertNotIn("at_wait", seen)
         self.assertEqual(seen["released"], 0, "let go through our copy, which bubblewrap's shares")
-        self.assertTrue(os.path.lexists(self.lock))  # the name stays with the lock bubblewrap's process holds
+        self.assertTrue(os.path.lexists(self.lock))  # the name stays with the lock bubblewrap's process holds (R97)
         self.assertTrue(self.free())  # here no copy was really made
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
 
     def test_a_supervised_confined_start_returns_0_and_restores_the_signal_handlers(self):
         args = cli.build_parser().parse_args(["run", "--confined", "--profile", "work"])
