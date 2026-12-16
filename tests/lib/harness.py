@@ -18,6 +18,8 @@ Environment knobs:
   NULAVIO_NETWORK_TESTS=1  allow tests that download from addons.mozilla.org
   NULAVIO_TEST_ARTIFACTS   directory for screenshots (default: tests/artifacts)
   NULAVIO_TEST_ENGINE_LOG  append engine stdout/stderr to this file (debugging)
+  NULAVIO_TEST_TRACE_1559_RECEIVER=1  test_routing 06b also traces Trabalho, with a call
+                           into it just before the move that can hide the bug (#1559)
 """
 
 from __future__ import annotations
