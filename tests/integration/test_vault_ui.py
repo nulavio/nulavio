@@ -38,56 +38,99 @@ PRELUDE = (
     'const SPS = ChromeUtils.importESModule("resource:///modules/profiles/SelectableProfileService.sys.mjs")'
     ".SelectableProfileService;"
 )
-# A pause for test_16k and test_16l (#1544), and nothing else: an own property of the NulavioProfiles singleton over one
-# of its methods, which calls the method itself with what it was given and answers what it answers. It waits once, at
-# one point, until the test lets it go on (GATE_GO); GATE_OFF takes it away (an instance property, as test_11's P.list),
-# and a pause still waiting then fails, so that nothing goes on after the test.
+# A pause for test_16k and test_16l (#1544), and nothing else: own properties of the NulavioProfiles singleton (and of
+# NulavioRouting's, for openIn) over some of its methods, each of which calls the method itself with what it was given
+# and answers what it answers. One of them waits once, at one point, until the test lets it go on (GATE_GO). GATE_OFF
+# ends the gate (#1544 review): from then on a call it wraps fails ("test-ended") when it arrives and when it goes on
+# after each of its waits (the pause, the real check, the profile made), so a launch that began before, even one still
+# waiting on the Vault's helper short of the hold, starts nothing, and a profile made for the page is removed again.
+# GATE_OFF takes the stand-ins away (instance properties, as test_11's P.list) only once no call that began is still
+# running and the calls the test expects (GATE_EXPECT, after a click of its own) have come; until then it answers
+# false, and gate_off() asks again. A gate left there keeps refusing, and the next one is refused ("gate-busy").
+# The refusals are kept to the test's own profile: its folder for a launch, the name the test typed for a creation.
+GATE_BASE = (
+    "if (P.__gate) { throw Object.assign(new Error('a gate is still there'), {code: 'gate-busy'}); }"
+    "const proto = Object.getPrototypeOf(P);"
+    "const gate = {reached: false, released: false, off: false, id: null, path: null, entered: 0, expect: 0,"
+    " running: new Set()};"
+    "const live = () => { if (gate.off) { throw Object.assign(new Error('the test ended'), {code: 'test-ended'}); } };"
+    "const track = run => { gate.running.add(run); const over = () => gate.running.delete(run); run.then(over, over);"
+    " return run; };"
+    "const pause = () => new Promise((resolve, reject) => Object.assign(gate, {go: resolve, stop: reject, reached: true}));"
+    "P.__gate = gate;"
+)
 # GATE_HOLD: the check NulavioProfiles.sendOrStart runs just before it starts an engine on the profile at args[0]
 # (`beforeStart`: the hold for an unlocked profile, holdForStart, from #launchChecked and from routing's #launchRouted)
-# waits before it runs, once nothing answered and an engine would be started.
-GATE_HOLD = (
-    "const proto = Object.getPrototypeOf(P);"
-    "const gate = {path: args[0], armed: false, reached: false, released: false, id: null};"
-    "P.__gate = gate;"
+# waits before it runs, once nothing answered and an engine would be started. The ways a launch comes in, the profile
+# panel's switchTo and routing's openIn, are counted while they run, so GATE_OFF waits for one still short of the hold.
+GATE_HOLD = GATE_BASE + (
+    "gate.path = args[0];"
+    "let armed = false;"
+    "for (const [target, name] of [[P, 'switchTo'], [R, 'openIn']]) {"
+    " const real = target[name];"
+    " target[name] = function (...given) { gate.entered += 1; return track(real.apply(this, given)); };"
+    "}"
     "P.sendOrStart = function (path, sent, start, beforeStart) {"
-    " if (path === gate.path && beforeStart && !gate.armed) {"
-    "  gate.armed = true;"
+    " if (path !== gate.path) { return proto.sendOrStart.call(this, path, sent, start, beforeStart); }"
+    " return track((async () => {"
+    "  live();"
     "  const check = beforeStart;"
-    "  beforeStart = async () => {"
-    "   await new Promise((resolve, reject) => Object.assign(gate, {go: resolve, stop: reject, reached: true}));"
-    "   return check();"
-    "  };"
-    " }"
-    " return proto.sendOrStart.call(this, path, sent, start, beforeStart);"
+    "  if (check) {"
+    "   const first = !armed;"
+    "   armed = true;"
+    "   beforeStart = async () => {"
+    "    live();"
+    "    if (first && !gate.reached) { await pause(); live(); }"
+    "    const held = await check();"
+    "    live();"  # the last point before an engine starts: a hold taken after the test ended starts nothing
+    "    return held;"
+    "   };"
+    "  }"
+    "  return proto.sendOrStart.call(this, path, sent, start, beforeStart);"
+    " })());"
     "};"
     "return true;"
 )
-# GATE_CREATE: NulavioProfiles.create (which the Vault's createProtected calls first) waits once it made the profile,
-# before it answers; the profile's id and folder are in P.__gate then.
-GATE_CREATE = (
-    "const proto = Object.getPrototypeOf(P);"
-    "const gate = {reached: false, released: false, id: null, path: null};"
-    "P.__gate = gate;"
-    "P.create = async function (...given) {"
-    " const id = await proto.create.apply(this, given);"
-    " if (gate.id === null) {"
-    "  gate.id = id;"
-    "  gate.path = (await SPS.getProfile(id)).path;"
-    "  await new Promise((resolve, reject) => Object.assign(gate, {go: resolve, stop: reject, reached: true}));"
-    " }"
-    " return id;"
+# GATE_CREATE: NulavioProfiles.create for a profile named args[0] (the page calls it from the Vault's createProtected)
+# waits once it made the profile, before it answers; the profile's id and folder are in P.__gate then. A creation the
+# gate ends is removed again before it fails, as createProtected removes one whose protection failed.
+GATE_CREATE = GATE_BASE + (
+    "gate.name = args[0];"
+    "P.create = function (...given) {"
+    " if (given[0]?.name !== gate.name) { return proto.create.apply(this, given); }"
+    " gate.entered += 1;"
+    " return track((async () => {"
+    "  live();"
+    "  const id = await proto.create.apply(this, given);"
+    "  const first = gate.id === null;"
+    "  if (first) { gate.id = id; }"
+    "  try {"
+    "   live();"
+    "   if (first) {"
+    "    gate.path = (await SPS.getProfile(id)).path;"
+    "    live();"
+    "    await pause();"
+    "    live();"
+    "   }"
+    "  } catch (e) {"
+    "   await P.remove(id, {lastUnprotected: true}).catch(() => null);"
+    "   throw e;"
+    "  }"
+    "  return id;"
+    " })());"
     "};"
     "return true;"
 )
 GATE_REACHED = "return P.__gate?.reached ? {id: P.__gate.id, path: P.__gate.path ?? null} : null;"
 GATE_GO = "P.__gate.released = true; P.__gate.go(); return true;"
+GATE_EXPECT = "P.__gate.expect += 1; return true;"
 GATE_OFF = (
     "const gate = P.__gate;"
-    "delete P.sendOrStart; delete P.create; delete P.__gate;"
-    "if (gate && !gate.released) {"
-    " gate.stop?.(Object.assign(new Error('the test ended'), {code: 'test-ended'}));"
-    " if (gate.id !== null) { await P.remove(gate.id, {lastUnprotected: true}).catch(() => null); }"
-    "}"
+    "if (!gate) { return true; }"
+    "gate.off = true;"
+    "if (!gate.released) { gate.stop?.(Object.assign(new Error('the test ended'), {code: 'test-ended'})); }"
+    "if (gate.running.size > 0 || gate.entered < gate.expect) { return false; }"
+    "delete P.sendOrStart; delete P.create; delete P.switchTo; delete R.openIn; delete P.__gate;"
     "return true;"
 )
 FAKE_SECRET_TOOL = """#!/usr/bin/python3 -I
@@ -161,6 +204,14 @@ class VaultUiTest(unittest.TestCase):
         if "error" in result:
             raise AssertionError(result["error"])
         return result["ok"]
+
+    def gate_off(self) -> None:
+        """test_16k's and test_16l's gate ended (GATE_OFF), and its stand-ins taken away once no call it wraps is still
+        running (#1544 review); until then each call that comes fails, so nothing that began goes on after the test."""
+        self.assertTrue(
+            harness.wait_until(lambda: self.call(GATE_OFF), timeout=90),
+            "a call at the test's gate did not end: its stand-ins stay, and refuse it",
+        )
 
     def unlock_with_link(self, profile_id: int, url: str) -> str:
         """The unlock page for a link held back for this profile, as routing opens it: the page's address
@@ -1484,8 +1535,8 @@ class VaultUiTest(unittest.TestCase):
                 self.call(helper + "await helper({op: 'lock', path: args[1]}); return true;", SHELL, str(path))
 
         self.addCleanup(lock)
-        self.addCleanup(self.call, GATE_OFF)
         self.addCleanup(self.tidy_staging, staging)
+        self.addCleanup(self.gate_off)  # first: nothing that began at the gate goes on once the folder is gone
         # Unlocked as the Vault's unlock page does, without its watcher (test_profile_chooser's starts_unlocked): nothing
         # locks it again during the test.
         unlocked = self.call(
@@ -1520,9 +1571,10 @@ class VaultUiTest(unittest.TestCase):
 
         def reset(staged: StagedMount) -> None:
             """The launch's gate, the mount and the folder made for it go before the next launch, whatever failed in its
-            subTest (#1544 review): a launch still paused at the gate is stopped there (GATE_OFF), so nothing starts, and
-            the next subTest makes its own folder and gate. After kept(), nothing is left for it to do."""
-            self.call(GATE_OFF)
+            subTest (#1544 review): the gate is ended first (gate_off), so a launch still paused there, or one still on
+            its way to it (the Vault's helper), fails there and starts nothing, and it is taken away once that launch is
+            over; the next subTest makes its own folder and gate. After kept(), nothing is left for it to do."""
+            self.gate_off()
             if os.path.ismount(staged.sub):
                 staged.release()
             self.tidy_staging(staging)
@@ -1538,6 +1590,7 @@ class VaultUiTest(unittest.TestCase):
                 opens = self.m.execute("return browser.i18n.getMessage('profilesOpenNamed', [arguments[0]]);", ["Retido"])
                 self.assertTrue((label or "").startswith(opens), label)  # read as unlocked: "Open", not "Unlock"
                 self.click(row)
+                self.call(GATE_EXPECT)  # the panel's switchTo, which the gate waits for when it ends
                 at_the_hold(staged)
                 self.assertTrue(harness.wait_until(lambda: self.status_text() == said, timeout=60), self.status_text())
                 line = self.status_line()
@@ -1593,9 +1646,9 @@ class VaultUiTest(unittest.TestCase):
         the page would show a recovery code and this test would fail. The folder is taken away afterwards."""
         msg = lambda key: self.m.execute("return browser.i18n.getMessage(arguments[0]);", [key])  # noqa: E731
         made_here: dict[str, Path] = {}
-        self.addCleanup(self.call, GATE_OFF)
         self.addCleanup(lambda: made_here and self.tidy_staging(made_here["staging"]))
-        self.call(GATE_CREATE)
+        self.addCleanup(self.gate_off)  # first: a profile made at the gate is removed, and nothing goes on
+        self.call(GATE_CREATE, "Criado montado")
         self.open_page("vault/create.html")
         self.wait_state("profile", "step")
         self.type_into("name", "Criado montado")
@@ -1604,6 +1657,7 @@ class VaultUiTest(unittest.TestCase):
         self.type_into("password", PASSWORD)
         self.type_into("password2", PASSWORD)
         self.m.execute("document.querySelector('#step-protection button[type=submit]').click();")
+        self.call(GATE_EXPECT)  # the page's creation, which the gate waits for when it ends
         made = harness.wait_until(lambda: self.call(GATE_REACHED), timeout=60)
         self.assertTrue(made, "the page did not make the profile")
         path = Path(made["path"])
