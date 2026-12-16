@@ -59,6 +59,7 @@ class EngineCommandTest(unittest.TestCase):
             "MOZ_REMOTE_SETTINGS_DEVTOOLS": "1",
             "MOZ_HEADLESS": "1",
             "MOZ_ALLOW_DOWNGRADE": "1",
+            "NULAVIO_AI_MIGRATION_FD": "3",  # the AI Bridge's own, set by it afterwards: never inherited (#1561)
             "WAYLAND_DISPLAY": "wayland-0",
         }
         with mock.patch.dict(os.environ, hostile):

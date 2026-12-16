@@ -269,6 +269,8 @@ def launch_env() -> dict[str, str]:
     Removes variables that disable engine sandboxes or weaken them (`sandbox_overrides`),
     enable remote control, or skip the profile-downgrade check. Sets the remoting name
     (Wayland app_id) so the desktop associates windows with nulavio-preview.desktop.
+    Removes an inherited NULAVIO_AI_MIGRATION_FD too: only the AI Bridge gives an engine
+    the protection's lock (engine patch 0018), and it sets its own value afterwards.
     """
     env = dict(os.environ)
     overrides = set(sandbox_overrides(env))
@@ -278,6 +280,7 @@ def launch_env() -> dict[str, str]:
             key in overrides
             or upper.startswith(("MOZ_MARIONETTE", "MOZ_REMOTE"))
             or upper in {"MOZ_HEADLESS", "MOZ_ALLOW_DOWNGRADE"}
+            or key == "NULAVIO_AI_MIGRATION_FD"
         ):
             env.pop(key)
     env["MOZ_APP_REMOTINGNAME"] = APP_ID
