@@ -16,6 +16,8 @@ import socket
 import time
 from typing import Any
 
+ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf"  # how WebDriver names an element in arguments and origins
+
 
 class MarionetteError(RuntimeError):
     """Raised when Marionette returns an error object."""
@@ -156,11 +158,69 @@ class Marionette:
         value = self.send("WebDriver:FindElement", {"using": "css selector", "value": css})["value"]
         return next(iter(value.values()))
 
+    # The point WebDriver's pointer actions take for an element: the centre of the part of its first non-empty box
+    # inside the viewport, in whole CSS pixels (the remote agent's dom.getInViewCentrePoint).
+    IN_VIEW_CENTRE = """
+      const rects = arguments[0].getClientRects();
+      const r = [...rects].find(r => r.width > 0 && r.height > 0) ?? rects[0];
+      if (!r) { return null; }
+      const left = Math.max(0, Math.min(r.x, r.right)), right = Math.min(innerWidth, Math.max(r.x, r.right));
+      const top = Math.max(0, Math.min(r.y, r.bottom)), bottom = Math.min(innerHeight, Math.max(r.y, r.bottom));
+      return [Math.floor((left + right) / 2), Math.floor((top + bottom) / 2)];
+    """
+    # The system pointer onto that point of the selected tab's page (the engine's own warp, gdk_device_warp), and back to
+    # the screen's centre once the page menu has closed, or when none began to open within RETURN_MS. Only in a headful
+    # engine: a headless one has no system pointer, and on Wayland the engine cannot move it (it does nothing).
+    PLACE_POINTER = """
+      if (Services.env.get("MOZ_HEADLESS")) { return false; }
+      const move = (x, y) => windowUtils.sendNativeMouseEvent(Math.floor(x), Math.floor(y),
+        Ci.nsIDOMWindowUtils.NATIVE_MOUSE_MESSAGE_MOVE, 0, 0, document.documentElement);
+      const browser = gBrowser.selectedBrowser, box = browser.getBoundingClientRect(), zoom = browser.fullZoom;
+      const at = windowUtils.toScreenRect(box.left + arguments[0] * zoom, box.top + arguments[1] * zoom, 0, 0);
+      const menu = document.getElementById("contentAreaContextMenu");
+      window.nulavioTestPointerBack?.();  // an earlier click's return, still waiting
+      let timer = 0;
+      const opening = () => window.clearTimeout(timer);
+      const back = () => {
+        window.clearTimeout(timer);
+        menu.removeEventListener("popupshowing", opening);
+        menu.removeEventListener("popuphidden", back);
+        window.nulavioTestPointerBack = null;
+        move(screen.width * devicePixelRatio / 2, screen.height * devicePixelRatio / 2);
+      };
+      menu.addEventListener("popupshowing", opening, { once: true });
+      menu.addEventListener("popuphidden", back, { once: true });
+      timer = window.setTimeout(back, arguments[2]);
+      window.nulavioTestPointerBack = back;
+      move(at.x, at.y);
+      return true;
+    """
+    RETURN_MS = 3000
+
+    def place_pointer(self, element: str) -> None:
+        """Put the system pointer where a pointer action on `element` lands, as a person's pointer is when they click,
+        for the page menu that click opens.
+
+        Marionette's actions are synthesized in the page and never move the system pointer. On an X server with no
+        window manager (a bare Xvfb), the pointer stays where the server put it, the screen's centre, and the keyboard
+        focus follows it: a menu the engine draws over that point takes the focus from the window, and the engine closes
+        the menu at once, before it was ever shown (it rolls its menus up when its window loses the focus). Which menus
+        that hit depended on their size and the screen's (#1559). With the pointer on the clicked point, a menu opens
+        beside it, as on any desktop. Once that menu has closed, or when none began to open within RETURN_MS (a page
+        that cancels it), the pointer goes back to the centre, where every other popup of the run was drawn without it:
+        left on the page, it took the focus from the next panel drawn over that point. `element` must be in the page of
+        the window's selected tab, not in a frame."""
+        point = self.execute(self.IN_VIEW_CENTRE, [{ELEMENT_KEY: element}])
+        if point is not None:
+            self.chrome(self.PLACE_POINTER, [*point, self.RETURN_MS])
+
     def context_click(self, css: str) -> None:
-        """A real right click on an element (trusted input: the page's context menu opens)."""
+        """A real right click on an element (trusted input: the page's context menu opens), with the system pointer on
+        that point first (`place_pointer`)."""
         element = self.find_element(css)
+        self.place_pointer(element)
         pointer = [
-            {"type": "pointerMove", "origin": {"element-6066-11e4-a52e-4f735466cecf": element}, "x": 0, "y": 0},
+            {"type": "pointerMove", "origin": {ELEMENT_KEY: element}, "x": 0, "y": 0},
             {"type": "pointerDown", "button": 2},
             {"type": "pointerUp", "button": 2},
         ]

@@ -39,6 +39,17 @@ a row in CONTRIBUTING's "Common changes" table: follow it.
 - One integration suite at a time per machine. Two at once produce Marionette
   timeouts and failed profile creation that are only CPU contention: rerun a
   failure alone before diagnosing it.
+- Headful on a bare Xvfb (no window manager), the keyboard focus follows the
+  system pointer, which Marionette's actions never move. A menu drawn over it
+  takes the focus and the engine closes the menu at once. Right-click with
+  `Marionette.context_click`, which puts the pointer on the clicked point
+  first; a test's own pointer actions do not (#1559).
+- A clean-up error that names a process "might be the session's" keeps the
+  session's folder on purpose: a process of yours that cannot be read and
+  started during the class. It is often another test run's helper, such as
+  a unit suite's Vault helpers, which the integration lock does not hold
+  back. The error names the process and its parent. Rerun with no other test
+  run on the machine before diagnosing it (#1559).
 - The full build takes long and about 23 GB in `~/.cache/nulavio-build`; it
   needs your own Safe Browsing key. Do not start one when `dev_sync` (see the
   `nulavio-shell-change` skill) or an existing build answers the question, and

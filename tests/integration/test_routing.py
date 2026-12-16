@@ -167,33 +167,25 @@ class RoutingTest(unittest.TestCase):
     def hits(self, path: str) -> int:
         return len(self.server.requests_to(path))
 
+    def assert_requested_once(self, path: str, what: str) -> None:
+        """`path` was requested exactly once. When it was not, the message says when each request without a query came
+        and which tabs each running profile shows: a second request from another profile's tab and a second load in
+        the same one read differently there, and a failure seen once could not be told apart afterwards (#1559)."""
+        count = self.hits(path)
+        if count == 1:
+            return
+        times = self.server.hit_times(path)
+        after = ", ".join(f"+{when - times[0]:.2f} s" for when in times[1:])
+        try:
+            shown = {"Pessoal": self.own_tabs(), **{name: self.tabs(client) for name, client in self.others.items()}}
+        except (OSError, MarionetteError) as e:  # an instance gone: the count is still the failure to report
+            shown = f"not read ({e})"
+        self.fail(f"{what} was requested {count} times (after the first: {after or 'none'}); the tabs: {shown}")
+
     def open_from_link_menu(self, profile: str) -> None:
         """Right-click the page's #go link and choose a profile in its "Open link in profile" item."""
-        link = self.m.find_element("#go")
         menu_item = 'document.querySelector("[id$=\\"nulavio-open-link-in\\"]")'
-        self.m.send(
-            "WebDriver:PerformActions",
-            {
-                "actions": [
-                    {
-                        "type": "pointer",
-                        "id": "mouse",
-                        "parameters": {"pointerType": "mouse"},
-                        "actions": [
-                            {
-                                "type": "pointerMove",
-                                "origin": {"element-6066-11e4-a52e-4f735466cecf": link},
-                                "x": 0,
-                                "y": 0,
-                            },
-                            {"type": "pointerDown", "button": 2},
-                            {"type": "pointerUp", "button": 2},
-                        ],
-                    }
-                ]
-            },
-        )
-        self.m.send("WebDriver:ReleaseActions")
+        self.m.context_click("#go")
         shown = harness.wait_until(
             lambda: self.m.chrome(
                 "const m = document.getElementById('contentAreaContextMenu');"
@@ -357,7 +349,7 @@ class RoutingTest(unittest.TestCase):
         bank = self.instance("Bancos")
         self.assertTrue(harness.wait_until(lambda: self.hits("/page/routed-1"), timeout=30))
         time.sleep(1)
-        self.assertEqual(self.hits("/page/routed-1"), 1, "the link was requested more than once")
+        self.assert_requested_once("/page/routed-1", "the link")
         self.assertTrue(any(u.endswith("/page/routed-1") for u in self.tabs(bank)), "not open in Bancos")
         self.assertFalse(any("/page/routed-1" in u for u in self.tabs(work)), "it was opened in Trabalho too")
 
@@ -526,7 +518,7 @@ class RoutingTest(unittest.TestCase):
             self.tabs(work),
         )
         time.sleep(1)
-        self.assertEqual(self.hits("/page/moved-running"), 1, "the moved tab was requested more than once")
+        self.assert_requested_once("/page/moved-running", "the moved tab")
         self.assertFalse(any("/page/moved-running" in u for u in self.tabs(bank)), "the rule moved it back to Bancos")
         # Cold: Trabalho is not running, so the engine starts it with the address.
         self.stop("Trabalho")
@@ -537,7 +529,7 @@ class RoutingTest(unittest.TestCase):
             self.tabs(work),
         )
         time.sleep(1)
-        self.assertEqual(self.hits("/page/moved-cold"), 1, "the moved tab was requested more than once")
+        self.assert_requested_once("/page/moved-cold", "the moved tab")
         self.assertFalse(any("/page/moved-cold" in u for u in self.tabs(bank)), "the rule moved it back to Bancos")
 
     def test_06c_a_tab_moved_to_its_rules_profile_is_not_credited_to_the_rule(self):
@@ -570,7 +562,7 @@ class RoutingTest(unittest.TestCase):
         )
         shown = harness.wait_until(lambda: bank.chrome(notice), timeout=10)
         self.assertFalse(shown, "a tab the person moved was credited to the rule")
-        self.assertEqual(self.hits("/page/moved-to-rule"), 1, "the moved tab was requested more than once")
+        self.assert_requested_once("/page/moved-to-rule", "the moved tab")
 
     def test_06d_a_routed_link_before_the_windows_start_up_is_not_replaced_by_its_first_page(self):
         """#1377: a routed link that the remote service delivers while the window that gets it has not finished its
@@ -620,7 +612,7 @@ class RoutingTest(unittest.TestCase):
                 return len(now) == 2 and now[0] not in ("about:blank", url) and now[1] == url
 
             self.assertTrue(harness.wait_until(settled, timeout=30), self.m.chrome(tabs))
-            self.assertEqual(self.hits("/page/before-start-up"), 1, "the link was requested more than once")
+            self.assert_requested_once("/page/before-start-up", "the link")
         finally:
             self.m.chrome("window.nulavioTest1377?.close(); delete window.nulavioTest1377;")
 
@@ -670,7 +662,7 @@ class RoutingTest(unittest.TestCase):
         )
         shown = harness.wait_until(lambda: bank.chrome(notice), timeout=10)
         self.assertFalse(shown, "a link the person opened from the menu was credited to the rule")
-        self.assertEqual(self.hits("/page/menu-to-rule"), 1, "the link was requested more than once")
+        self.assert_requested_once("/page/menu-to-rule", "the link")
         self.assertFalse(any("/page/menu-to-rule" in u for u in self.own_tabs()), "it was opened here too")
 
     def test_08_a_missing_profile_never_falls_back_silently(self):
@@ -1059,7 +1051,7 @@ class RoutingTest(unittest.TestCase):
             harness.wait_until(lambda: any(u.endswith(path) for u in self.tabs(work)), timeout=10), f"{name}: not in Trabalho"
         )
         time.sleep(1)
-        self.assertEqual(self.hits(path), 1, f"{name}: requested more than once")
+        self.assert_requested_once(path, name)
         self.assertFalse(any(path in u for u in self.own_tabs()), f"{name}: also loaded here")
 
     def stayed_here(self, name: str) -> None:
@@ -1281,7 +1273,7 @@ class RoutingTest(unittest.TestCase):
         there = self.instance("Destino")
         self.assertTrue(harness.wait_until(lambda: any(u.endswith("/page/fallback-1") for u in self.tabs(there)), timeout=30))
         time.sleep(1)
-        self.assertEqual(self.hits("/page/fallback-1"), 1, "the link was requested more than once")
+        self.assert_requested_once("/page/fallback-1", "the link")
         self.assertFalse(any("/page/fallback-1" in u for u in self.tabs(work)), "it was opened in Trabalho too")
         # The band of the tab it opened says why it is here (D-UX19).
         notice = (

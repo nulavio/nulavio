@@ -733,6 +733,27 @@ class UnreadableProcessTest(unittest.TestCase):
         self.assertTrue(harness.wait_until(lambda: self.ended(pid), timeout=10), "the helper was not stopped")
         self.assertEqual(self.session.tracked, (), "the engine is reaped")
 
+    def test_the_error_says_what_each_process_left_is(self):
+        """#1559: a bare PID in the error said nothing once the run was over. Each one left is named with what the
+        clean-up took it for (one that might be the session's is never signalled), its state, parent and name."""
+        pid = self.helper("vault", "phone-session", parent="exit")
+        self.session.STOP_WAIT = 0.5
+        self.session.stop = lambda: None
+        self.session.unmount_volumes = list
+        with self.assertRaises(RuntimeError) as raised:
+            self.session.cleanup()
+        name = Path(f"/proc/{pid}/comm").read_text().strip()
+        message = str(raised.exception)
+        self.assertRegex(message, rf"left processes \[[\d, ]*\b{pid}\b[\d, ]*\] and still mounted \[\], so its folder is kept: ")
+        self.assertRegex(
+            message,
+            rf"\b{pid} {re.escape(repr(name))} \(might be the session's, never signalled;"
+            rf" state S, parent \d+ '[^']*', started \+",
+        )
+        self.assertFalse(self.ended(pid), "it was signalled")
+        self.assertTrue(self.session.tmp.exists())
+        self.assertEqual(self.session.describe_processes([2**22 + 1]), f"{2**22 + 1} gone")  # above any PID the kernel gives
+
     def test_a_helper_that_runs_a_readable_program_between_two_looks_still_keeps_the_folder(self):
         """#1064: one that might be the session's and, while the processes are read after the unmount, runs a program
         whose environment shows the session's HOME, is counted once, as one or the other, never as neither: with no

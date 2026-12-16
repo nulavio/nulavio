@@ -271,25 +271,7 @@ class MozillaFeaturesTest(unittest.TestCase):
             "const r = document.createRange(); r.selectNodeContents(document.getElementById('name'));"
             "getSelection().removeAllRanges(); getSelection().addRange(r);"
         )
-        target = self.m.find_element("#name")
-        self.m.send(
-            "WebDriver:PerformActions",
-            {
-                "actions": [
-                    {
-                        "type": "pointer",
-                        "id": "mouse",
-                        "parameters": {"pointerType": "mouse"},
-                        "actions": [
-                            {"type": "pointerMove", "origin": {"element-6066-11e4-a52e-4f735466cecf": target}, "x": 0, "y": 0},
-                            {"type": "pointerDown", "button": 2},
-                            {"type": "pointerUp", "button": 2},
-                        ],
-                    }
-                ]
-            },
-        )
-        self.m.send("WebDriver:ReleaseActions")
+        self.m.context_click("#name")
         opened = harness.wait_until(lambda: self.m.chrome(CONTEXT_MENU)["open"], 10)
         try:
             self.assertTrue(opened, "the page context menu did not open")
