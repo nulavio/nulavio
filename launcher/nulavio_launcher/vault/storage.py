@@ -2290,7 +2290,9 @@ def recover_interrupted(path: Path, *, removed: list | None = None, wait: float 
     The engine is read from its lock (Profile.running_pid: a PID another process got is no engine), after the mount
     table (another file system at P refuses first, "storage-failed"); a lock that is there and cannot be read refuses
     too, as one that may name an engine (#1043 review), except through the protection's own volume left with no daemon
-    (ENOTCONN), which nothing can use: undone, as on main. One that starts after this look is not seen (#1037).
+    (ENOTCONN), which nothing can use: undone, as on main. One that starts after this look is not seen (#1037), unless
+    it carries engine patch 0018: it cannot lock P while this migration lock is held, tries again for up to 5 seconds,
+    then opens the settled P or refuses.
     Finishing deletes only the staged copy, which no engine uses.
 
     Only a real folder of the user's at P.plaintext-migrating is settled, finished or undone (#1032): the undo took a
