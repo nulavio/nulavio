@@ -1708,6 +1708,97 @@ class LocaleKeysTest(unittest.TestCase):
                 self.assertEqual(sorted({key for key in keys if keys.count(key) > 1}), [])
 
 
+class PortugueseWordPairsTest(unittest.TestCase):
+    """#1552: the engine may break a line at the hyphen of a Portuguese pair: at the narrow window the Guard's intro
+    ended «desfaça-» with «as.» alone below. A word joiner (U+2060) after the hyphen keeps the pair together; it is
+    not drawn, and find in the page still matches the plain pair. It goes in the strings of the Shell's pages, panels
+    and cards, not on the settings pages (Firefox's panes and the Shell's own settings page), whose search matches
+    the text as written, not in the error messages, which any surface shows and the tests quote, and not in the
+    Fluent files."""
+
+    JOINED: ClassVar[dict[str, list[str]]] = {
+        "guardIntro": ["desfaça-as"],
+        "assistantTaskNote": ["Mude-as"],
+        "assistantPrivateText": ["Use-o"],
+        "assistantTaskGoesOn": ["pará-la"],
+        "firstrunWelcomeTitle": ["Boas-vindas"],
+        "firstrunDefaultLead": ["e-mail"],
+        "firstrunFilterPrivate": ["desligá-lo"],
+        "firstrunProfileNote": ["lê-los"],
+        "broken1": ["desligue-o"],
+        "vaultNotOpenedUnexpected": ["abri-la"],
+        "vaultNoMasterKey": ["abri-lo"],
+        "vaultChoosePasswordHint": ["lê-los"],
+        "methodsKeyringLeft": ["apagá-la"],
+        "unlockWhy": ["abri-lo"],
+        "methodsBackup": ["bloqueie-o"],
+        "routingAskExplainPage": ["abri-lo"],
+        "lookalikeWhy3": ["removê-lo"],
+        "warnDanger": ["excluí-lo"],
+        "whatsNewOffline": ["lê-las"],
+        "tabCloseFailed": ["Feche-a"],
+    }
+    # Strings that keep a plain pair although no settings page draws them, each with its reason.
+    PLAIN: ClassVar[dict[str, str]] = {
+        "bandSurfaceWelcome": "the band is one line (nowrap, ellipsis)",
+        "aiWorkspaceBarPaused": "a Firefox notification bar, not a Shell page",
+        "gallerySendLine": "«modelo-exemplo» is a model name",
+    }
+    # Names written as they are typed, never prose.
+    IDENTIFIERS: ClassVar[set[str]] = {"nulavio-envelope"}
+    # Built from a prefix: `err_*` (any surface shows them, and tests quote them), `connect_*` (settings.js) and
+    # `aiConfigIntro_*` (settings/ai.js), both on the Shell's own settings page.
+    PLAIN_PREFIXES: ClassVar[tuple[str, ...]] = ("err_", "connect_", "aiConfigIntro_")
+
+    def test_the_chosen_pairs_keep_their_joiner_and_no_other_string_has_one(self):
+        messages = {k: v["message"] for k, v in locale("pt_BR").items()}
+        for key, pairs in self.JOINED.items():
+            for pair in pairs:
+                with self.subTest(key=key, pair=pair):
+                    self.assertIn(pair.replace("-", "-\u2060"), messages[key])
+                    self.assertNotIn(pair, messages[key])
+        self.assertEqual(sorted(k for k, m in messages.items() if "\u2060" in m), sorted(self.JOINED))
+        for key, message in messages.items():
+            with self.subTest(key=key):
+                # Only between a hyphen and a letter; never the non-breaking hyphen, which find does not match in
+                # every engine.
+                self.assertEqual(re.findall(r"(?<![^\W\d_]-)\u2060|\u2060(?![^\W\d_])", message), [])
+                self.assertNotIn("\u2011", message)
+
+    def test_every_other_pair_is_on_a_settings_page_or_listed(self):
+        # A new page, panel or card string with a plain pair fails here: join it, or say why it stays plain.
+        messages = {k: v["message"] for k, v in locale("pt_BR").items()}
+        settings = "\n".join(p.read_text(encoding="utf-8") for p in sorted((SHELL / "settings").rglob("*")) if p.is_file())
+        # Named as a string or in a data-i18n attribute ("placeholder:key"), not merely a variable of the same name.
+        on_settings = {key for key in messages if re.search(rf"[\"'`:]{key}[\"'`]", settings)}
+        self.assertEqual(sorted(on_settings & set(self.JOINED)), [])
+        self.assertEqual(sorted(set(self.PLAIN) & (on_settings | set(self.JOINED))), [])
+        for key, message in messages.items():
+            if key in on_settings or key in self.PLAIN or key.startswith(self.PLAIN_PREFIXES):
+                continue
+            with self.subTest(key=key):
+                plain = re.findall(r"[^\W\d_]+-(?!\u2060)[^\W\d_]+", message)
+                self.assertEqual([pair for pair in plain if pair not in self.IDENTIFIERS], [])
+        for key in self.PLAIN:
+            with self.subTest(key=key):
+                self.assertRegex(messages[key], r"[^\W\d_]-[^\W\d_]")
+
+    def test_english_the_fluent_files_and_the_settings_panes_have_none(self):
+        for key, entry in locale("en").items():
+            with self.subTest(locale="en", key=key):
+                self.assertNotIn("\u2060", entry["message"])
+                self.assertNotIn("\u2011", entry["message"])
+        for path in sorted((SHELL / "l10n").rglob("*.ftl")):
+            with self.subTest(path=path.relative_to(SHELL).as_posix()):
+                text = path.read_text(encoding="utf-8")
+                self.assertNotIn("\u2060", text)
+                self.assertNotIn("\u2011", text)
+        # Firefox's settings search matches the text as written: «pop-ups» would not find «pop-\u2060ups».
+        panes = (SHELL / "settings" / "native" / "panes.mjs").read_text(encoding="utf-8")
+        used = set(re.findall(r"[\"'`]([A-Za-z]\w*)[\"'`]", panes))
+        self.assertEqual(sorted(used & set(self.JOINED)), [])
+
+
 def call_arguments(text: str, start: int) -> str:
     """The arguments of the call whose `(` ends just before `start`, up to its own `)`: nested calls,
     objects and brackets included, and a bracket inside a string literal, a comment or a regex literal
