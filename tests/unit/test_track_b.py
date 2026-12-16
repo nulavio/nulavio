@@ -564,10 +564,14 @@ class DistributionTest(unittest.TestCase):
         call = call[: call.index("});")]
         self.assertIn("hash: `sha256:${pinned.sha256}`,", call)
         self.assertIn("version: pinned.version,", call)
+        # #1556: the lock's add-on ID goes to the engine too, which refuses another ID before it installs anything
+        # (AddonInstall.loadManifest, ERROR_INCORRECT_ID); the comparison after the install is only a second check.
+        self.assertIn("id: pinned.id,", call)
         self.assertIn("addon.id !== pinned.id", source)
-        for said in ("SHA-256", "version", "add-on ID after the install"):
+        for said in ("SHA-256", "version", "add-on ID, which the engine checks before the install"):
             with self.subTest(path="shell", said=said):
                 self.assertIn(said, paths["`NulavioPasswords.sys.mjs`"])
+        self.assertNotIn("after the install", paths["`NulavioPasswords.sys.mjs`"])
 
         # Neither engine path compares the size on its own (a file of another size has another SHA-256).
         self.assertNotIn("size", call)
