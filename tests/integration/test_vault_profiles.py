@@ -291,7 +291,7 @@ class LockedGroupProfileTest(unittest.TestCase):
             )
 
     def test_direct_start_observes_the_migration_lock(self):
-        """A direct --profile launch goes through patch 0017 even without the chooser or launcher (#1037)."""
+        """A direct --profile launch goes through patch 0018 even without the chooser or launcher (#1037)."""
         folder = self.session.tmp / "direct"
         folder.mkdir(mode=0o700)
         staging = folder.with_name("direct.plaintext-migrating")
@@ -309,7 +309,7 @@ class LockedGroupProfileTest(unittest.TestCase):
             self.assertIn(reason, done.stderr)
             self.assertFalse(image.exists())
 
-        # A development package can still have the older engine. The from-tree build must carry patch 0017.
+        # A development package can still have the older engine. The from-tree build must carry patch 0018.
         if harness.built_from_this_tree():
             active = "Nulavio: profile protection or recovery is in progress"
             fd = storage._migration_lock(folder, wait=False)

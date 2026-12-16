@@ -12377,7 +12377,7 @@ class MigrationUnderLockTest(unittest.TestCase):
         self.assertFalse(prof_dir.with_name(prof_dir.name + ".plaintext-migrating").exists())
 
     def test_a_waiter_on_the_old_inode_can_proceed_even_if_an_older_engine_keeps_its_copy(self):
-        # A child without patch 0017 keeps its copy until exit. The Bridge may have finished starting it much earlier.
+        # A child without patch 0018 keeps its copy until exit. The Bridge may have finished starting it much earlier.
         folder = self.tmp / "work"
         folder.mkdir()
         lock = self.tmp / "work.migrating.lock"

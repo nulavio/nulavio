@@ -1,4 +1,4 @@
-"""Tests for engine patch 0017: profile lock coordination with Vault migration (#1037).
+"""Tests for engine patch 0018: profile lock coordination with Vault migration (#1037).
 
 Verifies both the patch's shape/pins against launcher/nulavio_launcher/vault/storage.py
 and the actual compiled C++ POSIX implementation (NulavioMigrationLock.h/.cpp extracted
@@ -30,7 +30,7 @@ from nulavio_launcher.ai import workspace  # noqa: E402
 from nulavio_launcher import profile as prof_mod  # noqa: E402
 from nulavio_launcher.vault import storage  # noqa: E402
 
-PATCH_NAME = "0017-profiles-coordinate-profile-lock-with-vault-migration.patch"
+PATCH_NAME = "0018-profiles-coordinate-profile-lock-with-vault-migration.patch"
 PATCH_PATH = ROOT / "browser" / "patches" / PATCH_NAME
 SERIES_PATH = ROOT / "browser" / "patches" / "series"
 
@@ -249,7 +249,7 @@ int main(int argc, char** argv) {
 
 
 class EngineMigrationLockPatchPinTest(unittest.TestCase):
-    """Static pin checks on patch 0017 and its agreement with storage.py."""
+    """Static pin checks on patch 0018 and its agreement with storage.py."""
 
     @classmethod
     def setUpClass(cls):
@@ -317,7 +317,7 @@ class EngineMigrationLockPatchPinTest(unittest.TestCase):
 
 
 class EngineMigrationLockBehaviourTest(unittest.TestCase):
-    """Multi-process ordering and edge-case tests running the compiled C++ helper from patch 0017."""
+    """Multi-process ordering and edge-case tests running the compiled C++ helper from patch 0018."""
 
     @classmethod
     def setUpClass(cls):
