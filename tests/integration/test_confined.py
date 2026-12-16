@@ -8,6 +8,9 @@ through the running instance. With the Downloads and data folders reached
 through symlinks, the confined browser uses the real profile and a download
 lands in the real folder (#711); so it does with the home folder itself a
 symlink in a hidden folder, which also keeps the desktop's settings (#722).
+A confined start is coordinated with a Vault protection and the undo of an
+interrupted one, in both orders, by the launcher's hold of the host's
+migration lock (#1561, ConfinedMigrationLockTest).
 
 The profile chooser's check of a protected profile's folder (#1495: a handle on it through js-ctypes, its mount read
 from /proc/self/fdinfo) cannot run here as test_profile_chooser.py runs it (#1514): `nulavio run --confined` starts a
@@ -22,21 +25,32 @@ engine's parent process takes such a handle on its own profile folder and reads 
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 import re
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "launcher"))
 import harness
+from vault_interrupt import INTERRUPTED_MIGRATION
 
-from nulavio_launcher import confine
+from nulavio_launcher import confine, profile
+from nulavio_launcher.vault import cli as vault_cli
+from nulavio_launcher.vault import profiles, sodium, storage
 
 ROOT = Path(__file__).resolve().parents[2]
+PASSWORD = "artificial password 8"
 
 
 def bwrap_works() -> bool:
@@ -318,6 +332,356 @@ class ConfinedLinkedHomeTest(unittest.TestCase):
             self.m.set_context("content")
         self.assertEqual(folder, str(self.home / "Transfers"))
         self.assertEqual((self.user / "Transfers/confined-download.txt").read_text(), "confined")
+
+
+def end_sandbox(process: subprocess.Popen) -> None:
+    """Ends a started `nulavio run` or bubblewrap and every process under it: the engine is in a session of its own
+    inside bubblewrap (--new-session), so the process group alone would leave it running."""
+    if process.poll() is None:
+        under = set(harness.descendants(process.pid))
+        harness.signal_checked([process.pid, *under], signal.SIGKILL, lambda pid: pid == process.pid or pid in under)
+    process.wait(timeout=30)
+
+
+def parent_of(pid: int) -> int:
+    return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+
+
+def open_files(pid: int) -> list[str]:
+    found = []
+    for fd in os.listdir(f"/proc/{pid}/fd"):
+        with contextlib.suppress(OSError):
+            found.append(os.readlink(f"/proc/{pid}/fd/{fd}"))
+    return found
+
+
+@unittest.skipUnless(harness.engine_available() and bwrap_works(), "needs a Gecko engine and a working bubblewrap")
+class ConfinedMigrationLockTest(unittest.TestCase):
+    """#1561: a confined start is coordinated with a Vault protection and the undo of an interrupted one. Inside
+    bubblewrap the profile's parent is an in-memory folder, so the engine (engine patch 0018 or not) sees neither the
+    host's `<profile>.migrating.lock` nor its `<profile>.plaintext-migrating`; the launcher holds that lock on the host
+    from before it looks at the profile until the engine holds the profile's lock (storage.hold_for_start), and gives
+    bubblewrap a copy (`--sync-fd`). The launcher coordinates, so this runs on any engine.
+
+    A refusal is checked through the real command, its --dry-run form first: on main that form printed the command
+    (0) whatever was held or staged, so the test fails there without starting a browser. The profile is then opened
+    as the harness opens one, by the command the dry run printed, started the way the launcher starts it
+    (`coordinated`: hold, confine.start, hand-over)."""
+
+    NAME = "confined-lock"
+
+    def setUp(self):
+        self.session = harness.Session(profile=self.NAME, run_args=("--confined",))
+        self.addCleanup(self.session.cleanup)
+        # Confined mode refuses an X11-only session (any X client reads the others), as the integration machine's
+        # Xvfb is: these tests run the engine headless, with no display at all.
+        for name in ("WAYLAND_DISPLAY", "DISPLAY"):
+            self.session.env.pop(name, None)
+        self.session.env["MOZ_HEADLESS"] = "1"
+        self.path = self.session.profile_dir
+        self.lock = self.path.with_name(self.NAME + ".migrating.lock")
+        self.staging = self.path.with_name(self.NAME + ".plaintext-migrating")
+        self.prof = profile.Profile(name=self.NAME, path=self.path)
+
+    def run_confined(self, *, dry_run: bool) -> tuple[subprocess.CompletedProcess, float]:
+        """`nulavio run --confined` on the profile, as a person runs it (--allow-weakened: the harness's Marionette
+        prefs are a Guard finding). Its own session, ended with everything under it after the test."""
+        argv = [str(ROOT / "bin" / "nulavio"), "run", "--confined", "--allow-weakened", "--profile", self.NAME]
+        argv += ["--dry-run"] if dry_run else []
+        started = time.monotonic()
+        process = subprocess.Popen(
+            argv, env=self.session.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True
+        )
+        self.addCleanup(end_sandbox, process)
+        try:
+            out, err = process.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            end_sandbox(process)
+            out, err = process.communicate()
+        took = time.monotonic() - started
+        return subprocess.CompletedProcess(argv, process.returncode, os.fsdecode(out), os.fsdecode(err)), took
+
+    def coordinated(self, command: list[str], **popen) -> subprocess.Popen:
+        """Started as `nulavio run --confined` starts it: the hold, bubblewrap with its copy, the hand-over."""
+        hold = storage.hold_for_start(self.path, protected=False)
+        try:
+            child = confine.start(command, hold, **popen)
+            self.addCleanup(end_sandbox, child)
+            hold.hand_over()
+        finally:
+            hold.release()
+        return child
+
+    def protect(self, how: str) -> subprocess.Popen:
+        """A protection of the profile (storage.encrypt_existing, in a process of its own), stopped as `how` says
+        (tests/lib/vault_interrupt.py). Killed after the test if it still runs."""
+        script = self.session.tmp / f"protect-{how}.py"
+        script.write_text(INTERRUPTED_MIGRATION)
+        launcher = Path(storage.__file__).resolve().parents[2]
+        process = subprocess.Popen(  # nosemgrep: nulavio-py-secret-in-argv -- artificial password of a throwaway test vault
+            [sys.executable, "-I", str(script), str(launcher), str(self.path), how, PASSWORD],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        def end() -> None:
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=30)
+
+        self.addCleanup(end)
+        return process
+
+    def free(self) -> bool:
+        fd = storage._migration_lock(self.path, wait=False)
+        if fd is None:
+            return False
+        storage._release(self.path, fd)
+        return True
+
+    def assert_refused(self, words: str, *, waited: bool) -> None:
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                result, took = self.run_confined(dry_run=dry_run)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertIn(words, result.stderr)
+                if waited:
+                    self.assertGreaterEqual(took, 4, "refused before the wait for the lock")
+
+    def assert_opened(self, client) -> int:
+        """The profile opened confined, by the coordinated start: the hold is gone, the engine holds P (real PIDs),
+        reads P as its profile with its files, holds no handle on the lock, which bubblewrap's process inside keeps
+        without a name, and still sees nothing beside P."""
+        self.assertFalse(os.path.lexists(self.lock))
+        self.assertTrue(self.free())
+        engine = self.prof.running_pid(strict=True)
+        self.assertIn(engine, harness.descendants(self.session.process.pid))
+        seen = client.chrome(
+            "const f = Services.dirsvc.get('ProfD', Ci.nsIFile); const kept = f.clone(); kept.append('kept.txt');"
+            "return [f.path, kept.exists()];"
+        )
+        self.assertEqual(seen, [str(self.path), True])
+        self.assertEqual([f for f in open_files(engine) if "migrating.lock" in f], [])
+        inner = open_files(parent_of(engine))
+        self.assertIn(f"{self.lock} (deleted)", inner)
+        self.assertEqual(os.listdir(f"/proc/{engine}/root{self.path.parent}"), [self.NAME])
+        return engine
+
+    def test_01_a_held_lock_refuses_the_start_then_the_profile_opens(self):
+        self.session.prepare()
+        self.assertFalse(os.path.lexists(self.lock), "the dry run left the lock's name")
+        (self.path / "kept.txt").write_text("keep")
+        before = harness.snapshot(self.path)
+        files = {name: (self.path / name).read_bytes() for name in ("user.js", "prefs.js")}
+        fd = storage._migration_lock(self.path, wait=False)  # as a protection or an undo holds it
+        try:
+            self.assert_refused(vault_cli.MESSAGES["migration-busy"], waited=True)
+            self.assertEqual(harness.snapshot(self.path), before)
+            self.assertEqual({name: (self.path / name).read_bytes() for name in files}, files)
+            # The launcher adds no file of the engine's: neither is there, so no engine opened P.
+            self.assertFalse(os.path.lexists(self.path / ".parentlock"))
+            self.assertFalse(os.path.lexists(self.path / "lock"))
+            self.assertIsNone(self.prof.running_pid(strict=True))
+            self.assertTrue(harness.flock_by(os.getpid(), self.lock))
+            self.assertEqual(os.stat(self.lock).st_ino, os.fstat(fd).st_ino)
+        finally:
+            storage._release(self.path, fd)
+        self.assert_opened(self.session.start(spawn=self.coordinated))
+
+    def test_02_a_staged_folder_refuses_the_start_then_the_profile_opens(self):
+        self.session.prepare()
+        (self.path / "kept.txt").write_text("keep")
+        self.staging.mkdir(mode=0o700)
+        (self.staging / "staged.txt").write_text("staged")
+        before, staged = harness.snapshot(self.path), harness.snapshot(self.staging)
+        fd = storage._migration_lock(self.path, wait=False)
+        try:
+            self.assert_refused(vault_cli.MESSAGES["migrating"], waited=True)
+        finally:
+            storage._release(self.path, fd)
+        self.assertEqual((harness.snapshot(self.path), harness.snapshot(self.staging)), (before, staged))
+        # No holder: a folder with no protection's records is no protection's (staging-refused), and is kept.
+        self.assert_refused("so it was not recognized as this profile's files set aside", waited=False)
+        self.assertEqual((harness.snapshot(self.path), harness.snapshot(self.staging)), (before, staged))
+        self.assertFalse(os.path.lexists(self.path / ".parentlock"))
+        shutil.rmtree(self.staging)
+        self.assert_opened(self.session.start(spawn=self.coordinated))
+
+    @unittest.skipUnless(sodium.available(), "needs libsodium (the protection's key file)")
+    def test_03_an_interrupted_protection_is_settled_then_the_profile_opens(self):
+        self.session.prepare()
+        (self.path / "kept.txt").write_text("keep")
+        process = self.protect("kill-after-rename")
+        _out, err = process.communicate(timeout=120)
+        stopped = subprocess.CompletedProcess(process.args, process.returncode, "", err)
+        if "attributes-unsupported" in stopped.stderr:
+            self.skipTest("the file system has no user extended attributes: a protection cannot run here")
+        self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stderr)
+        self.assertFalse(os.path.lexists(self.path))
+        root = storage.Container(self.path).root
+        staged, kept = harness.snapshot(self.staging), harness.snapshot(root)
+        fd = storage._migration_lock(self.path, wait=False)
+        try:
+            self.assert_refused(vault_cli.MESSAGES["migrating"], waited=True)
+        finally:
+            storage._release(self.path, fd)
+        self.assertFalse(os.path.lexists(self.path), "the profile's folder was made again")
+        self.assertEqual((harness.snapshot(self.staging), harness.snapshot(root)), (staged, kept))
+        settled = self.session.nulavio("run", "--confined", "--dry-run", "--allow-weakened", "--profile", self.NAME)
+        self.assertIn(profiles.RECOVERED["undone"].format(name=self.NAME), settled.stderr)
+        self.assertEqual((self.path / "kept.txt").read_text(), "keep")
+        self.assertFalse(os.path.lexists(self.staging))
+        self.assertFalse(os.path.lexists(self.lock))
+        self.assert_opened(self.session.start(spawn=self.coordinated))
+
+    def test_04_a_protection_and_an_undo_wait_for_a_confined_engine_then_refuse_it(self):
+        """Confined engine first. The engine is stopped on its way to P's lock: this process holds a read lease on
+        P/.parentlock (F_SETLEASE), so the engine's open of it for writing (nsProfileLock::LockWithFcntl) waits in the
+        kernel, where /proc/locks names it as the lease's breaker, and it is sent SIGSTOP (as test_vault_profiles'
+        engine_in_init). Meanwhile the host's lock is the launcher's (here, this process's): an undo refuses as for a
+        running protection, and a protection waits for it. Once the engine holds P's lock, the hold is let go, and
+        both refuse an engine on P."""
+        state: dict = {}
+        lease: list[int] = []
+
+        def give_up() -> None:
+            if lease:
+                os.close(lease.pop())
+
+        self.addCleanup(give_up)
+        self.addCleanup(signal.signal, signal.SIGIO, signal.signal(signal.SIGIO, signal.SIG_IGN))
+        handing = threading.Thread(target=lambda: state["hold"].hand_over(), daemon=True)
+        connected: list = []
+
+        def spawn(argv, **popen) -> subprocess.Popen:
+            # After prepare(): its dry run takes the lock and opens .parentlock for writing (engine_lock), which would
+            # break the lease.
+            (self.path / "kept.txt").write_text("keep")
+            parentlock = self.path / ".parentlock"
+            parentlock.touch(mode=0o600)
+            lease.append(os.open(parentlock, os.O_RDONLY | os.O_CLOEXEC))
+            fcntl.fcntl(lease[0], fcntl.F_SETLEASE, fcntl.F_RDLCK)
+            state["leased"] = os.fstat(lease[0]).st_ino
+            state["before"] = harness.snapshot(self.path)
+            hold = state["hold"] = storage.hold_for_start(self.path, protected=False)
+            self.addCleanup(hold.release)
+            child = confine.start(argv, hold, **popen)
+            self.addCleanup(end_sandbox, child)
+            handing.start()
+            return child
+
+        def start() -> None:
+            try:
+                connected.append(self.session.start(spawn=spawn))
+            except Exception as exc:  # reported by the assertion below
+                connected.append(exc)
+
+        starting = threading.Thread(target=start, daemon=True)
+        starting.start()
+        spawned = harness.wait_until(lambda: getattr(state.get("hold"), "child", None) is not None or connected, timeout=120)
+        self.assertTrue(spawned)
+        self.assertIn("hold", state, connected)
+        hold, leased, before = state["hold"], state["leased"], state["before"]
+        child = hold.child
+        self.assertIsNotNone(child, connected)
+
+        def breaker() -> int | None:
+            if child.poll() is not None:
+                return -1
+            rows = harness.lock_rows()
+            held = {r.row for r in rows if r.kind == "LEASE" and not r.waiting and r.pid == os.getpid() and r.inode == leased}
+            return next((r.pid for r in rows if r.kind == "LEASE" and r.waiting and r.row in held), None)
+
+        def ours(pid: int) -> bool:
+            return pid in harness.descendants(child.pid)
+
+        pid = harness.wait_until(breaker, timeout=90, interval=0.05)
+        under = {}  # what the sandbox runs, for a failure's message
+        for each in harness.descendants(child.pid):
+            with contextlib.suppress(OSError):
+                under[each] = Path(f"/proc/{each}/cmdline").read_bytes()[:120]
+        self.assertTrue(pid and pid > 0, f"the engine never opened P/.parentlock (exit status {child.poll()}): {under}")
+        self.assertTrue(ours(pid), f"breaker {pid} is not in the sandbox: {under}")
+        self.assertEqual(harness.signal_checked([pid], signal.SIGSTOP, ours), [pid])
+        self.assertTrue(harness.wait_until(lambda: (harness.proc_stat(pid) or ("gone",))[0] == "T", timeout=10, interval=0.05))
+        protection = None
+        try:
+            self.assertTrue(harness.flock_by(os.getpid(), self.lock), "the hold is not the launcher's")
+            self.assertTrue(handing.is_alive())
+            self.assertIsNone(self.prof.running_pid(strict=True))
+            self.staging.mkdir(mode=0o700)
+            try:
+                undo = mock.patch.object(storage, "_undo", side_effect=AssertionError("undone under the engine"))
+                with undo, self.assertRaises(storage.MigrationRunning):
+                    storage.recover_interrupted(self.path)
+            finally:
+                self.staging.rmdir()
+            if sodium.available():
+                protection = self.protect("none")  # the whole protection, stopped nowhere
+                waits = harness.wait_until(
+                    lambda: harness.flock_by(protection.pid, self.lock, waiting=True) or protection.poll() is not None,
+                    timeout=60,
+                    interval=0.05,
+                )
+                self.assertTrue(waits)
+                self.assertIsNone(protection.poll(), "the protection ended while the start held the lock")
+                self.assertEqual(harness.snapshot(self.path), before)
+                self.assertFalse(os.path.lexists(self.staging))
+                self.assertFalse(os.path.lexists(storage.Container(self.path).root))
+        finally:
+            give_up()
+            harness.signal_checked([pid], signal.SIGCONT, ours)
+        handing.join(90)
+        self.assertFalse(handing.is_alive(), "the hold was not handed over")
+        self.assertFalse(os.path.lexists(self.lock))
+        self.assertEqual(self.prof.running_pid(strict=True), pid)
+        if protection is not None:
+            _out, err = protection.communicate(timeout=120)
+            self.assertEqual(protection.returncode, 1, err)
+            self.assertIn(f"ProfileInUse: profile '{self.NAME}' is open (pid {pid})", err)
+        self.staging.mkdir(mode=0o700)
+        try:
+            with self.assertRaises(storage.EngineOnProfile) as refused:
+                storage.recover_interrupted(self.path)
+        finally:
+            self.staging.rmdir()
+        self.assertEqual(refused.exception.code, "in-use")
+        self.assertEqual(os.lstat(self.path).st_ino, before[0])
+        self.assertFalse(os.path.lexists(storage.Container(self.path).root))
+        starting.join(120)
+        self.assertFalse(starting.is_alive())
+        self.assertNotIsInstance(connected[0], Exception)
+        self.assertEqual(self.assert_opened(connected[0]), pid)
+
+    @unittest.skipUnless(
+        os.environ.get("NULAVIO_TEST_HEADFUL") == "1" and os.environ.get("WAYLAND_DISPLAY"), "needs a Wayland session (headful)"
+    )
+    def test_05_the_real_command_hands_over_and_stays_the_browsers_parent(self):
+        self.session.env["WAYLAND_DISPLAY"] = os.environ["WAYLAND_DISPLAY"]
+        self.session.env.pop("MOZ_HEADLESS", None)
+        self.session.prepare()
+        launcher = subprocess.Popen(
+            [str(ROOT / "bin" / "nulavio"), "run", "--confined", "--allow-weakened", "--profile", self.NAME],
+            env=self.session.env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.addCleanup(end_sandbox, launcher)
+
+        def started() -> bool:
+            with contextlib.suppress(OSError):
+                return self.prof.running_pid(strict=True) in harness.descendants(launcher.pid)
+            return False
+
+        self.assertTrue(harness.wait_until(started, timeout=90, interval=0.1))
+        self.assertTrue(harness.wait_until(lambda: not os.path.lexists(self.lock), timeout=30, interval=0.05))
+        self.assertTrue(self.free())
+        self.assertIsNone(launcher.poll(), "the launcher did not stay the browser's parent")
+        engine = self.prof.running_pid(strict=True)
+        harness.signal_checked([engine], signal.SIGTERM, lambda pid: pid in harness.descendants(launcher.pid))
+        self.assertEqual(launcher.wait(timeout=60), 0)
 
 
 if __name__ == "__main__":
