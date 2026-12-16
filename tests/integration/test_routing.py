@@ -257,6 +257,8 @@ class RoutingTest(unittest.TestCase):
         try:
             cls.trace_dir = harness.artifacts_dir() / "routing-1559"
             cls.trace_dir.mkdir(parents=True, exist_ok=True)
+            for name in ("dbus-monitor.txt", "06b-trace-running.txt", "06b-trace-cold.txt"):
+                (cls.trace_dir / name).unlink(missing_ok=True)  # an earlier run's: a half not reached leaves none
             (cls.trace_dir / "test-times.jsonl").write_text("")
             cls.monitor = routing_trace.BusMonitor(
                 cls.session.env.get("DBUS_SESSION_BUS_ADDRESS"), cls.trace_dir / "dbus-monitor.txt"

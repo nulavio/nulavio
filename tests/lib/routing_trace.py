@@ -105,17 +105,26 @@ class BusMonitor:
         return self.note
 
     def stop(self) -> None:
-        process, self.process = self.process, None
+        """Stop and reap the monitor; never raises. The handle stays until a wait reaps it, so a later call can retry
+        (the session's clean-up also kills and reaps it, as a tracked child)."""
+        process = self.process
         if process is None:
             return
         try:
             process.terminate()
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
+            try:
+                process.kill()
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.note += "; dbus-monitor was not reaped 5 s after it was killed"
+                return
+            except OSError:
+                pass
         except OSError:
             pass
+        self.process = None
 
     def text(self) -> str:
         try:

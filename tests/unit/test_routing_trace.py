@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -275,9 +276,45 @@ class SummaryTest(unittest.TestCase):
             ]
         )
         sender = [{"what": "sendCommandLine", "at": (T0 + 0.008) * 1000, "args": [], "took": 4.0, "threw": "E"}]
-        summary = routing_trace.summarize("/p", T0, bus_note="b", messages=routing_trace.parse_monitor(text), sender=sender)
+        summary = routing_trace.summarize(
+            "/p",
+            T0,
+            bus_note="b",
+            messages=routing_trace.parse_monitor(text),
+            snapshot=({}, {":1.1": 4242}, None),
+            pid_labels={4242: "Pessoal"},
+            sender=sender,
+        )
         self.assertIn("ServiceUnknown after 0.003 s\n", summary)
         self.assertNotIn("given up", summary)
+
+    def test_a_monitor_not_reaped_after_kill_is_kept_for_a_retry(self):
+        class Stuck:
+            def __init__(self):
+                self.waits = 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                self.waits += 1
+                if self.waits <= 2:
+                    raise subprocess.TimeoutExpired("dbus-monitor", timeout)
+                return -9
+
+        monitor = routing_trace.BusMonitor("unix:path=/x", Path("/nonexistent"))
+        stuck = monitor.process = Stuck()
+        monitor.stop()  # does not raise
+        self.assertIs(monitor.process, stuck)
+        self.assertIn("not reaped", monitor.note)
+        monitor.stop()  # the retry reaps it
+        self.assertIsNone(monitor.process)
 
     def test_what_was_not_traced_is_said(self):
         text = routing_trace.summarize(
