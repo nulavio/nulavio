@@ -450,6 +450,82 @@ class LockedGroupProfileTest(unittest.TestCase):
             )
         self.settle_staged(profile_id, staged)
 
+    def test_routing_default_destination_names_a_staged_folder_with_a_file_system_mounted_inside_it(self):
+        """#1544: a link from another app that no rule names, for a default destination with a file system mounted
+        inside its staged folder. Routing reads the destination through the helper's `status`, which refuses it
+        ("staging-mounted-inside"), and holds the link on the blocked page as one the default destination could not
+        take (`by` "default", #1389): the page says routingBlockedRefusedDefault and the Shell's
+        err_staging_mounted_inside after it, which names the staged folder, from the page's own messages, and why the
+        link was going there (routingWhyDefault). The link is not requested, nothing starts, and the staged files, the
+        mount and its file are kept. Delivered as test_routing_default_destination_locked_asks_to_unlock_instead_of_
+        starting_it delivers its link: this instance is the group's default profile, and the command line goes through
+        the routing handler as a remote one does (an instance cannot send one to itself)."""
+        profile_id, staged = self.staged_mount("Destino", "default")
+        self.addCleanup(self.call, "await R.setFallback(0);")
+        self.assertEqual(self.call("await R.setFallback(args[0]); return R.fallback();", profile_id), {"ok": profile_id})
+        said = self.m.chrome(
+            "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.localizeMessage('err_staging_mounted_inside');"
+        )
+        self.assertIn(".plaintext-migrating", said)
+        self.assertEqual(self.call("await SPS.setDefaultProfileForGroup(); return true;"), {"ok": True})
+        home = self.m.send("WebDriver:GetWindowHandle")["value"]
+        url = self.server.url("/page/default-beside-the-mount")
+        try:
+            left = self.call(
+                "const line = Cu.createCommandLine([args[0]], null, Ci.nsICommandLine.STATE_REMOTE_AUTO);"
+                "R.handleCommandLine(line); return line.length;",
+                url,
+            )
+            self.assertEqual(left, {"ok": 0}, "the link was left to the browser")
+            tabs = lambda: self.m.chrome("return gBrowser.browsers.map(b => b.currentURI.spec);")  # noqa: E731
+            blocked = harness.wait_until(lambda: [u for u in tabs() if "/routing/blocked.html" in u], timeout=60)
+            self.assertTrue(blocked, tabs())
+            held = self.call("return R.held(args[0], 'routing/blocked.html');", blocked[0].split("h=", 1)[1])["ok"]
+            self.assertEqual(
+                (held["u"], held["why"], held["by"], held["code"], held["p"], held["src"]),
+                (url, "launch", "default", "staging-mounted-inside", profile_id, "app"),
+                held,
+            )
+            page = None
+            for handle in self.m.window_handles():
+                self.m.switch_to(handle)
+                try:
+                    if "/routing/blocked.html" in self.m.current_url():
+                        page = handle
+                        break
+                except MarionetteError:
+                    continue
+            self.assertIsNotNone(page, tabs())
+            self.assertTrue(
+                harness.wait_until(
+                    lambda: self.m.execute("return document.documentElement?.dataset.ready === 'true';"), timeout=30
+                ),
+                page,
+            )
+            word = "return browser.i18n.getMessage(arguments[0], arguments[1]);"
+            lead = self.m.execute(word, ["routingBlockedRefusedDefault", ["127.0.0.1", "Destino"]])
+            refusal = self.m.execute(word, ["err_staging_mounted_inside", []])
+            self.assertEqual(refusal, said)
+            shown = self.m.execute(
+                "const why = document.getElementById('why');"
+                "return {explain: document.getElementById('explain').textContent,"
+                " why: why.hidden ? null : document.getElementById('why-text').textContent};"
+            )
+            self.assertEqual(
+                shown, {"explain": f"{lead} {refusal}", "why": self.m.execute(word, ["routingWhyDefault", ["Destino"]])}
+            )
+            # Said once the link was held: it was not requested, and nothing was started for it.
+            self.assertEqual(self.server.requests_to("/page/default-beside-the-mount"), [])
+            self.assertEqual(self.engines(staged.path), [], "started beside the staged folder")
+            staged.assert_kept()
+        finally:
+            self.m.switch_to(home)
+            self.m.chrome(
+                "for (const tab of [...gBrowser.tabs]) {"
+                " if (tab.linkedBrowser.currentURI.spec.includes('/routing/blocked.html')) { gBrowser.removeTab(tab); } }"
+            )
+        self.settle_staged(profile_id, staged)
+
     def test_selector_shows_locked_switching_refuses_and_delete_drops_the_keys(self):
         profiles = self.call("return (await P.list()).profiles;")["ok"]
         cofre = next(p for p in profiles if p["id"] == self.vault_id)
