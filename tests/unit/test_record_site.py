@@ -1044,12 +1044,15 @@ class SamplesTest(unittest.TestCase):
             self.assertIn(record_site.FIXTURE_NOTE, recording["notes"], key)
             in_settings = recording["scene"] in ("profile-opens", "protected-unlocks")
             self.assertEqual(record_site.SETTINGS_NOTE in recording["notes"], in_settings, key)
-            if record_site.SETTINGS_BACK_NOTE in recording["notes"]:  # it follows the scroll it says was undone
-                notes = recording["notes"]
+            # Only where the scroll hid Settings' first group, so not in every Settings recording; once, after the scroll.
+            notes = recording["notes"]
+            if record_site.SETTINGS_BACK_NOTE in notes:
+                self.assertTrue(in_settings, key)
+                self.assertEqual(notes.count(record_site.SETTINGS_BACK_NOTE), 1, key)
                 self.assertEqual(notes.index(record_site.SETTINGS_BACK_NOTE), notes.index(record_site.SETTINGS_NOTE) + 1)
-            # The samples of 2026-12-16 predate this note (#1362); a recording made since says it once.
-            if record_site.PERSONAL_NOTE in recording["notes"]:
-                self.assertEqual(recording["notes"].count(record_site.PERSONAL_NOTE), 1, key)
+            # Every scene sets the first profile's look right after its first start, before anything else (#1362).
+            self.assertEqual(notes.count(record_site.PERSONAL_NOTE), 1, key)
+            self.assertEqual(notes[0], record_site.PERSONAL_NOTE, key)
 
 
 class OutsideTheSuiteTest(unittest.TestCase):
