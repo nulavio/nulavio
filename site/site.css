@@ -87,8 +87,10 @@ main,
   .masthead, main, .colophon { padding-inline: var(--nv-space-7); }
 }
 
+/* Wraps whenever the brand and the language link do not fit, as under a minimum font size (issue 902). */
 .masthead {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: var(--nv-space-5);
