@@ -8,12 +8,15 @@ from addons.mozilla.org runs only with NULAVIO_NETWORK_TESTS=1.
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import sys
 import time
 import unittest
 import urllib.parse
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
@@ -698,6 +701,80 @@ class PasswordsTest(unittest.TestCase):
         proton = next(p for p in state["providers"] if p["key"] == "proton-pass")["extension"]
         self.assertTrue(proton["installed"])  # flow H: the extension is not removed
         self.assertEqual(state["engineLogins"], 1)  # saved logins are kept
+
+    def test_05b_a_lock_whose_add_on_id_is_not_the_files_installs_nothing(self):
+        """#1556: the Shell passes the lock's add-on ID to the engine's install with its SHA-256 and version, and the
+        engine refuses a file with another ID before it installs anything. A file served here (unsigned, so the
+        engine's later signature check would refuse it too) matches the lock's SHA-256 and version, and only its
+        ID differs: the engine's error says the ID was the reason, and nothing is installed or changed."""
+        lock_id, file_id = "lock-id@nulavio.invalid", "file-id@nulavio.invalid"
+        manifest = {
+            "manifest_version": 2,
+            "name": "Stand-in provider",
+            "version": "1.0",
+            "browser_specific_settings": {"gecko": {"id": file_id}},
+        }
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as xpi:
+            xpi.writestr("manifest.json", json.dumps(manifest))
+        package = buffer.getvalue()
+        route = self.server.route
+        self.server.route = lambda raw: (package, "application/x-xpinstall", {}) if raw == "/provider.xpi" else route(raw)
+        self.addCleanup(setattr, self.server, "route", route)
+        # A copy of the module that reads a provider list where Proton Pass's lock entry names the served file; the
+        # module everything else uses keeps its own list.
+        result = chrome_async(
+            self.m,
+            """
+            const { NetUtil } = ChromeUtils.importESModule("resource://gre/modules/NetUtil.sys.mjs");
+            const { AddonManager } = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs");
+            const DATA = "resource://builtin-addons/nulavio-shell/shared/providers.json";
+            const text = await new Promise((resolve, reject) => NetUtil.asyncFetch(
+              { uri: DATA, loadUsingSystemPrincipal: true },
+              (stream, status) => Components.isSuccessCode(status)
+                ? resolve(NetUtil.readInputStreamToString(stream, stream.available(), { charset: "UTF-8" }))
+                : reject(new Error("no provider list"))));
+            const data = JSON.parse(text);
+            const extension = data.providers["proton-pass"].extension;
+            Object.assign(extension, { id: args[0], url: args[1], sha256: args[2], version: "1.0" });
+            const list = "data:application/json," + encodeURIComponent(JSON.stringify(data));
+            const errors = [];
+            const ours = install => install.sourceURI?.spec === args[1];
+            const listener = {
+              onDownloadFailed: install => ours(install) && errors.push(install.error),
+              onInstallFailed: install => ours(install) && errors.push(install.error),
+              onInstallEnded: (install, addon) => ours(install) && errors.push(`installed ${addon.id}`),
+            };
+            const fetch = NetUtil.asyncFetch;
+            NetUtil.asyncFetch = function (options, callback) {
+              const own = options.uri === DATA ? { uri: list, loadUsingSystemPrincipal: true } : options;
+              return fetch.call(this, own, callback);
+            };
+            AddonManager.addInstallListener(listener);
+            let code = null;
+            try {
+              const copy = new (Object.getPrototypeOf(PASSWORDS.NulavioPasswords).constructor)();
+              await copy.choose("proton-pass");
+            } catch (e) {
+              code = e?.code ?? String(e);
+            } finally {
+              NetUtil.asyncFetch = fetch;
+              AddonManager.removeInstallListener(listener);
+            }
+            return {
+              code, errors, incorrectId: AddonManager.ERROR_INCORRECT_ID,
+              lock: Boolean(await AddonManager.getAddonByID(args[0])),
+              file: Boolean(await AddonManager.getAddonByID(args[3])),
+              remember: Services.prefs.getBoolPref("signon.rememberSignons"),
+            };
+            """.replace("PASSWORDS", PASSWORDS),
+            [lock_id, self.server.url("/provider.xpi"), hashlib.sha256(package).hexdigest(), file_id],
+        )
+        self.assertEqual(result["code"], "install-failed", result)
+        self.assertEqual(result["errors"], [result["incorrectId"]], result)  # the ID, not the signature, refused it
+        self.assertFalse(result["lock"] or result["file"], result)
+        self.assertTrue(result["remember"], result)  # the engine's own manager still saves and fills
+        self.assertIn("/provider.xpi", self.server.hits)
 
 
 if __name__ == "__main__":
