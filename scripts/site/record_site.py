@@ -866,10 +866,16 @@ PREFS_DOC = "const d = gBrowser.selectedBrowser.contentDocument;"
 
 
 def prefs_point(m, element_js: str) -> tuple[float, float]:
-    """Centre of an element of the Settings page (a parent-process page, read through the chrome), in device pixels."""
+    """Centre of an element of the Settings page (a parent-process page, read through the chrome), in device pixels.
+    It does not scroll: an element that is not wholly in the page's view fails the scene, since the cursor drawn on it
+    would point outside the frame."""
     r = m.chrome(PREFS_DOC + f"const e = {element_js};"
                  "const r = e.getBoundingClientRect(); const o = gBrowser.selectedBrowser.getBoundingClientRect();"
-                 "return [o.x + r.x + r.width / 2, o.y + r.y + r.height / 2, devicePixelRatio];")  # fmt: skip
+                 "const inView = r.top >= 0 && r.left >= 0 && r.bottom <= d.defaultView.innerHeight"
+                 " && r.right <= d.defaultView.innerWidth;"
+                 "return [o.x + r.x + r.width / 2, o.y + r.y + r.height / 2, devicePixelRatio, inView];")  # fmt: skip
+    if not r[3]:
+        raise RuntimeError(f"not wholly in Settings' view: {element_js}")
     return (r[0] * r[2], r[1] * r[2])
 
 
@@ -1090,7 +1096,10 @@ class Scenes:
     def open_profiles_pane(self, rec: Recorder, m) -> None:
         """Settings at its Profiles pane in the selected tab, as Settings › Profiles shows it, scrolled so that the list
         of profiles ends at the bottom: the new profile's search choice below it names providers, and a crop of that
-        list would show some of them and not the others (#173)."""
+        list would show some of them and not the others (#173). Where the words above the list are longer (Brazilian
+        Portuguese since #941), that leaves the pane's first group, «Você está em», under the sticky search field: then
+        the pane is scrolled back up until the group starts below it, which moves the search choice further out of the
+        frame, never into it. A pane that cannot show the group whole fails the scene."""
         m.navigate("about:preferences#nulavioProfiles")
         wait(
             lambda: m.chrome(PREFS_DOC + "return !!d?.querySelector('#nulavio-profile-list moz-box-item.nulavio-profile');"),
@@ -1099,6 +1108,21 @@ class Scenes:
         )
         time.sleep(0.8)
         m.chrome(PREFS_DOC + "d.getElementById('nulavio-profile-new-template').scrollIntoView({block: 'end'});")
+        time.sleep(0.3)
+        hidden = m.chrome(
+            PREFS_DOC
+            + """const g = d.querySelector('setting-group[groupid="nulavioHere"]'), s = d.getElementById('search-container');
+            if (!g || !s) return null;
+            const under = () => s.getBoundingClientRect().bottom - g.getBoundingClientRect().top;
+            if (under() > 0) {
+              g.style.scrollMarginTop = `${s.getBoundingClientRect().height}px`;
+              g.scrollIntoView({block: 'start'});
+              g.style.scrollMarginTop = '';
+            }
+            return under();"""
+        )
+        if hidden is None or hidden > 0.5:
+            raise RuntimeError(f"Settings' first group starts under the search field ({hidden} px)")
         time.sleep(0.3)
         rec.notes.append(SETTINGS_NOTE)
 
@@ -1125,7 +1149,7 @@ class Scenes:
         window_ready(m, [fx.url(p) for p in PERSONAL_PAGES[locale]], locale)
         self.open_profiles_pane(rec, m)  # the selected tab becomes Settings
         row = self.row_button(t["work"], "open")
-        button = prefs_point(m, row)  # scrolls the row into view before the first frame
+        button = prefs_point(m, row)  # read before the first frame
         rec.caption(cap[0])
         rec.shot(m)
         rec.hold(1.8)
@@ -1225,7 +1249,7 @@ class Scenes:
         self.open_profiles_pane(rec, m)
         row = self.row_button(t["bank"], "unlock")
         wait(lambda: m.chrome(PREFS_DOC + f"return !!({row});"), 20, "the Unlock button")
-        button = prefs_point(m, row)  # scrolls the row into view before the first frame
+        button = prefs_point(m, row)  # read before the first frame
         rec.caption(cap[0])
         rec.shot(m)
         rec.hold(2.8)  # the first caption says what stays encrypted (R89): long enough to read before the click
