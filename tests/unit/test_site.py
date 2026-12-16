@@ -1383,6 +1383,12 @@ class SiteTest(unittest.TestCase):
         self.assertEqual(len(widths), 1)
         self.assertIn(f".guard-plate picture {{ display: block; width: {widths.pop() + 2}px; max-width: 100%; }}", landing)
         self.assertRegex(landing, r"\.guard-plate img \{\s*width: 100%;[^}]*border: 1px solid")
+        # The phone hero's corner has no frame and sits at its true size too: a box one px narrower than the crop
+        # (437 px for the 438 px corner of the 162.0 run) resampled every glyph of the band and the tab list.
+        corner = {f["width"] // f["scale"] for f in manifest["files"] if f["file"].startswith("window-corner-")}
+        self.assertEqual(len(corner), 1)
+        phone = [d for m, s, d in css_rules(landing) if m == "@media (width < 520px)" and s == ".hero-shot picture"]
+        self.assertEqual(phone, [{"width": f"{corner.pop()}px"}])
 
     def test_no_landing_capture_is_drawn_wider_than_its_true_size(self):
         # site/AGENTS.md: a capture is never enlarged. A rule that sets a capture box's width replaces the width of
