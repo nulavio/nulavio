@@ -15,7 +15,9 @@ installed. `tests/integration/test_settings_policies.py` checks that the policie
 are the build's own (the patch adds them to the policy schema; without it the engine strips them).
 
 It needs the network, as a first start does: the policy downloads the file from addons.mozilla.org. A run without it
-is skipped and says so, or fails where the run requires the network (NULAVIO_REQUIRE_NETWORK=1).
+is skipped and says so, or fails where the run requires the network (NULAVIO_REQUIRE_NETWORK=1). An engine without
+patch 0017 (its policy schema has no `install_hash`) is skipped too, as a development package of an older engine is,
+and fails in a build of this tree (NULAVIO_BUILT_FROM_TREE=1).
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 import harness
@@ -85,6 +88,14 @@ class ContentFilterPinTest(unittest.TestCase):
         subprocess.run(["cp", "-a", "--reflink=auto", str(install), str(copy)], check=True, timeout=300)
         self.policies_file = copy / "distribution" / "policies.json"
         self.shipped = json.loads(self.policies_file.read_text(encoding="utf-8"))
+        # Engine patch 0017 adds install_hash to the engine's policy schema. A development package (an older engine with
+        # this tree's Shell and policy) lacks it and skips; a build of this tree must have it (NULAVIO_BUILT_FROM_TREE=1).
+        with zipfile.ZipFile(copy / "browser" / "omni.ja") as omni:
+            patched = b'"install_hash"' in omni.read("modules/policies/policies-schema.json")
+        if not patched:
+            if harness.built_from_this_tree():
+                self.fail("the engine's policy schema has no install_hash: engine patch 0017 is missing from this build")
+            self.skipTest("this engine predates engine patch 0017 (its policy schema has no install_hash)")
         self.session.engine = dataclasses.replace(self.session.engine, path=copy / Path(self.session.engine.path).name)
 
     def write_policy(self, **entry) -> dict:
