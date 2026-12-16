@@ -2153,7 +2153,11 @@ class ConfinedStartHoldTest(TempHome):
             seen["reads"] += 1
             return Child.pid if seen["reads"] >= 3 else None
 
-        def sleep(_interval):
+        real_sleep = time.sleep
+
+        def sleep(interval):
+            if threading.current_thread() is not threading.main_thread():
+                return real_sleep(interval)  # storage.time is the time module: another test's leftover thread
             if seen.get("pressed") is None:
                 seen["pressed"] = 0
                 for _ in range(interrupts):
