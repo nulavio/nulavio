@@ -1515,45 +1515,61 @@ class VaultUiTest(unittest.TestCase):
             self.assertEqual(box.vault_path.read_bytes(), key_file)
             staged.assert_kept()
             # The folder made here goes before the profile is read again, which would settle it otherwise.
-            staged.release()
-            self.tidy_staging(staging)
+            reset(staged)
             self.assertFalse(staging.exists())
+
+        def reset(staged: StagedMount) -> None:
+            """The launch's gate, the mount and the folder made for it go before the next launch, whatever failed in its
+            subTest (#1544 review): a launch still paused at the gate is stopped there (GATE_OFF), so nothing starts, and
+            the next subTest makes its own folder and gate. After kept(), nothing is left for it to do."""
             self.call(GATE_OFF)
+            if os.path.ismount(staged.sub):
+                staged.release()
+            self.tidy_staging(staging)
 
         with self.subTest("the profile panel"):
             staged = self.staged_mount(path, "16k-panel")
-            self.call(GATE_HOLD, str(path))
-            self.open_page("profiles/popup.html")
-            row = f".popup__item[data-profile-id='{profile_id}']"
-            shown = "return document.querySelector(arguments[0])?.getAttribute('aria-label') ?? null;"
-            label = harness.wait_until(lambda: self.m.execute(shown, [row]), timeout=20)
-            opens = self.m.execute("return browser.i18n.getMessage('profilesOpenNamed', [arguments[0]]);", ["Retido"])
-            self.assertTrue((label or "").startswith(opens), label)  # read as unlocked: "Open", not "Unlock"
-            self.click(row)
-            at_the_hold(staged)
-            self.assertTrue(harness.wait_until(lambda: self.status_text() == said, timeout=60), self.status_text())
-            line = self.status_line()
-            self.assertEqual((line["text"], line["level"]), (said, "error"), line)
-            self.assertTrue(self.m.execute("return document.querySelector(arguments[0]) !== null;", [row]), "the panel closed")
-            self.shoot("16k-panel-hold-staging-mounted-inside")
-            kept(staged)
+            try:
+                self.call(GATE_HOLD, str(path))
+                self.open_page("profiles/popup.html")
+                row = f".popup__item[data-profile-id='{profile_id}']"
+                shown = "return document.querySelector(arguments[0])?.getAttribute('aria-label') ?? null;"
+                label = harness.wait_until(lambda: self.m.execute(shown, [row]), timeout=20)
+                opens = self.m.execute("return browser.i18n.getMessage('profilesOpenNamed', [arguments[0]]);", ["Retido"])
+                self.assertTrue((label or "").startswith(opens), label)  # read as unlocked: "Open", not "Unlock"
+                self.click(row)
+                at_the_hold(staged)
+                self.assertTrue(harness.wait_until(lambda: self.status_text() == said, timeout=60), self.status_text())
+                line = self.status_line()
+                self.assertEqual((line["text"], line["level"]), (said, "error"), line)
+                self.assertTrue(
+                    self.m.execute("return document.querySelector(arguments[0]) !== null;", [row]), "the panel closed"
+                )
+                self.shoot("16k-panel-hold-staging-mounted-inside")
+                kept(staged)
+            finally:
+                reset(staged)
 
         with self.subTest("Open link in profile"):
             staged = self.staged_mount(path, "16k-routing")
-            self.call(GATE_HOLD, str(path))
-            url = self.server.url("/page/held-beside-the-mount")
-            self.call(
-                "R.__opened = R.openIn(args[0], args[1]).then(v => ({ok: v}), e => ({error: e?.code ?? String(e)}));return true;",
-                profile_id,
-                url,
-            )
-            at_the_hold(staged)
-            self.assertEqual(
-                self.call("const opened = await R.__opened; delete R.__opened; return opened;"),
-                {"error": "staging-mounted-inside"},
-            )
-            self.assertEqual(self.server.requests_to("/page/held-beside-the-mount"), [])
-            kept(staged)
+            try:
+                self.call(GATE_HOLD, str(path))
+                url = self.server.url("/page/held-beside-the-mount")
+                self.call(
+                    "R.__opened = R.openIn(args[0], args[1]).then(v => ({ok: v}), e => ({error: e?.code ?? String(e)}));"
+                    "return true;",
+                    profile_id,
+                    url,
+                )
+                at_the_hold(staged)
+                self.assertEqual(
+                    self.call("const opened = await R.__opened; delete R.__opened; return opened;"),
+                    {"error": "staging-mounted-inside"},
+                )
+                self.assertEqual(self.server.requests_to("/page/held-beside-the-mount"), [])
+                kept(staged)
+            finally:
+                reset(staged)
 
         lock()
         self.assertFalse(box.mounted())
