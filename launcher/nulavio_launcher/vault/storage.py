@@ -2000,8 +2000,10 @@ class StartHold:
     its own process inside keeps until the sandbox exits; `spawning` is set from just before that start. The lock is
     one open file: letting it go through our copy (flock LOCK_UN) would let it go for that copy too, so it is let go
     only once our engine holds P's lock (`hand_over`) or nothing else can hold it. Otherwise only our copy is closed,
-    and the lock stays held until the sandbox exits, so a stopped launcher never frees it under an engine that is still
-    starting."""
+    and the lock (and its name) stays held until the sandbox exits, so a stopped launcher does not free it under an
+    engine that is still starting. A process inside the sandbox can, though: through bubblewrap's process in /proc it
+    can reopen the file, and where ptrace is allowed take bubblewrap's copy and let the lock go (confine's module
+    words, R97)."""
 
     def __init__(self, path: Path, fd: int | None):
         self.path = Path(path)

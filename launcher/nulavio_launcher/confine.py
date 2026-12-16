@@ -54,9 +54,15 @@ staged folder of the host's. The launcher takes the host's lock instead
 (vault.storage.hold_for_start) and holds it until the engine holds the
 profile's own lock (#1561). It hands bubblewrap a copy of it (`--sync-fd`,
 start()), which bubblewrap's own process inside keeps until the sandbox
-exits and the engine never gets, so a launcher stopped mid-start cannot let
-it go under an engine that is still starting. The launcher stays
-bubblewrap's parent until the browser exits.
+exits, so a launcher stopped mid-start does not let it go under an engine
+that is still starting. The sandboxed command is not given that copy, but
+can reach it: with no PID namespace and the host's /proc, a process inside
+can reopen the lock's file through bubblewrap's process (and write to it or
+change its mode) and, where ptrace is allowed (ptrace_scope 0, Fedora's
+default), take bubblewrap's copy with pidfd_getfd and let the lock go, or
+end that process. The launcher's own descriptors could not be opened or
+taken from inside. The launcher stays bubblewrap's parent until the browser
+exits.
 """
 
 from __future__ import annotations
@@ -351,7 +357,8 @@ def seen_inside(path: Path, hidden: list[Path], read_only: list[Path] = (), writ
 def start(command: list[str], hold=None, **popen) -> subprocess.Popen:
     """Start a command wrap() made. With a hold of the protection's lock (vault.storage.StartHold) that has a lock,
     bubblewrap gets a copy of it (`--sync-fd`), which its own process inside keeps until the sandbox exits; the
-    sandboxed command does not get it. `hold.spawning` is set from just before the start, and `hold.child` once it
+    sandboxed command is not given it, though it can reach it through that process (the module's words, #1561).
+    `hold.spawning` is set from just before the start, and `hold.child` once it
     is known."""
     if hold is None or hold.fd is None:
         return subprocess.Popen(command, **popen)
