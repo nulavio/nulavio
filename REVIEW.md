@@ -36,7 +36,7 @@ The documented test-only exceptions must stay test-only:
 - GitHub Actions by 40-hex commit SHA; workflows use least-privilege `permissions:` and `persist-credentials: false`;
 - no untrusted `${{ }}` (pull request fields, model output, step or job outputs) inside `run:`; no `pull_request_target` workflow that checks out pull request code without a separate `path:` or runs it;
 - pip with `--require-hashes`; the Gradle wrapper checksum and `verification-metadata.xml`, with a reason for every new entry;
-- extension XPIs by the lock (`browser/distribution/extensions.lock.json`), with permission changes reviewed. Every address in the lock is on `addons.mozilla.org`, and the engine installs only files Mozilla signed (`MOZ_REQUIRE_SIGNING`). The pin governs the first install; later versions come through the engine's signed updates. Each path checks:
+- extension XPIs by the lock (`browser/distribution/extensions.lock.json`), with permission changes reviewed. Every address in the lock is on `addons.mozilla.org`, and the Nulavio build installs only files Mozilla signed (`MOZ_REQUIRE_SIGNING`); with another engine, the launcher's Guard flags `xpinstall.signatures.required` turned off. The pin governs the first install; later versions come through the engine's signed updates. Each path checks:
   - the launcher (`extensions.py`): the SHA-256, the size and the host allow-list, redirects included;
   - the Nulavio build's uBlock Origin policy (engine patch 0017): the SHA-256 and the version (`install_hash`, `install_version`), and the add-on ID;
   - the Shell's password-provider install (`NulavioPasswords.sys.mjs`): the SHA-256 and the version, and the add-on ID after the install;

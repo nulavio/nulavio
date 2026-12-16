@@ -524,8 +524,12 @@ class DistributionTest(unittest.TestCase):
         i5 = review[review.index("**I5-supply-chain.**") : review.index("**I6-patch-policy.**")].splitlines()
         start = next(n for n, line in enumerate(i5) if line.startswith("- extension XPIs"))
         self.assertIn("with permission changes reviewed", i5[start])
-        self.assertIn("Mozilla signed", i5[start])
+        self.assertIn("the Nulavio build installs only files Mozilla signed", i5[start])
         self.assertIn("ac_add_options MOZ_REQUIRE_SIGNING=1", MOZCONFIG.read_text(encoding="utf-8").splitlines())
+        # Another engine (the launcher on a system Firefox) is not built with that flag: its Guard reads the pref.
+        self.assertIn("`xpinstall.signatures.required`", i5[start])
+        rules = json.loads((ROOT / "browser" / "config" / "guard-rules.json").read_text(encoding="utf-8"))["rules"]
+        self.assertIn(("xpinstall.signatures.required", False), {(r.get("pref"), r.get("value")) for r in rules})
         paths = {}
         for line in i5[start + 1 :]:
             if not line.startswith("  - "):
