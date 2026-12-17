@@ -14181,6 +14181,11 @@ class UnlockCleanUpTest(StorageCase):
     def _refusals(events: list) -> list:
         return [fields.get("code") for name, fields in events if name == "vault.unlock-cleanup-refused"]
 
+    @staticmethod
+    def _left_open(error: BaseException) -> bool:
+        """Whether the unlock's error says that its clean-up left the volume mounted (#1570): only after a refusal."""
+        return getattr(error, "left_open", None) is True
+
     def test_the_clean_up_unmounts_the_volume_when_nothing_was_mounted_over_it(self):
         for open_first in (False, True):
             with self.subTest(open_first=open_first):
@@ -14189,6 +14194,7 @@ class UnlockCleanUpTest(StorageCase):
                 self.assertFalse(box.mounted())
                 self.assertEqual(mode(prof.path), 0o500)
                 self.assertEqual(self._refusals(events), [])
+                self.assertFalse(self._left_open(error))  # unmounted: the usual words, nothing was opened (#1570)
 
     def test_the_clean_up_runs_no_fusermount_when_a_file_system_was_mounted_over_the_folder(self):
         # The cover comes before the clean-up's first fusermount: a folder above P renamed aside, P made again and
@@ -14207,6 +14213,7 @@ class UnlockCleanUpTest(StorageCase):
                 self.assertEqual(kept.read_text(), MARKER)  # the cover is still mounted
                 self.assertIn(str(aside), storage.mounted_paths())  # and the volume, decrypted, where it was moved
                 self.assertEqual(self._refusals(events), ["other-mount"])
+                self.assertTrue(self._left_open(error))  # and the error says it was left open (#1570)
 
     def test_the_clean_up_compares_again_before_every_later_fusermount(self):
         # A file held open in the volume makes the first `fusermount -u P` fail (busy), and the cover comes right after
@@ -14246,6 +14253,7 @@ class UnlockCleanUpTest(StorageCase):
                 self.assertEqual(kept.read_text(), MARKER)  # the cover is still mounted
                 self.assertEqual((aside / "held.txt").read_text(), MARKER)  # and the volume, decrypted, moved aside
                 self.assertEqual(self._refusals(events), ["other-mount"])
+                self.assertTrue(self._left_open(error))
 
     def _assert_left_above(self, *, open_first: bool) -> None:
         kept: list[Path] = []
@@ -14256,6 +14264,7 @@ class UnlockCleanUpTest(StorageCase):
         self.assertEqual(kept[0].read_text(), MARKER)  # the cover is still mounted
         self.assertTrue(self._volume_at(box))  # and the refused volume, hidden under it
         self.assertEqual(self._refusals(events), ["other-mount"])
+        self.assertTrue(self._left_open(error))
 
     def test_a_fresh_unlocks_clean_up_leaves_a_file_system_mounted_over_a_folder_above_the_profile(self):
         self._assert_left_above(open_first=False)
@@ -14290,6 +14299,7 @@ class UnlockCleanUpTest(StorageCase):
                     subprocess.run([FUSERMOUNT, "-u", str(prof.path.parent)], check=True, capture_output=True)
                 self.assertTrue(self._volume_at(box))
                 self.assertEqual(self._refusals(events), [code])
+                self.assertTrue(self._left_open(error))
                 box.unmount()
                 self.assertFalse(box.mounted())
 
@@ -14317,6 +14327,7 @@ class UnlockCleanUpTest(StorageCase):
                     ):
                         profiles.unlock(prof, password=PASSWORD)
                     self.assertEqual(again.exception.code, "storage-failed")
+                    self.assertFalse(self._left_open(again.exception))  # refused before any check: no clean-up
                     check.assert_not_called()
                 finally:
                     if started:
@@ -14324,6 +14335,7 @@ class UnlockCleanUpTest(StorageCase):
                 self.assertEqual(error.code, "rollback")
                 self.assertTrue(self._volume_at(box))
                 self.assertEqual(self._refusals(events), ["mount-id-unreadable"])
+                self.assertTrue(self._left_open(error))
                 self.assertEqual(box.mount_kinds(strict=True), (True, False))  # read as open: no new check
                 box.unmount()  # by hand, for the next round
                 self.assertFalse(box.mounted())
@@ -14370,6 +14382,7 @@ class UnlockCleanUpTest(StorageCase):
         self.assertEqual(kept.read_text(), MARKER)  # the cover is still mounted
         self.assertIn(str(aside), storage.mounted_paths())  # and the volume, decrypted, where it was moved
         self.assertEqual(self._refusals(events), ["other-mount"])
+        self.assertTrue(self._left_open(ctx.exception))
 
     def test_an_open_volume_that_cannot_be_opened_logs_the_clean_up_it_refuses(self):
         # _already_open(): the open of the volume for its check failed, and the O_PATH handle on P that the clean-up
@@ -14412,8 +14425,114 @@ class UnlockCleanUpTest(StorageCase):
                 self.assertTrue(self._volume_at(box))
                 self.assertEqual(box.mount_kinds(strict=True), (True, False))  # still the profile's own volume alone
                 self.assertEqual(self._refusals(events), [code])
+                self.assertTrue(self._left_open(ctx.exception))
         box.unmount()
         self.assertFalse(box.mounted())
+
+    def _api_unlock(self, prof: profile.Profile, *, cover=None) -> dict:
+        """The helper's answer (`vault api`, _api) to an unlock of `prof` whose generation check fails ("rollback")
+        after it called `cover(prof)`, as the Shell's pages and the chooser read it."""
+
+        def check(_box, _vault, *_args, **_kwargs):
+            if cover is not None:
+                cover(prof)
+            raise storage.StorageError("rollback", "vault.json is older than the profile it protects")
+
+        request = {"op": "unlock", "path": str(prof.path), "method": "password", "secret": PASSWORD}
+        out = io.StringIO()
+        with (
+            mock.patch.object(storage.Container, "_check_state", autospec=True, side_effect=check),
+            mock.patch.object(sys, "stdin", io.StringIO(json.dumps(request))),
+            contextlib.redirect_stdout(out),
+        ):
+            self.assertEqual(vault_cli._api(argparse.Namespace()), 0)
+        return json.loads(out.getvalue())
+
+    def test_after_a_refused_clean_up_the_unlocks_error_says_the_profile_was_left_open(self):
+        # #1570: a refused clean-up leaves the volume mounted and decrypted, and the unlock still fails with the check's
+        # own error, whose words said that nothing was opened: in the CLI (refusal(), what `nulavio vault unlock` and
+        # `nulavio run` say) and in the helper's answer, which the Shell's pages and the chooser word by its code. Both
+        # say now that the profile was left open and what to do; the usual case, the volume unmounted, keeps its words.
+        _prof, _box, usual, _events = self._failed_check(open_first=False, name="usual")
+        self.assertEqual(vault_cli.refusal(usual, "fallback"), vault_cli.MESSAGES["rollback"])
+        self.assertIn("nothing was opened", vault_cli.refusal(usual, "fallback"))
+
+        for open_first in (False, True):
+            with self.subTest(open_first=open_first):
+                _prof, _box, error, _events = self._failed_check(
+                    open_first=open_first, cover=lambda prof: self._swap_cover(prof.path), name=f"left-{open_first:d}"
+                )
+                said = vault_cli.refusal(error, "fallback")
+                self.assertEqual(said, vault_cli.LEFT_OPEN["rollback"])
+                self.assertTrue(said.startswith("the profile's key file is older than the profile (restored from a backup?); "))
+                self.assertIn("so it was left open: lock the profile, or check what is mounted at its folder", said)
+                self.assertNotIn("nothing was opened", said)
+
+        usual_prof, _ = self.encrypted_profile("api-usual")
+        self.assertEqual(self._api_unlock(usual_prof), {"error": "rollback"})
+        left_prof, _ = self.encrypted_profile("api-left")
+        self.assertEqual(
+            self._api_unlock(left_prof, cover=lambda prof: self._swap_cover(prof.path)), {"error": "rollback-left-open"}
+        )
+
+    def test_a_phone_unlocks_failure_after_a_refused_clean_up_says_the_profile_was_left_open(self):
+        # #1570: a phone unlock's failure reaches the unlock page through the session's status (`error`), not through
+        # the helper's answer: the same code there.
+        for flagged, code in ((False, "rollback"), (True, "rollback-left-open")):
+            with self.subTest(left_open=flagged):
+                error = storage.StorageError("rollback", "vault.json is older than the profile it protects")
+                if flagged:
+                    error.left_open = True
+                sessions: list = []
+
+                def unlock(session, _request, _emit, error=error, sessions=sessions):
+                    sessions.append(session)
+                    raise error
+
+                request = io.StringIO(json.dumps({"kind": "unlock", "path": str(self.tmp / "work")}))
+                read, write = os.pipe()
+                with (
+                    os.fdopen(read) as answer,
+                    mock.patch.object(sys, "stdin", request),
+                    mock.patch.object(sys, "stdout", os.fdopen(write, "w")),
+                    mock.patch.object(phone_session, "unlock", side_effect=unlock),
+                    mock.patch.object(phone_session, "_serve", return_value=mock.Mock()),
+                    mock.patch.object(phone_session, "socket_path", return_value=self.tmp / "phone.sock"),
+                    mock.patch.object(phone_session, "LINGER", 0),
+                ):
+                    self.assertEqual(phone_session.main(), 0)
+                    self.assertEqual(json.loads(answer.readline()), {"error": code})
+                self.assertEqual(sessions[0].status()["error"], code)
+
+    def test_a_profile_removed_after_its_failed_check_is_not_said_left_open(self):
+        # #1570: a new protected profile (profiles.create) and a protection of an existing one (encrypt_existing) mount
+        # the volume and check it too. When their clean-up is refused, what follows removes the volume (destroy(),
+        # _undo()), so the error that reaches the person does not say it was left open.
+        def check(_box, _vault, *_args, **_kwargs):
+            raise storage.StorageError("rollback", "vault.json is older than the profile it protects")
+
+        refused = ("other-mount", "a lookup of the profile's folder reaches another file system than its volume")
+        with (
+            mock.patch.object(storage.Container, "_check_state", autospec=True, side_effect=check),
+            mock.patch.object(storage.Container, "_cleanup_refusal", return_value=refused),
+        ):
+            with self.assertRaises(storage.StorageError) as made:
+                self.encrypted_profile("made")
+            plain = self.tmp / "plain"
+            plain.mkdir()
+            (plain / "places.sqlite").write_text(MARKER)
+            box = storage.Container(plain)
+            box.root.mkdir(mode=0o700)
+            vault = Vault.create(box.vault_path)
+            vault.add_password(PASSWORD, FAST)
+            with self.assertRaises(storage.StorageError) as protected:
+                storage.encrypt_existing(plain, vault)
+        for error in (made.exception, protected.exception):
+            self.assertEqual(error.code, "rollback")
+            self.assertFalse(self._left_open(error))
+        self.assertEqual((plain / "places.sqlite").read_text(), MARKER)
+        self.assertFalse(box.root.exists())
+        self.assertEqual(storage.mounted_paths() & {str(plain)}, set())
 
 
 if __name__ == "__main__":

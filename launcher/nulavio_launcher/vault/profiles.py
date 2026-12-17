@@ -174,7 +174,7 @@ def create(name: str, *, password: str | None, keyring: Keyring | None = None, p
         box.mount(vault)
         profile.create(name, provider=provider, inside_container=True)
         box.unmount()
-    except BaseException:
+    except BaseException as exc:
         try:
             box.destroy()
         finally:
@@ -182,6 +182,8 @@ def create(name: str, *, password: str | None, keyring: Keyring | None = None, p
             # taken back then, or logged as vault.keyring-left (#1323). A clean-up that left the key file keeps it.
             if made is not None and entry_unused(box, vault):
                 take_back(keyring, made.data["attributes"])
+        if isinstance(exc, VaultError):
+            exc.left_open = False  # a volume its check's clean-up left mounted is gone with the profile (#1570)
         raise
     finally:
         vault.lock()

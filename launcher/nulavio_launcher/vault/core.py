@@ -47,7 +47,11 @@ METHOD_STATES = {
 
 
 class VaultError(RuntimeError):
-    """A stable error code for the UI (`code`), plus a message for logs (never a secret)."""
+    """A stable error code for the UI (`code`), plus a message for logs (never a secret). `left_open`: an unlock's error
+    whose clean-up after a failed generation check refused to unmount the volume, which it left mounted and decrypted
+    (storage.Container._clean_up, #1570); the code stays the check's, and the words say the profile was left open."""
+
+    left_open = False
 
     def __init__(self, code: str, message: str = ""):
         super().__init__(message or code)
