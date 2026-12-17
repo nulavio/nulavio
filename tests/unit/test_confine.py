@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import os
+import select
 import shutil
 import socket
 import stat
@@ -1192,7 +1193,17 @@ class RealBubblewrapTest(unittest.TestCase):
         )
         command = [confine.bwrap(), "--ro-bind", "/", "/", "--dev", "/dev", "--", sys.executable, "-I", "-c", listing]
         child = confine.start(command, hold, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        self.addCleanup(child.kill)
+
+        def end() -> None:  # before the hold is let go; the listing ends once its stdin is closed
+            child.kill()
+            child.stdin.close()
+            child.wait(timeout=30)
+            child.stdout.close()
+
+        self.addCleanup(end)
+        # Bounded: a bubblewrap that stays without printing must not hold the suite (the read below cannot time out).
+        ready, _, _ = select.select([child.stdout], [], [], 30)
+        self.assertTrue(ready, "the sandboxed listing printed nothing in 30 seconds")
         seen = child.stdout.readline()
         self.assertTrue(seen.startswith("["), seen)
         self.assertNotIn("migrating.lock", seen)
