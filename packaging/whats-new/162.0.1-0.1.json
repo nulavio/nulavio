@@ -1,0 +1,42 @@
+{
+  "version": "162.0.1-0.1",
+  "date": "2026-12-18",
+  "channel": "alpha",
+  "firefox": "162.0.1",
+  "pt-BR": {
+    "summary": "Uma atualização de segurança urgente da alpha, com o motor no Firefox 162.0.1 e as correções de segurança dos avisos da Mozilla mfsa2026-136 e mfsa2026-142, ambos de gravidade alta. Traz também o aviso para conexões TLS sem renegociação segura, novidades no visual de Novidades e melhorias em pesquisa, instalação de extensões, perfis protegidos, tradução de página e agentes de IA.",
+    "new": [
+      "Conexões TLS 1.2 sem renegociação segura passam a aparecer como não seguras na barra de endereços e no painel do site, mantendo a barra visível no modo Imersivo.",
+      "A página Novidades passa a exibir a versão como título principal e o tipo de cada mudança ao lado de cada item."
+    ],
+    "fixed": [
+      "O motor passa ao Firefox 162.0.1, com as correções de segurança dos avisos da Mozilla mfsa2026-136 (Firefox 162.0) e mfsa2026-142 (Firefox 162.0.1), ambos de gravidade alta.",
+      "Os menus de contexto voltam a mostrar os nomes das opções após atualizações. Em alguns sites, a página deixou de saltar durante a digitação. No GNOME 51 ou posterior, as janelas voltam à posição salva ao restaurar a sessão anterior.",
+      "A nova aba diz claramente para qual site a busca será enviada e só envia a pesquisa para o buscador exibido.",
+      "Em um perfil novo, o uBlock Origin só é instalado quando o arquivo baixado tem a versão e o checksum fixados; se não tiver, a nova aba avisa que nenhum filtro está instalado. A instalação do gerenciador de senhas escolhido também confere o ID do complemento antes de instalar.",
+      "Os menus de perfil e a página de desbloqueio agora informam por que um perfil ou link retido não pôde ser aberto.",
+      "A opção Sempre abrir aqui substitui a regra existente do site em vez de criar uma regra encoberta.",
+      "A opção Traduzir página só envia o endereço da página em que você abriu o menu. Ao alternar entre os temas claro e escuro, o ícone de perfil na barra de ferramentas acompanha o novo tema.",
+      "Um perfil não abre enquanto está sendo protegido, ou enquanto uma proteção interrompida é desfeita, inclusive no modo confinado. Se um desbloqueio falha e o perfil não pôde ser travado de novo, a mensagem diz que ele ficou desbloqueado e o que fazer.",
+      "Perfis protegidos (Vault) e agentes de IA recebem correções de segurança e estabilidade ao montar, travar, encerrar sessões, desbloquear pelo celular e limpar chaves do chaveiro."
+    ]
+  },
+  "en-US": {
+    "summary": "An urgent security update of the alpha, with the engine on Firefox 162.0.1 and the security fixes of Mozilla's advisories mfsa2026-136 and mfsa2026-142, both of high severity. It also adds warnings for TLS connections without secure renegotiation, an updated What's new layout, and fixes in search, extension installs, protected profiles, page translation and AI agents.",
+    "new": [
+      "TLS 1.2 connections without secure renegotiation are now shown as not secure in the address bar and site panel, keeping the toolbar visible in Immersive mode.",
+      "The What's new page now displays the version as its main headline with each item's kind beside it."
+    ],
+    "fixed": [
+      "The engine moves to Firefox 162.0.1, with the security fixes of Mozilla's advisories mfsa2026-136 (Firefox 162.0) and mfsa2026-142 (Firefox 162.0.1), both of high severity.",
+      "Context menus show their labels after updates. Pages no longer jump while you type on affected sites. On GNOME 51 and later, windows return to their saved positions when you restore the previous session.",
+      "The new tab clearly states which host searches go to and sends the search only to the displayed search engine.",
+      "On a new profile, uBlock Origin is installed only when the downloaded file has the pinned version and checksum; if it does not, the new tab says no filter is installed. Installing the chosen password manager also checks the add-on's ID before installing it.",
+      "The profile menus and the unlock page now explain why a profile or held link could not be opened.",
+      "Always open here replaces the site's existing routing rule instead of adding a shadowed one.",
+      "Translate page sends only the address of the page where you opened the menu. The profile icon in the toolbar now updates when you switch between light and dark themes.",
+      "A profile does not start while it is being protected, or while an interrupted protection is undone, including in confined mode. If an unlock fails and the profile could not be locked again, the message says it was left unlocked and what to do.",
+      "Protected profiles (Vault) and AI agents include reliability and safety fixes for mounting, locking, session shutdown, phone unlock and keyring cleanup."
+    ]
+  }
+}
