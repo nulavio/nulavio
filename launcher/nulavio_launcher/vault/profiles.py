@@ -356,10 +356,14 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
             # path before the handle was taken: a volume gone since leaves no row at P for the look to compare with
             # what the handle reaches, so the bare folder's rule applies then too (#1496 review), and a cover mounted
             # meanwhile is refused as on the bare route.
+            # A held open of P that found nothing gives no handle to look by: the parent half of the bare folder's
+            # rule applies then, as _covered() applies it, since the unmount below and the repair at its end go by
+            # P's path (#1496, fix check).
             if held is not None:
                 _bare_folder_or_refuse(box, prof, held)
             else:
                 _look_or_refuse(box, prof)
+                _parent_cover_or_refuse(box, prof)
         pid = prof.running_pid(folder=held) if held is not None else None
         if pid:
             if not force:
@@ -609,6 +613,22 @@ def _bare_folder_or_refuse(box: Container, prof: profile.Profile, held: int) -> 
     if look.rows:
         _refuse_hidden(prof, look)
         return
+    if kind is not None:
+        types = [_mount_type(kind)] if kind != b"?" else ["?"]
+        log.event("vault.lock-other-mount", profile=prof.name, types=types, bare=True)
+        raise HiddenVolume(prof.name, types, bare=True)
+
+
+def _parent_cover_or_refuse(box: Container, prof: profile.Profile) -> None:
+    """With no handle on P (a held open of P that found nothing), the parent half of the bare folder's rule for a lock:
+    raise HiddenVolume (`bare`) when a handle on P's parent reaches a FUSE file system of the user's, one is mounted at
+    P's parent, or that handle cannot be taken or its mount read (_user_fuse_above, as _covered() decides). The table
+    read strictly, as every look of a lock (#1050)."""
+    try:
+        above = _parent_look(box)
+        kind = b"?" if above.reached is None else _user_fuse_above(above)
+    except (OSError, RuntimeError) as exc:  # RuntimeError: a link loop (storage.UnresolvedFolder, #1109)
+        raise storage.mount_check_failed(printable(prof.name), exc) from None
     if kind is not None:
         types = [_mount_type(kind)] if kind != b"?" else ["?"]
         log.event("vault.lock-other-mount", profile=prof.name, types=types, bare=True)
