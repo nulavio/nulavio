@@ -1316,9 +1316,9 @@ class Container:
         the volume stays mounted, `vault.unlock-cleanup-refused` is logged with a code ("other-mount", "not-own-volume",
         "mount-id-unreadable" when an id cannot be read, as two unreadable ids are not one mount, or "no-handle" when
         P cannot be opened), and this raises "storage-failed", which the unlock leaves under the check's own error.
-        With nothing at P, or after an attempt no gocryptfs volume there (a P made again), unmount() runs no fusermount
-        and nothing is refused. Between that comparison and fusermount's own lookup of P is a window no path-only tool
-        closes (R98)."""
+        With nothing at P (a folder above it renamed aside), unmount() runs no fusermount, and after a first attempt
+        none more while no gocryptfs volume is at P; nothing is refused or logged then. Between that comparison and
+        fusermount's own lookup of P is a window no path-only tool closes (R98)."""
         held = [anchor] if anchor is not None else []
         try:
             expected = _mount_id(anchor) if anchor is not None else None
