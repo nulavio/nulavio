@@ -702,6 +702,9 @@ class VaultMountedInsideStagingTest(unittest.TestCase):
                 self.assertEqual(self.cases[name]["error"], code, self.cases[name])
         self.assertEqual(self.cases["answered"]["answer"], {"encrypted": True, "locked": True, "methods": []})
         self.assertEqual(self.cases["hold_held"], {"answer": "held", "asked": ["hold-for-engine"]})
+        # #1570: an unlock whose clean-up left the volume open, said with a code of its own, passed on as it is.
+        said = {"error": "rollback-left-open", "name": "VaultError", "asked": ["unlock"]}
+        self.assertEqual(self.cases["left_open_unlock"], said)
 
     def test_the_hold_before_an_engine_starts_says_it_with_the_same_code(self):
         """#1532: the hold before an engine starts on a profile read as unlocked (holdForStart, the helper's
@@ -746,6 +749,69 @@ class VaultMountedInsideStagingTest(unittest.TestCase):
         self.assertIn(".plaintext-migrating", pages["pt_BR"])
         for name in ("en-US", "pt-BR"):
             self.assertIn("{ $entry }", chooser[name])
+
+
+class VaultLeftOpenTest(unittest.TestCase):
+    """#1570: after a failed generation check, an unlock's clean-up that refuses to unmount (#991) leaves the volume
+    mounted and decrypted, and the unlock failed with the check's own code, whose words said that nothing was opened.
+    The helper answers such a failure as `<code>-left-open` now (vault.cli.answer_code: the check's code when it has
+    words of its own, else "storage-failed"), which the Shell's pages word through their err_* messages and the chooser
+    with a notice of its own: the profile was left open, and what to do. The usual case keeps its code and words."""
+
+    LEFT_OPEN = ("rollback", "record-missing", "wrong-container", "storage-failed")
+    WORDS: ClassVar[dict] = {
+        "en": ("so it was left open.", "Lock the profile, or check what is mounted at its folder.", "Nothing was opened"),
+        "pt_BR": (
+            "então ele ficou aberto.",
+            "Bloqueie o perfil ou verifique o que está montado na pasta dele.",
+            "Nada foi aberto",
+        ),
+    }
+
+    def test_the_helper_answers_a_code_of_its_own_for_each_check_left_open(self):
+        from nulavio_launcher.vault import cli as vault_cli
+        from nulavio_launcher.vault import storage
+
+        self.assertEqual(tuple(vault_cli.LEFT_OPEN), self.LEFT_OPEN)
+        for code in (*self.LEFT_OPEN, "changed"):
+            with self.subTest(code):
+                error = storage.StorageError(code, "the check")
+                self.assertEqual(vault_cli.answer_code(error), code)  # the usual case: the code as it is
+                error.left_open = True
+                said = f"{code}-left-open" if code in self.LEFT_OPEN else "storage-failed-left-open"
+                self.assertEqual(vault_cli.answer_code(error), said)
+
+    def test_each_has_words_in_both_languages_that_say_it_was_left_open_and_what_to_do(self):
+        for name, (left, step, opened) in self.WORDS.items():
+            messages = locale(name)
+            for code in self.LEFT_OPEN:
+                with self.subTest(locale=name, code=code):
+                    text = messages[f"err_{code.replace('-', '_')}_left_open"]["message"]
+                    usual = messages[f"err_{code.replace('-', '_')}"]["message"]
+                    self.assertIn(left, text)
+                    self.assertIn(step, text)
+                    self.assertNotIn(opened, text)
+                    if code != "storage-failed":  # the check's reason first, as its usual words say it
+                        self.assertTrue(text.startswith(usual.split(". ")[0] + ". "), text)
+                        self.assertIn(opened, usual)  # the usual case keeps its words
+            restore = messages["err_record_missing_left_open"]["message"]
+            self.assertIn("(a pasta .vault: cipher/ junto com vault.json)" if name == "pt_BR" else "(its .vault folder:", restore)
+            self.assertLess(restore.index(step), restore.index("cipher/"))  # restored once it is closed
+
+    def test_the_chooser_says_it_for_any_of_them(self):
+        chooser = (SHELL / "chooser" / "chooser.mjs").read_text(encoding="utf-8")
+        ids = chooser[chooser.index("const IDS = [") :]
+        self.assertIn('"left-open"', ids[: ids.index("];")])
+        branch = chooser[chooser.index('} else if (code.endsWith("-left-open")) {') :]
+        self.assertIn('say(t("left-open"), "error");', branch[: branch.index("} else if", 1)])
+        for name, ftl_name in (("en", "en-US"), ("pt_BR", "pt-BR")):
+            left, step, opened = self.WORDS[name]
+            lines = (SHELL / "l10n" / ftl_name / "nulavio" / "chooser.ftl").read_text(encoding="utf-8").splitlines()
+            line = next(line for line in lines if line.startswith("nulavio-chooser-left-open ="))
+            with self.subTest(locale=name):
+                self.assertIn(left, line)
+                self.assertIn(step, line)
+                self.assertNotIn(opened, line)
 
 
 @requires_node

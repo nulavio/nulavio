@@ -30,6 +30,7 @@ nulavio-chooser-gone-headline = This profile no longer exists
 nulavio-chooser-gone = It may have been deleted. Nothing was changed.
 nulavio-chooser-unread-headline = This profile could not be read
 nulavio-chooser-unexpected = Something went wrong. Nothing was changed.
+nulavio-chooser-left-open = This profile did not pass Nulavio's check as it was unlocked, and Nulavio could not close it after that check, so it was left open. Lock the profile, or check what is mounted at its folder.
 nulavio-chooser-recovery-finished = A recovery code replacement left unfinished earlier is now finished: the new code opens this profile, the previous one no longer does.
 nulavio-chooser-recovery-undone = A recovery code replacement left unfinished earlier was undone: the previous code still opens this profile, the new one does not. To get a new one, replace it again under the profile's unlock methods.
 nulavio-chooser-recovery-unsettled = A recovery code replacement left unfinished earlier could not be settled now: both codes still open this profile. It is tried again the next time the profile is unlocked from locked.
