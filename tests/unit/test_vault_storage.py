@@ -13953,7 +13953,7 @@ class VisibleVolumeTest(StorageCase):
     def test_a_forced_lock_whose_open_of_the_folder_finds_nothing_after_its_volume_went_refuses_a_cover(self):
         self._lock_with_no_open_of_the_folder_after_its_volume_went(with_engine=False)
 
-    def test_a_forced_lock_whose_open_of_the_folder_finds_nothing_reads_no_engines_lock_in_a_cover(self):
+    def test_a_forced_lock_whose_open_of_the_folder_finds_nothing_refuses_a_cover_with_an_engine_in_it(self):
         self._lock_with_no_open_of_the_folder_after_its_volume_went(with_engine=True)
 
     def _covered_bare_profile(self) -> tuple[profile.Profile, Path]:
