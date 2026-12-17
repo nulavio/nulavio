@@ -1245,7 +1245,8 @@ class Container:
         the check reads and writes the record in the volume or not at all. A volume whose folder cannot be opened
         is not checked, so it is refused, and unmounted when the profile's own volume alone is at P (#1011 review,
         round 2; its source too since #801), looked at through an O_PATH handle on P that the clean-up compares
-        (#991). The table
+        (#991); otherwise nothing is unmounted and the refusal is logged (`vault.unlock-cleanup-refused`, "no-handle"
+        when that handle cannot be taken, "not-own-volume" when it reaches anything else). The table
         is read once before the handle too: another file system already at P is refused without opening it, so a FUSE
         mount whose directory open never answers does not hold the state lock (round 3). Another encrypted folder's
         volume is refused and left mounted like another file system: it is not the profile's to unmount (#801)."""
@@ -1257,15 +1258,18 @@ class Container:
         except OSError as exc:
             anchor = self._anchor()  # O_PATH: it opens nothing in the file system it reaches
             try:
-                own = anchor is not None and self.own_volume_refusal(anchor) is None
+                refusal = None if anchor is None else self.own_volume_refusal(anchor)
             except BaseException:
                 os.close(anchor)
                 raise
-            if own:
+            if anchor is None:
+                log.event("vault.unlock-cleanup-refused", code="no-handle")
+            elif refusal is None:
                 with contextlib.suppress(StorageError, subprocess.SubprocessError, OSError):
                     self._unmount_checked(anchor)
-            elif anchor is not None:
+            else:
                 os.close(anchor)
+                log.event("vault.unlock-cleanup-refused", code="not-own-volume")
             raise StorageError("storage-failed", type(exc).__name__) from None
         try:
             refusal = self.own_volume_refusal(volume)  # the mount this handle reached, not only the table (#992)
@@ -1315,7 +1319,9 @@ class Container:
         keeps it busy, and later attempts compare with the id it had. Anything else is refused: nothing is unmounted,
         the volume stays mounted, `vault.unlock-cleanup-refused` is logged with a code ("other-mount", "not-own-volume",
         "mount-id-unreadable" when an id cannot be read, as two unreadable ids are not one mount, or "no-handle" when
-        P cannot be opened), and this raises "storage-failed", which the unlock leaves under the check's own error.
+        P cannot be opened; _already_open() logs "no-handle" and "not-own-volume" itself when it has no handle to give
+        this, or one that reaches something else), and this raises "storage-failed", which the unlock leaves under the
+        check's own error.
         With nothing at P (a folder above it renamed aside), unmount() runs no fusermount, and after a first attempt
         none more while no gocryptfs volume is at P; nothing is refused or logged then. Between that comparison and
         fusermount's own lookup of P is a window no path-only tool closes (R98)."""

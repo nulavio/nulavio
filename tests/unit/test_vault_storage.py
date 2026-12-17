@@ -14367,6 +14367,50 @@ class UnlockCleanUpTest(StorageCase):
         self.assertIn(str(aside), storage.mounted_paths())  # and the volume, decrypted, where it was moved
         self.assertEqual(self._refusals(events), ["other-mount"])
 
+    def test_an_open_volume_that_cannot_be_opened_logs_the_clean_up_it_refuses(self):
+        # _already_open(): the open of the volume for its check failed, and the O_PATH handle on P that the clean-up
+        # would compare could not be taken ("no-handle"), or reached something other than the profile's own volume
+        # alone ("not-own-volume"). Nothing is unmounted, the error is the open's, and the refusal is logged.
+        prof, _ = self.encrypted_profile()
+        box = profiles.container(prof)
+        self.addCleanup(profiles.unlock(prof, password=PASSWORD).lock)
+        again = box.load_vault()
+        again.unlock_password(PASSWORD)
+        self.addCleanup(again.lock)
+        real_open, real_refusal = os.open, storage.Container.own_volume_refusal
+
+        def opening(path, flags, *args, **kwargs):  # the open of the volume for its check
+            if os.fspath(path) == os.fspath(prof.path) and flags == os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), os.fspath(path))
+            return real_open(path, flags, *args, **kwargs)
+
+        def refusal(this, *args, **kwargs):  # a handle on P reaches something other than the volume alone
+            return "another file system" if len(args) == 1 else real_refusal(this, *args, **kwargs)
+
+        for case, code in (("no handle", "no-handle"), ("not own", "not-own-volume")):
+            with self.subTest(case):
+                events: list = []
+                patched = (
+                    mock.patch.object(storage.Container, "_anchor", return_value=None)
+                    if case == "no handle"
+                    else mock.patch.object(storage.Container, "own_volume_refusal", autospec=True, side_effect=refusal)
+                )
+                with (
+                    self._fusermounts() as ran,
+                    patched,
+                    mock.patch.object(storage.os, "open", side_effect=opening),
+                    mock.patch.object(log, "event", lambda name, _events=events, **fields: _events.append((name, fields))),
+                    self.assertRaises(storage.StorageError) as ctx,
+                ):
+                    box.mount(again)
+                self.assertEqual((ctx.exception.code, str(ctx.exception)), ("storage-failed", "PermissionError"))
+                self.assertEqual(ran, [])  # nothing was unmounted
+                self.assertTrue(self._volume_at(box))
+                self.assertEqual(box.mount_kinds(strict=True), (True, False))  # still the profile's own volume alone
+                self.assertEqual(self._refusals(events), [code])
+        box.unmount()
+        self.assertFalse(box.mounted())
+
 
 if __name__ == "__main__":
     unittest.main()
