@@ -14290,23 +14290,37 @@ class UnlockCleanUpTest(StorageCase):
                 self.assertFalse(box.mounted())
 
     def test_the_clean_up_unmounts_nothing_when_the_volumes_mount_id_cannot_be_read(self):
-        # Two unreadable ids are not one mount (#1502): the refused volume is left mounted, and decrypted.
+        # Two unreadable ids are not one mount (#1502): the refused volume is left mounted, and decrypted. While ids
+        # still cannot be read, it reads as unlocked with another file system there, so `nulavio run` refuses it, and an
+        # unlock of it is refused before any check; once they can be read again, it reads as open (R98).
         for open_first in (False, True):
             with self.subTest(open_first=open_first):
                 unreadable = mock.patch.object(storage, "_mount_id", return_value=None)
                 started: list = []
                 try:
-                    _prof, box, error, events = self._failed_check(
+                    prof, box, error, events = self._failed_check(
                         open_first=open_first,
                         cover=lambda _prof, started=started, unreadable=unreadable: started.append(unreadable.start()),
                         name=f"work-{open_first:d}",
                     )
+                    self.assertEqual(box.mount_kinds(strict=True), (True, True))  # `nulavio run` refuses
+                    shown = profiles.status(prof)
+                    self.assertFalse(shown["locked"])
+                    self.assertTrue(shown.get("other_mount"))
+                    with (
+                        mock.patch.object(storage.Container, "_check_state", autospec=True) as check,
+                        self.assertRaises(storage.StorageError) as again,
+                    ):
+                        profiles.unlock(prof, password=PASSWORD)
+                    self.assertEqual(again.exception.code, "storage-failed")
+                    check.assert_not_called()
                 finally:
                     if started:
                         unreadable.stop()
                 self.assertEqual(error.code, "rollback")
                 self.assertTrue(self._volume_at(box))
                 self.assertEqual(self._refusals(events), ["mount-id-unreadable"])
+                self.assertEqual(box.mount_kinds(strict=True), (True, False))  # read as open: no new check
                 box.unmount()  # by hand, for the next round
                 self.assertFalse(box.mounted())
 
