@@ -760,9 +760,9 @@ class VaultLeftOpenTest(unittest.TestCase):
 
     LEFT_OPEN = ("rollback", "record-missing", "wrong-container", "storage-failed")
     WORDS: ClassVar[dict] = {
-        "en": ("so it was left open.", "Lock the profile, or check what is mounted at its folder.", "Nothing was opened"),
+        "en": ("so it was left unlocked.", "Lock the profile, or check what is mounted at its folder.", "Nothing was opened"),
         "pt_BR": (
-            "então ele ficou aberto.",
+            "então ele ficou desbloqueado.",
             "Bloqueie o perfil ou verifique o que está montado na pasta dele.",
             "Nada foi aberto",
         ),

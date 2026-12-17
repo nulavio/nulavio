@@ -144,12 +144,12 @@ MESSAGES = {
 }
 
 # An unlock whose generation check failed and whose clean-up refused to unmount the volume (#991), which it left mounted
-# and decrypted (VaultError.left_open, #1570): the check's reason, then that the profile was left open, never that
+# and decrypted (VaultError.left_open, #1570): the check's reason, then that the profile was left unlocked, never that
 # nothing was opened, and what to do. Keyed by the check's codes; any other is said as "storage-failed" (answer_code).
 # The Shell's words for the helper's `<code>-left-open` are err_<code>_left_open; the chooser has one notice for all.
 _LEFT_OPEN = (
-    "Nulavio could not close the profile after that check, so it was left open: lock the profile, or check what is "
-    "mounted at its folder"
+    "Nulavio could not lock the profile again after that, so it was left unlocked: lock it (`nulavio vault lock`), or "
+    "check what is mounted at its folder"
 )
 LEFT_OPEN = {
     "rollback": f"the profile's key file is older than the profile (restored from a backup?); {_LEFT_OPEN}",
@@ -372,8 +372,10 @@ def unlock_for_run(prof: profile.Profile, *, password_stdin: bool = False):
         try:
             return profiles.unlock(prof, keyring=keyring())
         except VaultError as exc:
-            # An entry refused beside the profile refuses the password the same way: said once (#1121 review).
-            if "password" not in methods or exc.code in STAGING_CODES or names_entry(exc):
+            # An entry refused beside the profile refuses the password the same way: said once (#1121 review). So is an
+            # unlock left unlocked after its failed check (#1570): a password cannot pass that check, and its own try
+            # would end with other words.
+            if "password" not in methods or exc.code in STAGING_CODES or names_entry(exc) or exc.left_open:
                 raise
             _err(f"{refusal(exc, exc.code)}; asking for the password instead")
     if "password" not in methods:

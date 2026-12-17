@@ -8912,6 +8912,35 @@ class InterruptedMigrationTest(StorageCase):
                 self.assertIs(ctx.exception, refused)
                 self.assertEqual((unlock.call_count, read_secret.call_count, stderr.getvalue()), (1, 0, ""))
 
+    def test_nulavio_run_does_not_ask_for_the_password_past_an_unlock_left_unlocked(self):
+        # #1570 review: a keyring unlock whose failed check left the volume mounted (a refused clean-up) was said, then
+        # "asking for the password instead": a password cannot pass that check, and its own try, refused before any
+        # check with the volume still there, ended with words that said nothing was changed. Raised as it is now.
+        prof = profile.create("keyed-left")
+        box = mock.Mock()
+        box.load_vault.return_value.envelopes.return_value = [mock.Mock(method="os-keyring"), mock.Mock(method="password")]
+        for left_open in (True, False):
+            with self.subTest(left_open=left_open):
+                refused = storage.StorageError("rollback", "vault.json is older than the profile it protects")
+                refused.left_open = left_open
+                stderr = io.StringIO()
+                with (
+                    mock.patch.object(vault_cli.profiles, "container", return_value=box),
+                    mock.patch.object(vault_cli.profiles, "unlock", side_effect=[refused, "unlocked"]) as unlock,
+                    mock.patch.object(vault_cli, "keyring"),
+                    mock.patch.object(vault_cli, "read_secret", return_value="secret") as read_secret,
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    if left_open:
+                        with self.assertRaises(storage.StorageError) as ctx:
+                            vault_cli.unlock_for_run(prof)
+                        self.assertIs(ctx.exception, refused)
+                        self.assertEqual((unlock.call_count, read_secret.call_count, stderr.getvalue()), (1, 0, ""))
+                    else:  # the usual failed check still falls back to the password, as before
+                        self.assertEqual(vault_cli.unlock_for_run(prof), "unlocked")
+                        self.assertEqual((unlock.call_count, read_secret.call_count), (2, 1))
+                        self.assertIn("asking for the password instead", stderr.getvalue())
+
 
 INTERRUPTED_REKEY = """
 import os, signal, sys
@@ -14145,11 +14174,11 @@ class UnlockCleanUpTest(StorageCase):
         with mock.patch.object(storage.subprocess, "run", side_effect=run):
             yield ran
 
-    def _failed_check(self, *, open_first: bool, cover=None, name: str = "work", made=None):
-        """Unlock a protected profile whose generation check fails ("rollback") after it called `cover(prof)`.
-        `open_first`: the profile is already open (the unlock's shortcut, _already_open), else the unlock mounts the
-        volume itself. `made`: called once the profile is made. Returns the profile, its container, the error and the
-        events logged."""
+    def _failed_check(self, *, open_first: bool, cover=None, name: str = "work", made=None, raised=None):
+        """Unlock a protected profile whose generation check fails ("rollback", or `raised` when given) after it called
+        `cover(prof)`. `open_first`: the profile is already open (the unlock's shortcut, _already_open), else the unlock
+        mounts the volume itself. `made`: called once the profile is made. Returns the profile, its container, the
+        error and the events logged."""
         prof, _ = self.encrypted_profile(name)
         if made is not None:
             made()
@@ -14161,6 +14190,8 @@ class UnlockCleanUpTest(StorageCase):
         def check(_box, _vault, *_args, **_kwargs):
             if cover is not None:
                 cover(prof)
+            if raised is not None:
+                raise raised
             raise storage.StorageError("rollback", "vault.json is older than the profile it protects")
 
         events: list = []
@@ -14448,6 +14479,27 @@ class UnlockCleanUpTest(StorageCase):
             self.assertEqual(vault_cli._api(argparse.Namespace()), 0)
         return json.loads(out.getvalue())
 
+    def test_a_damaged_record_after_a_refused_clean_up_is_said_storage_failed_left_unlocked(self):
+        # #1570 review: a check that fails with an OSError or ValueError (a damaged state.json, say) is said as
+        # "storage-failed"; after a refused clean-up that error is marked too, and the helper answers
+        # "storage-failed-left-open". Both places that turn such an error into "storage-failed": a fresh unlock (mount)
+        # and an unlock of the open profile (_already_open).
+        for open_first in (False, True):
+            with self.subTest(open_first=open_first):
+                _prof, _box, error, events = self._failed_check(
+                    open_first=open_first,
+                    cover=lambda prof: self._swap_cover(prof.path),
+                    name=f"damaged-{open_first:d}",
+                    raised=ValueError("state.json is not JSON"),
+                )
+                self.assertEqual(error.code, "storage-failed")
+                self.assertEqual(self._refusals(events), ["other-mount"])
+                self.assertTrue(self._left_open(error))
+                self.assertEqual(vault_cli.answer_code(error), "storage-failed-left-open")
+                self.assertEqual(vault_cli.refusal(error, "fallback"), vault_cli.LEFT_OPEN["storage-failed"])
+        _prof, _box, usual, _events = self._failed_check(open_first=False, name="damaged-usual", raised=ValueError("x"))
+        self.assertEqual((usual.code, self._left_open(usual)), ("storage-failed", False))
+
     def test_after_a_refused_clean_up_the_unlocks_error_says_the_profile_was_left_open(self):
         # #1570: a refused clean-up leaves the volume mounted and decrypted, and the unlock still fails with the check's
         # own error, whose words said that nothing was opened: in the CLI (refusal(), what `nulavio vault unlock` and
@@ -14465,7 +14517,9 @@ class UnlockCleanUpTest(StorageCase):
                 said = vault_cli.refusal(error, "fallback")
                 self.assertEqual(said, vault_cli.LEFT_OPEN["rollback"])
                 self.assertTrue(said.startswith("the profile's key file is older than the profile (restored from a backup?); "))
-                self.assertIn("so it was left open: lock the profile, or check what is mounted at its folder", said)
+                self.assertIn(
+                    "so it was left unlocked: lock it (`nulavio vault lock`), or check what is mounted at its folder", said
+                )
                 self.assertNotIn("nothing was opened", said)
 
         usual_prof, _ = self.encrypted_profile("api-usual")
