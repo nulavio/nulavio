@@ -13902,7 +13902,8 @@ class VisibleVolumeTest(StorageCase):
         decoy = []
 
         def swap():
-            subprocess.run(["fusermount3", "-u", "-z", str(prof.path)], check=True, capture_output=True)
+            tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
+            subprocess.run([tool, "-u", "-z", str(prof.path)], check=True, capture_output=True)
             decoy.append(self._engine_in(self._cover_parent(prof)))
 
         real = profiles._hold_folder_or_refuse
@@ -13934,7 +13935,8 @@ class VisibleVolumeTest(StorageCase):
         decoy = []
 
         def held(*args, **kwargs):
-            subprocess.run(["fusermount3", "-u", "-z", str(prof.path)], check=True, capture_output=True)
+            tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
+            subprocess.run([tool, "-u", "-z", str(prof.path)], check=True, capture_output=True)
             hidden = self._cover_parent(prof)
             decoy.append(self._engine_in(hidden) if with_engine else None)
             return None  # the cover answers ENOENT to that one open
