@@ -560,7 +560,8 @@ function unlockDialog(document, profile, state, texts) {
         } else if (UNAVAILABLE.has(code)) {
           say(t("storage-missing"), "error");
         } else if (code.endsWith("-left-open")) {
-          // Its check failed and the clean-up left the volume mounted (#1570): said as left unlocked, not as unexpected.
+          // Refused, and the clean-up left the volume mounted (#1570): said as left unlocked, not as unexpected. One notice
+          // for every code, which names no check: after storage-failed none may have run (#1571 review).
           console.error("Nulavio chooser: unlock", e);
           say(t("left-open"), "error");
         } else if (STAGING.has(code)) {

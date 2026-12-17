@@ -147,16 +147,16 @@ MESSAGES = {
 # and decrypted (VaultError.left_open, #1570): the check's reason, then that the profile was left unlocked, never that
 # nothing was opened, and what to do. Keyed by the check's codes; any other is said as "storage-failed" (answer_code).
 # The Shell's words for the helper's `<code>-left-open` are err_<code>_left_open; the chooser has one notice for all.
-_LEFT_OPEN = (
-    "Nulavio could not lock the profile again after the check, so it was left unlocked: lock it (`nulavio vault lock`), "
-    "or check what is mounted at its folder"
-)
+_LEFT_UNLOCKED = "so it was left unlocked: lock it (`nulavio vault lock`), or check what is mounted at its folder"
+_LEFT_OPEN = f"Nulavio could not lock the profile again after the check, {_LEFT_UNLOCKED}"
 LEFT_OPEN = {
     "rollback": f"the profile's key file is older than the profile (restored from a backup?); {_LEFT_OPEN}",
     "record-missing": f"the record inside the profile that its key file belongs with is missing; {_LEFT_OPEN}. Then "
     "restore the profile's encrypted files (its .vault folder: cipher/ with vault.json) together from a backup",
     "wrong-container": f"this key file belongs to another profile; {_LEFT_OPEN}",
-    "storage-failed": f"the profile's encrypted storage could not be checked; {_LEFT_OPEN}",
+    # No check may have run (a P that could not be opened, #1571 review): no "after the check" here.
+    "storage-failed": f"the profile's encrypted storage could not be checked; Nulavio could not lock the profile again, "
+    f"{_LEFT_UNLOCKED}",
 }
 
 # What a removal leaves behind, said where one is made (ADR 0015).

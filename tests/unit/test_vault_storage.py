@@ -14496,7 +14496,10 @@ class UnlockCleanUpTest(StorageCase):
                 self.assertEqual(self._refusals(events), ["other-mount"])
                 self.assertTrue(self._left_open(error))
                 self.assertEqual(vault_cli.answer_code(error), "storage-failed-left-open")
-                self.assertEqual(vault_cli.refusal(error, "fallback"), vault_cli.LEFT_OPEN["storage-failed"])
+                said = vault_cli.refusal(error, "fallback")
+                self.assertEqual(said, vault_cli.LEFT_OPEN["storage-failed"])
+                # no check may have run for storage-failed (a P that could not be opened): none named (#1571 review)
+                self.assertIn("Nulavio could not lock the profile again, so it was left unlocked: lock it", said)
         _prof, _box, usual, _events = self._failed_check(open_first=False, name="damaged-usual", raised=ValueError("x"))
         self.assertEqual((usual.code, self._left_open(usual)), ("storage-failed", False))
 
