@@ -1305,8 +1305,10 @@ class Container:
         maintainer's decision of 2026-12-17). `anchor`: a handle on P that reached the volume, taken right after the
         unlock mounted it or the one its check used; this closes it.
 
-        fusermount takes only a path and unmounts the top mount there, so a file system mounted over P (or over a
-        folder above P) meanwhile would go in the volume's place. Right before every fusermount (each attempt and the
+        fusermount takes only a path and unmounts the mount a lookup of P reaches, so a file system mounted over P
+        meanwhile, or at a P made again after a folder above it was renamed aside (no privilege needed), would go in the
+        volume's place; a cover over a folder above P would not (fusermount unmounts P's last name inside P's parent),
+        and is refused like the rest. Right before every fusermount (each attempt and the
         detach) a new handle on P is taken and its mount id compared with the anchor's (_mount_id), and the mount it
         reaches must be the profile's own volume alone at P (own_volume_refusal()). The first comparison is made while
         the anchor is held, so its id is still that mount's; the anchor is then closed, as a handle held on the volume
@@ -1314,7 +1316,9 @@ class Container:
         the volume stays mounted, `vault.unlock-cleanup-refused` is logged with a code ("other-mount", "not-own-volume",
         "mount-id-unreadable" when an id cannot be read, as two unreadable ids are not one mount, or "no-handle" when
         P cannot be opened), and this raises "storage-failed", which the unlock leaves under the check's own error.
-        Between that comparison and fusermount's own lookup of P is a window no path-only tool closes (R98)."""
+        With nothing at P, or after an attempt no gocryptfs volume there (a P made again), unmount() runs no fusermount
+        and nothing is refused. Between that comparison and fusermount's own lookup of P is a window no path-only tool
+        closes (R98)."""
         held = [anchor] if anchor is not None else []
         try:
             expected = _mount_id(anchor) if anchor is not None else None
@@ -1355,7 +1359,7 @@ class Container:
         if reached != expected:
             return (
                 "other-mount",
-                "another file system was mounted over the profile's volume or a folder above it: nothing was unmounted",
+                "a lookup of the profile's folder reaches another file system than its volume: nothing was unmounted",
             )
         return ("not-own-volume", refusal) if refusal else None
 
