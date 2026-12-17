@@ -643,7 +643,10 @@ class ConfinedMigrationLockTest(unittest.TestCase):
                     storage.recover_interrupted(self.path)
             finally:
                 self.staging.rmdir()
-            if sodium.available():
+            # Reported on its own: without libsodium the undo is still checked, and this part is a skipped subtest.
+            with self.subTest("a protection waits for the start"):
+                if not sodium.available():
+                    self.skipTest("needs libsodium (the protection's key file)")
                 protection = self.protect("none")  # the whole protection, stopped nowhere
                 waits = harness.wait_until(
                     lambda: harness.flock_by(protection.pid, self.lock, waiting=True) or protection.poll() is not None,
@@ -663,9 +666,10 @@ class ConfinedMigrationLockTest(unittest.TestCase):
         self.assertTrue(hold._handed, "the hold was let go without our engine holding P")
         self.assertEqual(self.prof.running_pid(strict=True), pid)
         if protection is not None:
-            _out, err = protection.communicate(timeout=120)
-            self.assertEqual(protection.returncode, 1, err)
-            self.assertIn(f"ProfileInUse: profile '{self.NAME}' is open (pid {pid})", err)
+            with self.subTest("a protection waits for the start"):
+                _out, err = protection.communicate(timeout=120)
+                self.assertEqual(protection.returncode, 1, err)
+                self.assertIn(f"ProfileInUse: profile '{self.NAME}' is open (pid {pid})", err)
         # Only now: the protection that waited wakes on the file the hold removed, makes the name again to lock it
         # (storage._migration_lock), sees the engine and removes it as it refuses.
         self.assertFalse(os.path.lexists(self.lock))
