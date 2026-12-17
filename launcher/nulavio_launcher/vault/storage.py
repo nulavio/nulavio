@@ -2534,7 +2534,7 @@ def recover_interrupted(path: Path, *, removed: list | None = None, wait: float 
     it carries engine patch 0018, or `nulavio run --confined` starts it (any engine): a 0018 engine cannot lock P while
     this lock is held, and a confined start's launcher holds it on the host from before it looks inside P until its
     engine holds P's lock (#1561), since inside bubblewrap the engine sees only an in-memory folder beside P. A restart
-    that the browser makes inside the sandbox is not coordinated so: the new engine takes only that in-memory lock
+    that the browser makes inside the sandbox is not coordinated so: the new engine takes at most that in-memory lock
     (R97). A missing P is refused at once; an existing P is tried again for up to 5 seconds, then the settled P is
     opened or refused.
     Finishing deletes only the staged copy, which no engine uses.
