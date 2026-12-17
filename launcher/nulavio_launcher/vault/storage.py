@@ -990,12 +990,15 @@ class Container:
         An unmount waits (unmount()): a holder that looked while the volume was still mounted, just before this
         unmount took it away, has nothing left to do but let the lock go, and its look found nothing to repair. A
         holder still there after the wait looks after this unmount, and finds the folder bare (#926 review, round
-        2). `handle`: the folder to repair, as _lock_bare_mountpoint() takes it."""
+        2). `handle`: the folder to repair, as _lock_bare_mountpoint() takes it. With one, the lock's own repair on
+        release (_lock_bare_if_locked), which opens P by its path, is left out: the folder was repaired through the
+        handle, and what is at P by then may be another folder, or a file system mounted over a folder above P, that
+        the caller never checked (#1496 review)."""
         if self._lock_owner == threading.get_ident():  # this call runs under the lock already (a lock after exit)
             self._lock_bare_mountpoint(handle)
             return
         try:
-            with self._state_lock(wait=wait):
+            with self._state_lock(wait=wait, repair=handle is None):
                 self._lock_bare_mountpoint(handle)  # checks, through its handle, that nothing is mounted there now
         except StorageError as exc:
             if exc.code == "busy":
@@ -1346,13 +1349,16 @@ class Container:
             os.close(volume)
 
     @contextlib.contextmanager
-    def _state_lock(self, wait: float = 120.0, cancelled=None):
+    def _state_lock(self, wait: float = 120.0, cancelled=None, repair: bool = True):
         """One process at a time checks and writes the generation, or changes the unlock methods:
         two that each started from the same key file would otherwise both save "the next"
         generation, and the second would bring back what the first removed.
 
         `cancelled` (mount's): asked while the lock is held by another; when it answers true, StorageError
         ("cancelled") and the lock is not taken (#832). Only a hint: the caller asks it again under the lock.
+
+        `repair`: the bare folder's repair by P's path just before the lock goes (_lock_bare_if_locked); false for a
+        holder that repaired the folder through a handle it checked (_lock_bare_unless_busy, #1496 review).
 
         P.vault is checked first (check_root), and the lock file must be a regular file of this user's with no
         other name: one put back with a broader mode is made 0600, as the phone request's lock is (#841, I9)."""
@@ -1385,7 +1391,8 @@ class Container:
                 yield
             finally:
                 self._lock_owner = owner
-                self._lock_bare_if_locked()  # before the lock goes: a call that found it held left the folder to this
+                if repair:
+                    self._lock_bare_if_locked()  # before the lock goes: a call that found it held left the folder to this
         finally:
             os.close(fd)  # releases the lock, also when the process dies
 

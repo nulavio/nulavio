@@ -13681,15 +13681,16 @@ class VisibleVolumeTest(StorageCase):
 
         return mock.patch.object(owner, name, side_effect=after, autospec=True)
 
-    def _decoy_at(self, prof: profile.Profile) -> tuple[Path, list, object]:
+    def _decoy_at(self, prof: profile.Profile, *, engine: bool = True) -> tuple[Path, list, object]:
         """A swap for _swap_after: P moved aside to `aside`, and a folder put at P with an engine of its own (its PID
-        in the list once made). Returns `aside`, that list and the swap."""
+        in the list once made; with `engine` false, an empty folder and None). Returns `aside`, that list and the
+        swap."""
         aside, decoy = prof.path.with_name(prof.path.name + ".checked"), []
 
         def swap():
             os.rename(prof.path, aside)
             prof.path.mkdir(mode=0o700)
-            decoy.append(self._engine_in(prof.path))
+            decoy.append(self._engine_in(prof.path) if engine else None)
 
         return aside, decoy, swap
 
@@ -13732,6 +13733,22 @@ class VisibleVolumeTest(StorageCase):
             profiles.lock(prof, force=True, wait=5)
         self.assertEqual(len(decoy), 1)
         self.assertTrue(self._alive(decoy[0]), "the engine of the folder put at P was signalled")
+        wait_for(lambda: not self._alive(checked))
+        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)  # the folder put at P: as it was
+        self.assertEqual(stat.S_IMODE(os.stat(aside).st_mode), 0o500)  # the checked folder: read-only
+
+    def test_a_forced_lock_of_a_bare_folder_leaves_a_folder_put_at_p_with_no_engine_as_it_is(self):
+        # #1496 review: the bare folder's repair after --force went through the checked handle, but under the state
+        # lock, whose release repaired P again by its path (_lock_bare_if_locked): a folder put at P after the look,
+        # with no engine in it to keep its mode, was made read-only too (a cover mounted then, its P). The holder that
+        # repaired through the handle now leaves the release's repair by path out.
+        prof, _ = self.encrypted_profile()
+        os.chmod(prof.path, 0o700)  # as a protection stopped before its mount leaves it (#1054)
+        checked = self._engine_in(prof.path)
+        aside, decoy, swap = self._decoy_at(prof, engine=False)
+        with self._swap_after(profiles, "_bare_folder_or_refuse", swap):
+            profiles.lock(prof, force=True, wait=5)
+        self.assertEqual(decoy, [None])
         wait_for(lambda: not self._alive(checked))
         self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)  # the folder put at P: as it was
         self.assertEqual(stat.S_IMODE(os.stat(aside).st_mode), 0o500)  # the checked folder: read-only

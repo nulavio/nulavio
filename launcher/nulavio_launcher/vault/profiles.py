@@ -311,8 +311,10 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     # One handle on P for the look at the stack there and every read of the engine's lock after it (#1496, the
     # maintainer's decision, item 2): the lock, the marks that decide a signal and the bare folder's repair go
     # through the handle whose mount was checked, never by P's path again, so a folder put at P or a file system
-    # mounted over a folder above P after the look is never what is read, signalled or made read-only. Nothing at P
-    # (gone, or a link put there since) is no engine's lock to read (item 3).
+    # mounted over a folder above P after the look is never what is read or signalled, nor, on the bare route, made
+    # read-only (the state lock's own repair by path is left out there, #1496 review). Nothing at P (gone, or a link
+    # put there since) is no engine's lock to read (item 3). The unmount that follows on the mounted route goes by
+    # P's path, as fusermount does, and so does the repair at its end (residual-risks.md, R95).
     held = _hold_folder_or_refuse(box, prof)
     try:
         if refused:
