@@ -383,7 +383,7 @@ def _start(args: argparse.Namespace, eng, prof, supervise: bool, box, hold) -> i
     if supervise or confined:
         # Supervised: the volume must stay mounted exactly as long as the engine runs. Confined: the launcher holds the
         # protection's lock until the engine holds the profile's (#1561), and stays bubblewrap's parent until it exits;
-        # unsupervised, it returns bubblewrap's exit status, and that browser (a plain profile's, or an open protected
+        # unsupervised, it returns bubblewrap's exit status, and that browser (a plain profile's, or an unlocked protected
         # one's) still outlives Ctrl+C and a closed terminal (its own session).
         output = None if args.engine_output else subprocess.DEVNULL
         previous = {}
