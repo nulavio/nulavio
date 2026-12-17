@@ -72,7 +72,8 @@ def _reused_pid(pid: int, lock: Path, profile_dir: Path, folder: int | None = No
     still holds the undo of an interrupted protection back until it exits.
 
     `folder`: a handle on the profile folder, through which the lock's age is read ("lock", never by path), as the
-    lock itself was read through it (#1496).
+    lock itself was read through it (#1496); the folder another profile's engine names is told from that held folder,
+    not from what `profile_dir`'s path leads to by then (#1496 review).
     """
     try:
         started = _start_time(pid)  # read once, for this profile's lock and another's (#1074 review)
@@ -83,10 +84,14 @@ def _reused_pid(pid: int, lock: Path, profile_dir: Path, folder: int | None = No
     try:
         exe = _executable_path(pid)
         argv = _command_line(pid)
+        # Read here, not in the bounded look's thread, which may outlive this call and the caller's handle; the held
+        # folder's lock was just read through it, unbounded, as here.
+        held = os.fstat(folder) if folder is not None else None
     except OSError:
         return False
     if Path(exe).name in ENGINE_NAMES:
-        return _engine_child(argv, exe, pid) or _another_profiles_engine(argv, profile_dir, pid, started)
+        mine = (held.st_dev, held.st_ino) if held is not None else None
+        return _engine_child(argv, exe, pid) or _another_profiles_engine(argv, profile_dir, pid, started, mine)
     # Any other executable is this profile's when it names the folder, as an argument or by `--profile=` (#1074 review).
     return str(profile_dir) not in argv and _profile_argument(argv) != str(profile_dir)
 
@@ -201,7 +206,9 @@ def _profile_argument(argv: list[str]) -> str | None:
     return None
 
 
-def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int, started: float) -> bool:
+def _another_profiles_engine(
+    argv: list[str], profile_dir: Path, pid: int, started: float, mine: tuple[int, int] | None = None
+) -> bool:
     """Whether process `pid`, started at `started`, is the engine of another profile than `profile_dir`: its command
     line opens an existing folder (an absolute path) that is not this one (compared as files, so a link or another
     spelling of this folder is this one), and that folder's own lock names `pid` and was made after it started (with the
@@ -220,11 +227,14 @@ def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int, start
     That folder is looked at in a thread of its own, for at most `LOOK_SECONDS` (`_bounded_look`, #1086): on a network
     mount whose server no longer answers (NFS `hard`, SSHFS), opening or reading it does not return, and the command
     (`vault status`, with the protection's lock held) would wait as long. A look that does not end in time is not this
-    process either, the safe side."""
+    process either, the safe side.
+
+    `mine`: this profile folder's device and inode, from a handle the caller holds on it (#1496 review), compared
+    with in place of what `profile_dir`'s path leads to."""
     named = _profile_argument(argv)
     if not named or not os.path.isabs(named):
         return False
-    return _bounded_look(lambda: _another_profiles_folder(named, profile_dir, pid, started)) is True
+    return _bounded_look(lambda: _another_profiles_folder(named, profile_dir, pid, started, mine)) is True
 
 
 _Answer = TypeVar("_Answer")
@@ -263,16 +273,21 @@ _look_guard = threading.Lock()
 _pending_look: threading.Thread | None = None
 
 
-def _another_profiles_folder(named: str, profile_dir: Path, pid: int, started: float) -> bool:
+def _another_profiles_folder(
+    named: str, profile_dir: Path, pid: int, started: float, mine: tuple[int, int] | None = None
+) -> bool:
     """The look at the folder `named` for `_another_profiles_engine`, in its own thread: what that says. An error
-    anywhere is not this process."""
+    anywhere is not this process. `mine`: as `_another_profiles_engine` takes it; without, `profile_dir` by its path."""
     try:
         folder = os.open(named, os.O_PATH | os.O_DIRECTORY)
     except OSError:
         return False
     try:
-        there, mine = os.fstat(folder), os.stat(profile_dir)
-        if (there.st_dev, there.st_ino) == (mine.st_dev, mine.st_ino):
+        there = os.fstat(folder)
+        if mine is None:
+            here = os.stat(profile_dir)
+            mine = (here.st_dev, here.st_ino)
+        if (there.st_dev, there.st_ino) == mine:
             return False
         holder = parentlock_holder(folder)
         if holder is not None and (not holder[0] or holder[1]):
