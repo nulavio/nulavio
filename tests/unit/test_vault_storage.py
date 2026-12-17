@@ -13861,10 +13861,12 @@ class VisibleVolumeTest(StorageCase):
             mock.patch.object(profiles, "recover_interrupted", side_effect=AssertionError("settled")),
             mock.patch.object(profiles, "recover_rekey", side_effect=AssertionError("settled")),
             mock.patch.object(profile.Profile, "running_pid", side_effect=AssertionError("read through the cover")),
+            mock.patch.object(log, "event") as event,
             self.assertRaises(profiles.OtherFileSystem) as ctx,
         ):
             profiles.lock(prof, force=True)
         self.assertEqual(ctx.exception.code, "storage-failed")
+        event.assert_any_call("vault.closing-not-settled", profile=prof.name)  # what was not settled is in the log
 
     def test_a_plain_profile_under_a_cover_is_still_not_encrypted_first(self):
         # #1496, item 1, the pinned order: the look _container() now makes first when closing does not raise. A plain
