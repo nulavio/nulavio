@@ -978,7 +978,7 @@ class Container:
             pass
         self._clear_maintenance()
 
-    def _lock_bare_unless_busy(self, wait: float = 0) -> None:
+    def _lock_bare_unless_busy(self, wait: float = 0, handle: int | None = None) -> None:
         """_lock_bare_mountpoint() under the state lock, waiting `wait` seconds at most for it. mount() holds that
         lock while the folder is writable for fusermount (between its fchmod to 0700 and the mount): a launcher call
         on the locked profile then (`status`, the chooser, another unlock) or the end of a lock just before would make
@@ -990,17 +990,17 @@ class Container:
         An unmount waits (unmount()): a holder that looked while the volume was still mounted, just before this
         unmount took it away, has nothing left to do but let the lock go, and its look found nothing to repair. A
         holder still there after the wait looks after this unmount, and finds the folder bare (#926 review, round
-        2)."""
+        2). `handle`: the folder to repair, as _lock_bare_mountpoint() takes it."""
         if self._lock_owner == threading.get_ident():  # this call runs under the lock already (a lock after exit)
-            self._lock_bare_mountpoint()
+            self._lock_bare_mountpoint(handle)
             return
         try:
             with self._state_lock(wait=wait):
-                self._lock_bare_mountpoint()  # checks, through its handle, that nothing is mounted there now
+                self._lock_bare_mountpoint(handle)  # checks, through its handle, that nothing is mounted there now
         except StorageError as exc:
             if exc.code == "busy":
                 return
-            self._lock_bare_mountpoint()
+            self._lock_bare_mountpoint(handle)
 
     def _lock_bare_if_locked(self) -> None:
         """Under the state lock, just before it is let go: the folder 0500 when the profile is protected and nothing
@@ -1015,7 +1015,7 @@ class Container:
             if self.exists() and self.mountpoint.is_dir() and not self.mounted():
                 self._lock_bare_mountpoint()
 
-    def _lock_bare_mountpoint(self) -> None:
+    def _lock_bare_mountpoint(self, handle: int | None = None) -> None:
         """The profile's folder read-only (0500), through a handle on the folder itself and only when no volume is
         mounted on it. Its path reaches the root of a volume mounted there, and gocryptfs keeps that root's mode as
         the mode of P.vault/cipher: a chmod by path just after another request unlocked the profile would leave its
@@ -1031,8 +1031,12 @@ class Container:
         The handle's mount is compared with its parent's, by device and by mount id (#991, point 3): a bind mount at P
         from the same disk has the parent's device, and its source folder was made 0500 (one left at P once a volume
         over it was unmounted, or one detached between the handle and the look). A mount id that cannot be read leaves
-        the folder as it is, logged as `vault.bare-folder-unchecked`."""
-        bare = os.open(self.mountpoint, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+        the folder as it is, logged as `vault.bare-folder-unchecked`.
+
+        `handle`: a handle on P that the caller holds and has checked (a lock of a bare folder, #1496), used in place
+        of a new one opened by P's path, so the folder repaired is the one whose engine's lock was read; the checks
+        above still run on it. The caller closes it."""
+        bare = os.dup(handle) if handle is not None else os.open(self.mountpoint, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             if os.fstat(bare).st_dev == os.stat(self.mountpoint.parent).st_dev and self._on_parent_mount(bare):
                 if _engine_in_bare(bare):

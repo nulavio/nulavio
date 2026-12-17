@@ -1687,6 +1687,7 @@ class ProfileTest(TempHome):
 
         prof = self.make()
         box = mock.Mock()
+        box.mountpoint = prof.path  # the folder the lock holds a handle on and reads the engine's lock through (#1496)
         box.mounted.return_value = True
         box._look_at_mountpoint.return_value = storage.MountLook([], None, None)  # nothing hides P (#992)
         tool = self.hold_parentlock(prof.path)
@@ -1709,6 +1710,7 @@ class ProfileTest(TempHome):
         from nulavio_launcher.vault import profiles
 
         box = mock.Mock()
+        box.mountpoint = prof.path  # the folder the lock holds a handle on and reads the engine's lock through (#1496)
         box.mounted.return_value = True
         box._look_at_mountpoint.return_value = storage.MountLook([], None, None)  # nothing hides P (#992)
         with (
