@@ -12741,19 +12741,33 @@ class StartHoldTest(unittest.TestCase):
         hold.release()
         self.assertTrue(self.free())
 
-    def test_a_link_at_p_that_leads_nowhere_or_into_a_loop_is_kept_as_named(self):
-        # Nothing can be started on it, and `nulavio run` says so, as before.
+    def test_a_link_at_p_that_cannot_be_followed_is_refused_before_any_lock(self):
+        # The folder it leads to may be one its own protection renamed away and is putting back under that folder's
+        # lock (mounted, then copied into): a lock beside the link's name would not wait for it.
         loop = self.tmp / "loop"
         loop.symlink_to(loop)
         (self.tmp / "nowhere").symlink_to(self.tmp / "nothing")
-        for link in (self.tmp / "nowhere", loop):
-            with self.subTest(link=link.name):
-                hold = storage.hold_for_start(link, protected=False)
-                self.addCleanup(hold.release)
-                self.assertEqual(hold.path, link)
-                self.assertTrue(os.path.lexists(link.with_name(link.name + ".migrating.lock")))
-                hold.release()
-                self.assertFalse(os.path.lexists(link.with_name(link.name + ".migrating.lock")))
+        renamed = self.tmp / "renamed"
+        renamed.symlink_to(self.path)
+        held = storage._migration_lock(self.path, wait=False)  # the protection's, the folder renamed away under it
+        self.path.rename(self.staging)
+        try:
+            for link in (self.tmp / "nowhere", loop, renamed):
+                with self.subTest(link=link.name):
+                    with self.assertRaises(storage.LinkUnresolved) as refused:
+                        storage.hold_for_start(link, protected=False, wait=0)
+                    self.assertEqual(refused.exception.code, "link-unresolved")
+                    said = vault_cli.refusal(refused.exception, str(refused.exception))
+                    self.assertEqual(said, vault_cli.MESSAGES["link-unresolved"])
+                    self.assertFalse(os.path.lexists(link.with_name(link.name + ".migrating.lock")))
+            self.assertEqual(os.stat(self.name).st_ino, os.fstat(held).st_ino)
+        finally:
+            self.staging.rename(self.path)
+            storage._release(self.path, held)
+        hold = storage.hold_for_start(renamed, protected=False)  # put back: locked beside it again
+        self.assertEqual(hold.path, self.path.resolve())
+        hold.release()
+        self.assertTrue(self.free())
 
     def test_a_parent_that_is_not_there_gives_a_hold_without_a_lock(self):
         missing = self.tmp / "gone" / "work"

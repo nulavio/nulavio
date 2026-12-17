@@ -2096,6 +2096,31 @@ class ConfinedStartHoldTest(TempHome):
             self.assert_let_go()
             undo()
 
+    def test_a_linked_profile_folder_that_cannot_be_followed_is_refused_before_any_lock(self):
+        # Its folder renamed away for a moment, as its own protection does under that folder's lock: the start is
+        # refused before it takes a lock beside the link's name, which would not wait for that protection.
+        folder = self.prof.path.with_name("elsewhere")
+        self.prof.path.rename(folder)
+        self.prof.path.symlink_to(folder.with_name("gone"))
+        with (
+            mock.patch.object(profile, "prepare_for_launch", side_effect=AssertionError("prepared")),
+            mock.patch.object(confine, "wrap", side_effect=AssertionError("wrapped")),
+        ):
+            for dry_run in (True, False):
+                with self.subTest(dry_run=dry_run):
+                    code, said = self.run_cli("--confined", dry_run=dry_run)
+                    self.assertEqual(code, 1, said)
+                    self.assertEqual(said, f"nulavio: {vault_cli.MESSAGES['link-unresolved']}\n")
+                    self.assertFalse(os.path.lexists(self.lock))
+                    self.assertFalse(os.path.lexists(folder.with_name("gone.migrating.lock")))
+        self.prof.path.unlink()
+        self.prof.path.symlink_to(folder)
+        with mock.patch.object(confine, "wrap", side_effect=self.wrapped):
+            code, said = self.run_cli("--confined")
+        self.assertEqual(code, 0, said)
+        self.assertFalse(os.path.lexists(self.lock))
+        self.assertFalse(os.path.lexists(folder.with_name("elsewhere.migrating.lock")))
+
     def test_an_unconfined_or_temporary_start_takes_no_hold(self):
         with (
             mock.patch.object(storage, "hold_for_start", side_effect=AssertionError("held")),

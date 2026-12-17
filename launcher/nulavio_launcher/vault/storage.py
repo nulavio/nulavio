@@ -1989,6 +1989,19 @@ class LinkTargetUnsettled(StorageError):
         )
 
 
+class LinkUnresolved(StorageError):
+    """A confined start of a P that is a link that cannot be followed to a folder (#1561): it leads nowhere, nowhere
+    this user can reach, or into a loop. Refused before any lock is taken: the folder it leads to may be one a
+    protection has renamed away for a moment, and is putting back under its own lock, which a lock beside the link's
+    name would not wait for. Nothing was started or changed."""
+
+    def __init__(self):
+        super().__init__(
+            "link-unresolved",
+            "this profile's folder is a link that cannot be followed to a folder: nothing was started or changed",
+        )
+
+
 def _descends_from(pid: int, ancestor: int) -> bool:
     """Whether `pid` is `ancestor` or one of its descendants, by the parents /proc names (at most 64 steps)."""
     for _step in range(64):
@@ -2072,8 +2085,9 @@ def _start_lock_base(path: Path) -> Path:
     run` follows), the folder it leads to. A protection never runs through a link at P (encrypt_existing refuses it);
     the one that can move that folder is the folder's own, by its profile name or by `nulavio vault --path`, which
     resolves it, and it locks beside the folder itself, as engine patch 0018 does (realpath). A link that leads nowhere,
-    nowhere this user can reach, or into a loop is kept as named, as before: nothing can be started on it, and `nulavio
-    run` says so."""
+    nowhere this user can reach, or into a loop is LinkUnresolved ("link-unresolved"), before any lock: the folder it
+    leads to may be one its own protection renamed away and is putting back (mounted, then copied into) under that
+    folder's lock, and a lock beside the link's name would not wait for it."""
     try:
         if not stat.S_ISLNK(os.lstat(path).st_mode):
             return path
@@ -2084,7 +2098,7 @@ def _start_lock_base(path: Path) -> Path:
     try:
         return resolved_folder(path, strict=True)
     except (OSError, UnresolvedFolder):
-        return path
+        raise LinkUnresolved() from None
 
 
 def hold_for_start(path: Path, *, protected: bool, wait: float | None = None) -> StartHold:
@@ -2093,8 +2107,9 @@ def hold_for_start(path: Path, *, protected: bool, wait: float | None = None) ->
     a staged folder that appeared since, or P.vault's key file come or gone (`protected`: there when it looked), is
     ChangedWhileStarting ("changed-while-starting"), and the lock is let go. A look that fails is "storage-failed".
 
-    A P that is a link is locked beside the folder it leads to (_start_lock_base), the hold's `path`; a staged entry
-    is looked for beside both, as patch 0018 does, and the key file beside P as named, where `nulavio run` looked.
+    A P that is a link is locked beside the folder it leads to (_start_lock_base), the hold's `path`, and one that
+    cannot be followed to a folder is LinkUnresolved ("link-unresolved") before any lock; a staged entry is looked
+    for beside both, as patch 0018 does, and the key file beside P as named, where `nulavio run` looked.
     One beside the folder the link leads to is LinkTargetUnsettled ("link-target-unsettled"): an interrupted
     protection of that folder, which only its own name or `nulavio vault --path` settles. That folder's key file and
     staged entry are also looked at once before the wait: either changed under the lock (a protection of that folder
