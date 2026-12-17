@@ -14518,7 +14518,9 @@ class UnlockCleanUpTest(StorageCase):
                 self.assertEqual(said, vault_cli.LEFT_OPEN["rollback"])
                 self.assertTrue(said.startswith("the profile's key file is older than the profile (restored from a backup?); "))
                 self.assertIn(
-                    "so it was left unlocked: lock it (`nulavio vault lock`), or check what is mounted at its folder", said
+                    "could not lock the profile again after the check, so it was left unlocked: "
+                    "lock it (`nulavio vault lock`), or check what is mounted at its folder",
+                    said,
                 )
                 self.assertNotIn("nothing was opened", said)
 
@@ -14561,7 +14563,7 @@ class UnlockCleanUpTest(StorageCase):
     def test_a_profile_removed_after_its_failed_check_is_not_said_left_open(self):
         # #1570: a new protected profile (profiles.create) and a protection of an existing one (encrypt_existing) mount
         # the volume and check it too. When their clean-up is refused, what follows removes the volume (destroy(),
-        # _undo()), so the error that reaches the person does not say it was left open.
+        # _undo()), so the error that reaches the person does not say it was left unlocked.
         def check(_box, _vault, *_args, **_kwargs):
             raise storage.StorageError("rollback", "vault.json is older than the profile it protects")
 

@@ -759,6 +759,10 @@ class VaultLeftOpenTest(unittest.TestCase):
     with a notice of its own: the profile was left unlocked, and what to do. The usual case keeps its code and words."""
 
     LEFT_OPEN = ("rollback", "record-missing", "wrong-container", "storage-failed")
+    AGAIN: ClassVar[dict] = {
+        "en": "Nulavio could not lock the profile again after the check, ",
+        "pt_BR": "O Nulavio não conseguiu bloquear o perfil de novo depois da verificação, ",
+    }
     WORDS: ClassVar[dict] = {
         "en": ("so it was left unlocked.", "Lock the profile, or check what is mounted at its folder.", "Nothing was opened"),
         "pt_BR": (
@@ -791,6 +795,7 @@ class VaultLeftOpenTest(unittest.TestCase):
                     self.assertIn(left, text)
                     self.assertIn(step, text)
                     self.assertNotIn(opened, text)
+                    self.assertIn(self.AGAIN[name] + left, text)  # what it could not do, after which step
                     if code != "storage-failed":  # the check's reason first, as its usual words say it
                         self.assertTrue(text.startswith(usual.split(". ")[0] + ". "), text)
                         self.assertIn(opened, usual)  # the usual case keeps its words
