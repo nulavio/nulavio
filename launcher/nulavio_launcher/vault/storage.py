@@ -1042,7 +1042,7 @@ class Container:
         `handle`: a handle on P that the caller holds and has checked (a lock of a bare folder, #1496), used in place
         of a new one opened by P's path, so the folder repaired is the one whose engine's lock was read; the checks
         above still run on it. The caller closes it."""
-        bare = os.dup(handle) if handle is not None else os.open(self.mountpoint, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+        bare = handle if handle is not None else os.open(self.mountpoint, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             if os.fstat(bare).st_dev == os.stat(self.mountpoint.parent).st_dev and self._on_parent_mount(bare):
                 if _engine_in_bare(bare):
@@ -1056,7 +1056,8 @@ class Container:
                     return
                 os.chmod(f"/proc/self/fd/{bare}", LOCKED_MODE)  # the handle's folder, also if a volume is mounted on it now
         finally:
-            os.close(bare)
+            if handle is None:  # only the handle opened here: the caller's stays open, with no copy taken of it
+                os.close(bare)
 
     def _on_parent_mount(self, bare: int) -> bool:
         """Whether the handle on P is on the same mount as P's parent, by mount id (#991, point 3), not the root of

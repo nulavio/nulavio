@@ -13753,6 +13753,23 @@ class VisibleVolumeTest(StorageCase):
         self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)  # the folder put at P: as it was
         self.assertEqual(stat.S_IMODE(os.stat(aside).st_mode), 0o500)  # the checked folder: read-only
 
+    def test_the_repair_of_a_bare_folder_through_a_held_handle_takes_no_copy_of_it(self):
+        # #1496 review: the forced lock's repair of the bare folder took a copy (os.dup) of the handle that lock()
+        # holds open until it ends, one descriptor more than a repair that opens P itself. Near the descriptor limit,
+        # the parent check's open then failed and the folder was left as it was (vault.bare-folder-unchecked). The
+        # repair now works on the caller's handle and leaves it open for the caller to close.
+        prof, _ = self.encrypted_profile()
+        os.chmod(prof.path, 0o700)  # as a protection stopped before its mount leaves it (#1054)
+        box = storage.Container(prof.path)
+        held = os.open(prof.path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with mock.patch.object(os, "dup", side_effect=AssertionError("a copy of the caller's handle")):
+                box._lock_bare_mountpoint(held)
+            os.fstat(held)  # still open: the caller closes it
+        finally:
+            os.close(held)
+        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o500)
+
     def test_a_lock_of_a_bare_folder_whose_held_open_finds_nothing_reads_no_engines_lock(self):
         # #1496, item 3: when the held open of P answered ENOENT (or ENOTDIR), the bare-folder look returned at once
         # and the lock then read the engine's lock by path, where a folder could be by then (a crafted FUSE program
