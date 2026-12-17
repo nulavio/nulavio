@@ -734,10 +734,28 @@ class ConfinedMigrationLockTest(unittest.TestCase):
         """A Ctrl+C (SIGINT to the launcher's process group, as a terminal sends it) once bubblewrap runs and before the
         engine holds P: the launcher waits for the hand-over, lets the lock go with its name, and returns 130; the
         browser goes on. Before, it returned at once and left the lock, and its name, with bubblewrap until the
-        browser closed (R97)."""
+        browser closed (R97).
+
+        The engine is held before it takes P's lock, as in test_04: this process holds a read lease on P/.parentlock
+        from before the launcher starts, so the engine's open of it for writing waits in the kernel (the launcher's own
+        open of it, non-blocking, only fails and starts the lease's break, which the kernel ends after
+        /proc/sys/fs/lease-break-time), and the engine is sent SIGSTOP there. The Ctrl+C is sent then, and the engine
+        let go only once the launcher has taken it and is still waiting."""
         self.session.env["WAYLAND_DISPLAY"] = os.environ["WAYLAND_DISPLAY"]
         self.session.env.pop("MOZ_HEADLESS", None)
         self.session.prepare()
+        self.addCleanup(signal.signal, signal.SIGIO, signal.signal(signal.SIGIO, signal.SIG_IGN))
+        parentlock = self.path / ".parentlock"
+        parentlock.touch(mode=0o600)
+        lease = [os.open(parentlock, os.O_RDONLY | os.O_CLOEXEC)]
+
+        def give_up() -> None:
+            if lease:
+                os.close(lease.pop())
+
+        self.addCleanup(give_up)
+        fcntl.fcntl(lease[0], fcntl.F_SETLEASE, fcntl.F_RDLCK)
+        leased = os.fstat(lease[0]).st_ino
         launcher = subprocess.Popen(
             [str(ROOT / "bin" / "nulavio"), "run", "--confined", "--allow-weakened", "--profile", self.NAME],
             env=self.session.env,
@@ -773,13 +791,45 @@ class ConfinedMigrationLockTest(unittest.TestCase):
             harness.wait_until(lambda: all(started_at(pid) != when for pid, when in seen.items()), timeout=30)
 
         self.addCleanup(end_browser)
-        if not os.path.lexists(self.lock) or self.prof.running_pid(strict=True) is not None:
-            self.skipTest("the engine held the profile before the Ctrl+C could be sent")
-        os.killpg(launcher.pid, signal.SIGINT)
+
+        def breaker() -> int | None:
+            if launcher.poll() is not None:
+                return -1
+            rows = harness.lock_rows()
+            held = {r.row for r in rows if r.kind == "LEASE" and not r.waiting and r.pid == os.getpid() and r.inode == leased}
+            return next((r.pid for r in rows if r.kind == "LEASE" and r.waiting and r.row in held), None)
+
+        def ours(pid: int) -> bool:
+            return started_at(outer) == born and pid in harness.descendants(outer)
+
+        def interrupt_pending() -> bool:
+            status = Path(f"/proc/{launcher.pid}/status").read_text()
+            masks = (int(line.split()[1], 16) for line in status.splitlines() if line.startswith(("SigPnd:", "ShdPnd:")))
+            return any(mask & (1 << (signal.SIGINT - 1)) for mask in masks)
+
+        pid = harness.wait_until(breaker, timeout=60, interval=0.05)
+        self.assertTrue(pid and pid > 0, f"the engine never opened P/.parentlock (launcher status {launcher.poll()})")
+        self.assertTrue(ours(pid), f"breaker {pid} is not in the sandbox")
+        self.assertEqual(harness.signal_checked([pid], signal.SIGSTOP, ours), [pid])
+        try:
+            self.assertTrue(
+                harness.wait_until(lambda: (harness.proc_stat(pid) or ("gone",))[0] == "T", timeout=10, interval=0.05)
+            )
+            self.assertIsNone(self.prof.running_pid(strict=True))
+            self.assertTrue(harness.flock_by(launcher.pid, self.lock), "the launcher does not hold the lock")
+            os.killpg(launcher.pid, signal.SIGINT)
+            self.assertTrue(harness.wait_until(lambda: not interrupt_pending(), timeout=10, interval=0.01))
+            with self.assertRaises(subprocess.TimeoutExpired, msg="the launcher did not wait for the hand-over"):
+                launcher.wait(timeout=2)
+            self.assertTrue(harness.flock_by(launcher.pid, self.lock), "the lock was let go before the hand-over")
+        finally:
+            give_up()
+            harness.signal_checked([pid], signal.SIGCONT, ours)
         self.assertEqual(launcher.wait(timeout=90), 130)
         self.assertFalse(os.path.lexists(self.lock), "the lock was left with bubblewrap")
         self.assertTrue(self.free())
         engine = self.prof.running_pid(strict=True)
+        self.assertEqual(engine, pid)
         self.assertIn(engine, harness.descendants(outer), "the browser did not go on")
 
 
