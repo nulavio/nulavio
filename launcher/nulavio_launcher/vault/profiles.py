@@ -77,7 +77,15 @@ def _container(prof: profile.Profile, *, closing: bool = False) -> tuple[Contain
     profile is still closed (#952 review, round 3), and nothing in the refused P.vault is looked at then, also when
     it is refused only at recover_interrupted()'s own look, after this one passed (#973). Returning `refused=True`
     carries that one look into lock() and autolock() so a P.vault link that goes away mid-lock still keeps #1111's
-    other-file-system guard (#1465)."""
+    other-file-system guard (#1465).
+
+    `closing` looks at the stack at P first, as the lock's own look before it reads the engine's lock does (#1496,
+    the maintainer's decision, item 1; _covered()): when that look refuses P (reached through a file system mounted
+    over a folder above it), nothing is settled or repaired (an interrupted protection, a new key, the bare folder's
+    mode, a maintenance mount), as with P.vault refused, since each would read the engine's lock P/lock through that
+    file system or make its P read-only. The lock and the watcher then go on to their own looks, in the order they
+    had: "not-encrypted" for a plain profile first, then the lock's refusal; the watcher stops there too, or, with
+    nothing mounted at P, as already locked."""
     try:
         Container(prof.path).check_root()
     except storage.UnsafeVaultPath as exc:
@@ -88,6 +96,9 @@ def _container(prof: profile.Profile, *, closing: bool = False) -> tuple[Contain
         # a maintenance mount): each would look through the link, and a failure there would stop the lock before
         # the unmount. The unmount makes the bare folder read-only itself (#964 review).
         return Container(prof.path), True
+    if closing and _covered(Container(prof.path)):
+        log.event("vault.closing-not-settled", profile=prof.name)
+        return Container(prof.path), False
     removed: list[dict[str, str]] = []
     try:
         # A staged folder while another process holds the protection's lock (#1191): every call but `closing` waits a
@@ -297,47 +308,72 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
         raise storage.mount_check_failed(printable(prof.name), exc) from None
     if plain:
         raise VaultError("not-encrypted", f"profile '{printable(prof.name)}' is not protected: there is nothing to lock")
-    if refused:
-        # P.vault refused (a link, one that leads nowhere too): by the mount table's type field alone, as #1017
-        # decides everywhere else (#1111, option 2). The mount visible at P, the one an unmount there takes, is
-        # unmounted when it is a gocryptfs volume, alone or over another file system, which then stays mounted; with
-        # anything else visible there (SSHFS alone or over the volume) the lock refuses and unmounts nothing. Asked
-        # again before every unmount attempt and the detach below: the stack may change while the lock waits for the
-        # engine to end (#1127 review). Outside the `try` above: OtherFileSystem is a RuntimeError too.
-        mounted = _volume_visible_or_refuse(box, prof)
-    if not mounted:
-        # Nothing mounted at P, so an engine with its lock there runs on the bare folder, writing its profile in the
-        # clear: one started on P while a protection stopped between making it writable for fusermount and the mount had
-        # left it so (#1033, #1054). Its lock is read as for an open profile (Profile.running_pid), and the profile is
-        # not said to be locked then: refused with a code of its own, or, with `force`, that engine is stopped as an
-        # open profile's is and the folder made read-only (#1073). No engine there: locked, as before. Never read
-        # through a file system mounted over a folder above P (#1496), which may have a P of its own with a lock in it.
-        _bare_folder_or_refuse(box, prof)
-        pid = prof.running_pid()
-        if not pid:
+    # One handle on P for the look at the stack there and every read of the engine's lock after it (#1496, the
+    # maintainer's decision, item 2): the lock, the marks that decide a signal and the bare folder's repair go
+    # through the handle whose mount was checked, never by P's path again, so a folder put at P or a file system
+    # mounted over a folder above P after the look is never what is read or signalled, nor, on the bare route, made
+    # read-only (the state lock's own repair by path is left out there, #1496 review). Nothing at P (gone, or a link
+    # put there since) is no engine's lock to read (item 3). The unmount that follows on the mounted route goes by
+    # P's path, as fusermount does, and so does the repair at its end (residual-risks.md, R95).
+    held = _hold_folder_or_refuse(box, prof)
+    try:
+        if refused:
+            # P.vault refused (a link, one that leads nowhere too): by the mount table's type field alone, as #1017
+            # decides everywhere else (#1111, option 2). The mount visible at P, the one an unmount there takes, is
+            # unmounted when it is a gocryptfs volume, alone or over another file system, which then stays mounted;
+            # with anything else visible there (SSHFS alone or over the volume) the lock refuses and unmounts nothing.
+            # Asked again before every unmount attempt and the detach below: the stack may change while the lock waits
+            # for the engine to end (#1127 review). Outside the `try` above: OtherFileSystem is a RuntimeError too.
+            mounted = _volume_visible_or_refuse(box, prof, handle=held)
+        if not mounted:
+            # Nothing mounted at P, so an engine with its lock there runs on the bare folder, writing its profile in
+            # the clear: one started on P while a protection stopped between making it writable for fusermount and the
+            # mount had left it so (#1033, #1054). Its lock is read as for an open profile (Profile.running_pid), and
+            # the profile is not said to be locked then: refused with a code of its own, or, with `force`, that engine
+            # is stopped as an open profile's is and the folder made read-only (#1073). No engine there: locked, as
+            # before. Never read through a file system mounted over a folder above P (#1496), which may have a P of
+            # its own with a lock in it: refused first, then read through the held handle.
+            if held is None:
+                return
+            _bare_folder_or_refuse(box, prof, held)
+            pid = prof.running_pid(folder=held)
+            if not pid:
+                return
+            if not force:
+                log.event("vault.lock-bare-folder-in-use", profile=prof.name)
+                raise EngineOnBareFolder(prof.name, pid)
+            pid = _stop_engine(prof, pid, wait=wait, folder=held)
+            # A repair, as the end of an unmount makes it (#1054): through the held handle on P, and only with
+            # nothing mounted there and no engine on it any more.
+            with contextlib.suppress(OSError, RuntimeError, ValueError, storage.StorageError):
+                box._lock_bare_unless_busy(wait=storage.UNMOUNT_LOCK_WAIT, handle=held)
+            log.event("vault.lock", profile=prof.name, forced=bool(pid), bare=True)
             return
-        if not force:
-            log.event("vault.lock-bare-folder-in-use", profile=prof.name)
-            raise EngineOnBareFolder(prof.name, pid)
-        pid = _stop_engine(prof, pid, wait=wait)
-        # A repair, as the end of an unmount makes it (#1054): through a handle on P, and only with nothing mounted
-        # there and no engine on it any more.
-        with contextlib.suppress(OSError, RuntimeError, ValueError, storage.StorageError):
-            box._lock_bare_unless_busy(wait=storage.UNMOUNT_LOCK_WAIT)
-        log.event("vault.lock", profile=prof.name, forced=bool(pid), bare=True)
-        return
+        if not refused:
+            # The engine's lock is read through P, and with `force` its engine signalled: never through a file system
+            # mounted over a folder above P, which hides the volume whose row is at P (#992). With P.vault refused,
+            # _volume_visible_or_refuse() above has looked already, with the same handle. `mounted` was read by P's
+            # path before the handle was taken: a volume gone since leaves no row at P for the look to compare with
+            # what the handle reaches, so the bare folder's rule applies then too (#1496 review), and a cover mounted
+            # meanwhile is refused as on the bare route.
+            # A held open of P that found nothing gives no handle to look by: the parent half of the bare folder's
+            # rule applies then, as _covered() applies it, since the unmount below and the repair at its end go by
+            # P's path (#1496, fix check).
+            if held is not None:
+                _bare_folder_or_refuse(box, prof, held)
+            else:
+                _look_or_refuse(box, prof)
+                _parent_cover_or_refuse(box, prof)
+        pid = prof.running_pid(folder=held) if held is not None else None
+        if pid:
+            if not force:
+                raise profile.ProfileInUse(f"profile '{printable(prof.name)}' is open (pid {pid}); close it or use --force")
+            pid = _stop_engine(prof, pid, wait=wait, folder=held)
+    finally:
+        if held is not None:
+            os.close(held)  # before the unmount, which a handle on the volume's root would keep busy
 
     guard = _other_file_system_guard(box, prof) if refused else None
-    if not refused:
-        # The engine's lock is read through P, and with `force` its engine signalled: never through a file system
-        # mounted over a folder above P, which hides the volume whose row is at P (#992). With P.vault refused,
-        # _volume_visible_or_refuse() above has looked already.
-        _look_or_refuse(box, prof)
-    pid = prof.running_pid()
-    if pid:
-        if not force:
-            raise profile.ProfileInUse(f"profile '{printable(prof.name)}' is open (pid {pid}); close it or use --force")
-        pid = _stop_engine(prof, pid, wait=wait)
     if after_exit:
         engine = _Engine(prof, box, grace=AUTOLOCK_GRACE)
         budget = 60.0
@@ -375,7 +411,7 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     log.event("vault.lock", profile=prof.name, forced=bool(pid))
 
 
-def _stop_engine(prof: profile.Profile, pid: int, *, wait: float) -> int | None:
+def _stop_engine(prof: profile.Profile, pid: int, *, wait: float, folder: int | None = None) -> int | None:
     """`force`: end the engine `pid` (from running_pid()) that has the profile, and wait `wait` seconds at most for it to
     be gone. Returns the PID signalled, or None when no engine had the profile any more at a second look.
 
@@ -384,10 +420,13 @@ def _stop_engine(prof: profile.Profile, pid: int, *, wait: float) -> int | None:
     Anything else (another tool that took a lock of the engine's shape over a crash's link, with that PID or another,
     or an engine starting, before it replaces that link) is left alone (#1142 review, rounds 2 and 3). The engine
     removes its link before it lets its lock go, so a look in between sees a holder and no link: the profile is looked
-    at once more, and one no engine has any more is locked (round 3)."""
-    if not prof.may_signal(pid):
-        pid = prof.running_pid()
-        if pid and not prof.may_signal(pid):
+    at once more, and one no engine has any more is locked (round 3).
+
+    `folder`: the handle on P that the lock's look checked and running_pid() read through: every read here goes
+    through it too, never by P's path (#1496)."""
+    if not prof.may_signal(pid, folder=folder):
+        pid = prof.running_pid(folder=folder)
+        if pid and not prof.may_signal(pid, folder=folder):
             raise profile.ProfileInUse(
                 f"profile '{printable(prof.name)}' is held by pid {pid}, which is not the engine its lock link names; it was "
                 "not signalled: close it, or try again in a moment"
@@ -395,9 +434,9 @@ def _stop_engine(prof: profile.Profile, pid: int, *, wait: float) -> int | None:
     if pid:
         os.kill(pid, signal.SIGTERM)
         deadline = time.monotonic() + wait
-        while prof.running_pid() and time.monotonic() < deadline:
+        while prof.running_pid(folder=folder) and time.monotonic() < deadline:
             time.sleep(0.3)
-        if prof.running_pid():
+        if prof.running_pid(folder=folder):
             raise profile.ProfileInUse(f"profile '{printable(prof.name)}' did not close in {wait:.0f} s")
     return pid
 
@@ -444,8 +483,9 @@ class HiddenVolume(OtherFileSystem):
     of the rows there (_refuse_hidden), a mount at P inside such a file system over the volume (MountLook.hidden()),
     and, with nothing mounted at P, a folder P that may not be the profile's own (_bare_folder_or_refuse, `bare`: its
     words give no step to take by hand, as that state can be a protection that stopped before its mount, and do not
-    say that nothing was read at P: settling an interrupted protection and the bare folder's repair, which _container()
-    runs first, may have read the lock through it, #1496 review)."""
+    say that nothing was read at P: _container() settles and repairs nothing when its own look, made first, refuses P
+    (#1496, item 1), but a file system mounted between that look and the settling is read through, R95). The lock
+    and the watcher read the engine's lock, after their look, through the handle that look went by (#1496, item 2)."""
 
     def __init__(self, name: str, types: list[str], *, bare: bool = False):
         if bare:
@@ -478,17 +518,74 @@ def _refuse_hidden(prof: profile.Profile, look: storage.MountLook) -> None:
         raise HiddenVolume(prof.name, types)
 
 
-def _look_or_refuse(box: Container, prof: profile.Profile) -> storage.MountLook:
-    """A strict look at P for a lock (#1050), refused when P's volume is hidden by a mount above it (#992)."""
+def _hold_folder(box: Container) -> int | None:
+    """An O_PATH handle on P (it opens nothing in the file system it reaches, so a volume whose daemon is gone gives
+    one too), for a look at the stack at P and the reads of the engine's lock after it (#1496); None when nothing is
+    there (ENOENT, or ENOTDIR: a link put at P since, which O_NOFOLLOW does not follow). Any other error raises."""
     try:
-        look = box._look_at_mountpoint(strict_table=True)
+        return os.open(box.mountpoint, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _hold_folder_or_refuse(box: Container, prof: profile.Profile) -> int | None:
+    """_hold_folder() for a lock: a handle that cannot be taken for another reason (no permission) is a failed look,
+    "storage-failed", never a read of the engine's lock by P's path instead (#1496)."""
+    try:
+        return _hold_folder(box)
+    except OSError as exc:
+        raise storage.mount_check_failed(printable(prof.name), exc) from None
+
+
+def _covered(box: Container) -> bool:
+    """closing (_container): whether the look a lock makes before it reads the engine's lock would refuse P, made
+    before anything is settled or repaired (#1496, item 1): with something mounted at P, a handle on P that reaches a
+    mount hidden by a file system mounted over a folder above P (MountLook.hidden()); with nothing, the bare folder's
+    rule (_bare_cover). Only a look that refuses counts: one that cannot be made (a table that cannot be read, a link
+    loop) goes on as before, to the settling's own strict looks, which refuse what they
+    cannot read ("storage-failed"); taking it for refused would skip the refusal of what an interrupted protection left
+    beside P, and the lock's next looks, if the table reads again by then, would unmount the user's file system at P
+    (#1068 review, round 2).
+
+    A held open of P that finds nothing (ENOENT, ENOTDIR) or fails (EACCES, EIO) is not taken for "not covered" (#1496
+    review): a FUSE program of the user's can give that answer to that one lookup and show a P afterwards, since FUSE
+    keeps no error answer, and the settling would then read its P/lock and make its P read-only. The parent half of the
+    bare folder's rule (_user_fuse_above) still applies then: a FUSE file system of the user's that a handle on P's
+    parent reaches, or one mounted at P's parent, is a cover, and so is a handle on P's parent that cannot be taken or
+    whose mount cannot be read, as the bare folder's rule refuses it. What it costs: a lock request or the watcher
+    then settles nothing for a profile inside such a file system (an interrupted protection, a new key); other
+    launcher calls still do (residual-risks.md, R95)."""
+    try:
+        held = _hold_folder(box)
+    except OSError:
+        held = None
+    if held is None:
+        try:
+            above = _parent_look(box)
+            return above.reached is None or _user_fuse_above(above) is not None
+        except (OSError, RuntimeError):  # a table that cannot be read: not a refusal, as above (#1068 review, round 2)
+            return False
+    try:
+        look = box._look_at_mountpoint(strict_table=True, handle=held)
+        return look.hidden() if look.rows else _bare_cover(box, look) is not None
+    except (OSError, RuntimeError):  # RuntimeError: a link loop (storage.UnresolvedFolder, #1109)
+        return False
+    finally:
+        os.close(held)
+
+
+def _look_or_refuse(box: Container, prof: profile.Profile, *, handle: int | None = None) -> storage.MountLook:
+    """A strict look at P for a lock (#1050), refused when P's volume is hidden by a mount above it (#992). `handle`:
+    the caller's handle on P, which the engine's lock is then read through (#1496)."""
+    try:
+        look = box._look_at_mountpoint(strict_table=True, handle=handle)
     except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop (storage.UnresolvedFolder, #1109)
         raise storage.mount_check_failed(printable(prof.name), exc) from None
     _refuse_hidden(prof, look)
     return look
 
 
-def _bare_folder_or_refuse(box: Container, prof: profile.Profile) -> None:
+def _bare_folder_or_refuse(box: Container, prof: profile.Profile, held: int) -> None:
     """With nothing mounted at P, before a lock reads the engine's lock on the bare folder (#1073): raise HiddenVolume
     (`bare`) when P may be reached through a file system mounted over a folder above it (#1496). With no row at P there
     is nothing to compare with the mount a handle on P reaches (#992), and a cover may be at any height above P, chosen
@@ -501,39 +598,71 @@ def _bare_folder_or_refuse(box: Container, prof: profile.Profile) -> None:
     is P's own, as before. What it costs and what it does not see: a protected profile whose folder is inside a FUSE
     file system of the user's is refused on this route too, and a cover that is not FUSE (tmpfs, a bind mount: made by
     root, through an fstab `user` entry or a setuid mount helper, or inside a user namespace the launcher runs in) is
-    not told from the file system P is on (residual-risks.md, R95). Nothing at P (gone) is a locked profile, as before;
-    the table read strictly, as every look of a lock (#1050). Something mounted at P since the lock's own look is
-    refused as _look_or_refuse() would refuse it."""
-    try:
-        held = os.open(box.mountpoint, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except (FileNotFoundError, NotADirectoryError):
-        return  # nothing there: Profile.running_pid reads no engine either
-    except OSError as exc:
-        raise storage.mount_check_failed(printable(prof.name), exc) from None
+    not told from the file system P is on (residual-risks.md, R95). `held` is the lock's handle on P (lock(),
+    _hold_folder): the look goes by it, and the engine's lock is then read through it, never by P's path (#1496,
+    item 2), so what is read is the folder this look checked; nothing at P is no engine's lock, and the lock does
+    not come here then. The table read strictly, as every look of a lock (#1050). Something mounted at P since the
+    lock's own look is refused as _look_or_refuse() would refuse it. The mounted route's look comes here too (#1496
+    review): it took that route from a read by P's path before its handle, and a volume gone since leaves no row at P,
+    as on this route."""
     try:
         look = box._look_at_mountpoint(strict_table=True, handle=held)
-        above = Container(box.mountpoint.parent)._look_at_mountpoint(strict_table=True)
+        kind = None if look.rows else _bare_cover(box, look)
     except (OSError, RuntimeError) as exc:  # RuntimeError: a link loop (storage.UnresolvedFolder, #1109)
         raise storage.mount_check_failed(printable(prof.name), exc) from None
-    finally:
-        os.close(held)
     if look.rows:
         _refuse_hidden(prof, look)
         return
-    kind = None
-    if look.reached is None or above.reached is None or look.reached != above.reached:
-        kind = look.reached_kind or above.reached_kind or b"?"
-    elif look.reached_user_fuse():
-        kind = look.reached_kind
-    else:
-        kind = next((row.kind for row in above.rows if storage.user_fuse(row.kind, row.options)), None)
     if kind is not None:
         types = [_mount_type(kind)] if kind != b"?" else ["?"]
         log.event("vault.lock-other-mount", profile=prof.name, types=types, bare=True)
         raise HiddenVolume(prof.name, types, bare=True)
 
 
-def _volume_visible_or_refuse(box: Container, prof: profile.Profile) -> bool:
+def _parent_cover_or_refuse(box: Container, prof: profile.Profile) -> None:
+    """With no handle on P (a held open of P that found nothing), the parent half of the bare folder's rule for a lock:
+    raise HiddenVolume (`bare`) when a handle on P's parent reaches a FUSE file system of the user's, one is mounted at
+    P's parent, or that handle cannot be taken or its mount read (_user_fuse_above, as _covered() decides). The table
+    read strictly, as every look of a lock (#1050)."""
+    try:
+        above = _parent_look(box)
+        kind = b"?" if above.reached is None else _user_fuse_above(above)
+    except (OSError, RuntimeError) as exc:  # RuntimeError: a link loop (storage.UnresolvedFolder, #1109)
+        raise storage.mount_check_failed(printable(prof.name), exc) from None
+    if kind is not None:
+        types = [_mount_type(kind)] if kind != b"?" else ["?"]
+        log.event("vault.lock-other-mount", profile=prof.name, types=types, bare=True)
+        raise HiddenVolume(prof.name, types, bare=True)
+
+
+def _bare_cover(box: Container, look: storage.MountLook) -> bytes | None:
+    """With no row at P (`look`, taken with a handle on P), the type of the mount for which the bare folder's rule
+    refuses P (_bare_folder_or_refuse), b"?" when it is not known, or None: P passes. Reads the table at P's parent
+    strictly; its errors raise."""
+    above = _parent_look(box)
+    if look.reached is None or above.reached is None or look.reached != above.reached:
+        return look.reached_kind or above.reached_kind or b"?"
+    if look.reached_user_fuse():
+        return look.reached_kind
+    return _user_fuse_above(above)
+
+
+def _parent_look(box: Container) -> storage.MountLook:
+    """A look at P's parent folder, with a handle on it taken for that look, the table read strictly; its errors
+    raise."""
+    return Container(box.mountpoint.parent)._look_at_mountpoint(strict_table=True)
+
+
+def _user_fuse_above(above: storage.MountLook) -> bytes | None:
+    """The parent half of the bare folder's rule (_bare_cover), on a look at P's parent (_parent_look): the type of a
+    FUSE file system mounted by this user (storage.user_fuse()) that a handle on P's parent reaches, or of one mounted
+    at P's parent (visible there or under another file system); None when there is none."""
+    if above.reached_user_fuse():
+        return above.reached_kind
+    return next((row.kind for row in above.rows if storage.user_fuse(row.kind, row.options)), None)
+
+
+def _volume_visible_or_refuse(box: Container, prof: profile.Profile, *, handle: int | None = None) -> bool:
     """With P.vault refused, by the mount table's type field alone (#1111, option 2): whether anything is mounted at
     P, when the mount visible there (the top one, which an unmount at P takes) is a gocryptfs volume, alone or over
     another file system, or nothing is. Anything else visible there (SSHFS alone or over the volume) raises
@@ -542,8 +671,8 @@ def _volume_visible_or_refuse(box: Container, prof: profile.Profile) -> bool:
     (#992). Strict, as every look of a lock (#1050): a table that cannot be read, or P a link loop,
     raises mount_check_failed. A volume whose row is visible at P while a path lookup of P reaches a file system
     mounted over a folder above it raises HiddenVolume, an OtherFileSystem: fusermount at P would take nothing of the
-    profile's (#992)."""
-    look = _look_or_refuse(box, prof)
+    profile's (#992). `handle`: as _look_or_refuse() takes it (#1496)."""
+    look = _look_or_refuse(box, prof, handle=handle)
     rows = look.rows
     if not rows:
         return False
@@ -657,12 +786,15 @@ class _Engine:
     Before every read of the engine's lock, which goes through P, the stack at P is looked at, as a lock request looks
     since #992, with P.vault refused or not (#1496): a volume hidden by a file system mounted over a folder above P, or
     a mount at P inside one, raises HiddenVolume: the engine's lock is not read and nothing is unmounted (_container(),
-    which runs first, may have read through P, #1496 review). A mount table that cannot be read
+    which runs first, settles nothing when its own look refuses P, #1496 item 1). Each look takes a handle on P of its
+    own and the engine's lock is read through it, never by P's path (#1496, item 2): a folder put at P or a file system
+    mounted over a folder above P after the look is not what is read; nothing at P is no engine. A handle that cannot
+    be taken (no permission) is waited as a lock that cannot be read. A mount table that cannot be read
     then is waited as a lock that cannot be read (the grace period, and the watcher's own looks after it, #1059), with
     the lock not read, and logged as what it is, `vault.autolock-mount-unreadable`, once with the watcher's own looks
     at the table (`table`, _MountTable, #1496 review); a link loop at P raises storage.UnresolvedFolder (#1109). With
-    nothing mounted at P the lock is read as before: there is no volume to follow or unmount, and the watcher signals
-    nothing."""
+    nothing mounted at P the lock is read as before, through that handle: there is no volume to follow or unmount, and
+    the watcher signals nothing."""
 
     def __init__(self, prof: profile.Profile, box: Container, *, grace: float, table: _MountTable | None = None):
         self.prof, self.box, self.grace = prof, box, grace
@@ -673,20 +805,32 @@ class _Engine:
 
     def __call__(self) -> bool:
         self.deferring = False
+        # A handle of this look's own, never one kept from an earlier look: one taken on the bare folder before the
+        # volume was mounted would read under the volume (#1496).
         try:
-            look = self.box._look_at_mountpoint(strict_table=True)
-        except OSError as exc:
-            # The table, not the lock, could not be read (#1496 review): waited as a lock that cannot be read, and
-            # logged as what it is, once, as the watcher's own looks log it (_MountTable).
-            self.table.unreadable(exc.errno)
-            return self._unread(None)
-        _refuse_hidden(self.prof, look)
-        try:
-            pid = self.prof.running_pid(strict=True)
-        except OSError as exc:
-            if exc.errno == errno.ENOTCONN and self.box.volume_alone():
-                return False
+            held = _hold_folder(self.box)
+        except OSError as exc:  # no permission, say: a lock that cannot be read, never one read by P's path
             return self._unread(exc)
+        try:
+            try:
+                look = self.box._look_at_mountpoint(strict_table=True, handle=held)
+            except OSError as exc:
+                # The table, not the lock, could not be read (#1496 review): waited as a lock that cannot be read, and
+                # logged as what it is, once, as the watcher's own looks log it (_MountTable).
+                self.table.unreadable(exc.errno)
+                return self._unread(None)
+            _refuse_hidden(self.prof, look)
+            if held is None:
+                return False  # nothing at P: no engine's lock there
+            try:
+                pid = self.prof.running_pid(strict=True, folder=held)  # through the handle the look went by (#1496)
+            except OSError as exc:
+                if exc.errno == errno.ENOTCONN and self.box.volume_alone():
+                    return False
+                return self._unread(exc)
+        finally:
+            if held is not None:
+                os.close(held)  # before an unmount attempt, which a handle on the volume's root would keep busy
         if pid:
             self.since, self.logged = None, False
             return True

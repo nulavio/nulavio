@@ -52,7 +52,7 @@ USER_JS_HEADER = (
 ENGINE_NAMES = {"nulavio", "nulavio-bin", "firefox", "firefox-bin"}
 
 
-def _reused_pid(pid: int, lock: Path, profile_dir: Path) -> bool:
+def _reused_pid(pid: int, lock: Path, profile_dir: Path, folder: int | None = None) -> bool:
     """Whether `pid` is a later process that got the number of the engine that made the lock. Asked only when the
     engine's own fcntl lock on the profile's `.parentlock` cannot be read or is not the engine's (`Profile.running_pid`,
     #1083).
@@ -70,20 +70,28 @@ def _reused_pid(pid: int, lock: Path, profile_dir: Path) -> bool:
     that names no profile (started by the engine's own start-up chooser, or on its default profile) or a path that
     cannot be told apart from this one stays the engine: a Firefox or Nulavio of another profile started that way
     still holds the undo of an interrupted protection back until it exits.
+
+    `folder`: a handle on the profile folder, through which the lock's age is read ("lock", never by path), as the
+    lock itself was read through it (#1496); the folder another profile's engine names is told from that held folder,
+    not from what `profile_dir`'s path leads to by then (#1496 review).
     """
     try:
         started = _start_time(pid)  # read once, for this profile's lock and another's (#1074 review)
     except (OSError, ValueError, IndexError):
         return False
-    if not _started_after(started, lock):
+    if not _started_after(started, lock, folder):
         return False
     try:
         exe = _executable_path(pid)
         argv = _command_line(pid)
+        # Read here, not in the bounded look's thread, which may outlive this call and the caller's handle; the held
+        # folder's lock was just read through it, unbounded, as here.
+        held = os.fstat(folder) if folder is not None else None
     except OSError:
         return False
     if Path(exe).name in ENGINE_NAMES:
-        return _engine_child(argv, exe, pid) or _another_profiles_engine(argv, profile_dir, pid, started)
+        mine = (held.st_dev, held.st_ino) if held is not None else None
+        return _engine_child(argv, exe, pid) or _another_profiles_engine(argv, profile_dir, pid, started, mine)
     # Any other executable is this profile's when it names the folder, as an argument or by `--profile=` (#1074 review).
     return str(profile_dir) not in argv and _profile_argument(argv) != str(profile_dir)
 
@@ -198,7 +206,9 @@ def _profile_argument(argv: list[str]) -> str | None:
     return None
 
 
-def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int, started: float) -> bool:
+def _another_profiles_engine(
+    argv: list[str], profile_dir: Path, pid: int, started: float, mine: tuple[int, int] | None = None
+) -> bool:
     """Whether process `pid`, started at `started`, is the engine of another profile than `profile_dir`: its command
     line opens an existing folder (an absolute path) that is not this one (compared as files, so a link or another
     spelling of this folder is this one), and that folder's own lock names `pid` and was made after it started (with the
@@ -217,11 +227,14 @@ def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int, start
     That folder is looked at in a thread of its own, for at most `LOOK_SECONDS` (`_bounded_look`, #1086): on a network
     mount whose server no longer answers (NFS `hard`, SSHFS), opening or reading it does not return, and the command
     (`vault status`, with the protection's lock held) would wait as long. A look that does not end in time is not this
-    process either, the safe side."""
+    process either, the safe side.
+
+    `mine`: this profile folder's device and inode, from a handle the caller holds on it (#1496 review), compared
+    with in place of what `profile_dir`'s path leads to."""
     named = _profile_argument(argv)
     if not named or not os.path.isabs(named):
         return False
-    return _bounded_look(lambda: _another_profiles_folder(named, profile_dir, pid, started)) is True
+    return _bounded_look(lambda: _another_profiles_folder(named, profile_dir, pid, started, mine)) is True
 
 
 _Answer = TypeVar("_Answer")
@@ -260,16 +273,21 @@ _look_guard = threading.Lock()
 _pending_look: threading.Thread | None = None
 
 
-def _another_profiles_folder(named: str, profile_dir: Path, pid: int, started: float) -> bool:
+def _another_profiles_folder(
+    named: str, profile_dir: Path, pid: int, started: float, mine: tuple[int, int] | None = None
+) -> bool:
     """The look at the folder `named` for `_another_profiles_engine`, in its own thread: what that says. An error
-    anywhere is not this process."""
+    anywhere is not this process. `mine`: as `_another_profiles_engine` takes it; without, `profile_dir` by its path."""
     try:
         folder = os.open(named, os.O_PATH | os.O_DIRECTORY)
     except OSError:
         return False
     try:
-        there, mine = os.fstat(folder), os.stat(profile_dir)
-        if (there.st_dev, there.st_ino) == (mine.st_dev, mine.st_ino):
+        there = os.fstat(folder)
+        if mine is None:
+            here = os.stat(profile_dir)
+            mine = (here.st_dev, here.st_ino)
+        if (there.st_dev, there.st_ino) == mine:
             return False
         holder = parentlock_holder(folder)
         if holder is not None and (not holder[0] or holder[1]):
@@ -341,11 +359,12 @@ def _start_time(pid: int) -> float:
     return time.time() - uptime + started_ticks / os.sysconf("SC_CLK_TCK")
 
 
-def _started_after(started: float, lock: Path) -> bool:
+def _started_after(started: float, lock: Path, folder: int | None = None) -> bool:
     """Whether a process that started at `started` (`_start_time`) started after the lock was made (by the wall
-    clock)."""
+    clock). `folder`: a handle on the lock's folder, read through as "lock" instead of the path (#1496)."""
     try:
-        return started > os.lstat(lock).st_mtime + 2.0  # slack for clock rounding
+        made = os.lstat("lock", dir_fd=folder) if folder is not None else os.lstat(lock)
+        return started > made.st_mtime + 2.0  # slack for clock rounding
     except OSError:
         return False
 
@@ -477,7 +496,7 @@ class Profile:
     def exists(self) -> bool:
         return self.settings_path.exists()
 
-    def running_pid(self, *, strict: bool = False) -> int | None:
+    def running_pid(self, *, strict: bool = False, folder: int | None = None) -> int | None:
         """PID of the engine using this profile, from the engine's lock symlink and the fcntl lock the engine holds on
         `.parentlock` beside it (#1083); the process the PID names is read from /proc (`_reused_pid`) only when that
         fcntl lock cannot be read, or a lock held there is not the one this folder's engine takes (#1142 review).
@@ -491,22 +510,28 @@ class Profile:
         this process can see, that PID is the engine's; any other lock held there (an engine in a PID namespace this
         process cannot see, a lock of another shape) raises OSError(EBUSY), as a lock that cannot be read. Without
         `strict` nothing changes: a missing link is no engine.
+
+        `folder`: a handle on the profile folder that the caller holds, and has checked (#1496): the link, the
+        engine's lock and the link's age are all read through it, never by the path, so a folder put at P or a file
+        system mounted over a folder above P after the caller's look is never what is read. The caller closes it.
         """
         lock = self.path / "lock"
         # The link and the engine's lock are read in the same folder, through one handle: a folder moved to P in
         # between does not pair this folder's link with that one's free lock (#1142 review, round 3). A folder that
         # cannot be opened otherwise (no permission, a link loop) is read as before, by its path, and from /proc.
-        try:
-            folder: int | None = os.open(self.path, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-        except OSError:
-            folder = None
+        given = folder is not None
+        if not given:
+            try:
+                folder = os.open(self.path, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+            except (FileNotFoundError, NotADirectoryError):
+                return None
+            except OSError:
+                folder = None
         try:
             pid = self._link_pid(folder, strict=strict)
             held = parentlock_holder(folder) if (pid is not None or strict) and folder is not None else None
         finally:
-            if folder is not None:
+            if folder is not None and not given:
                 os.close(folder)
         if pid is None:
             # Strict, no link (#1168): an engine starting holds `.parentlock` before it makes its link. Its PID when
@@ -539,7 +564,7 @@ class Profile:
             return pid
         if _exited(pid):
             return None  # the engine crashed and was not reaped yet (#1052)
-        if _reused_pid(pid, lock, self.path):
+        if _reused_pid(pid, lock, self.path, folder if given else None):
             return None  # the engine is gone and another process got its PID (audit V7)
         return pid
 
@@ -548,15 +573,17 @@ class Profile:
         `.parentlock`), or None: no link, not a link, not an engine's, or PID 0. `strict` as in `running_pid`."""
         return self._link_pid(None, strict=strict)
 
-    def may_signal(self, pid: int) -> bool:
+    def may_signal(self, pid: int, *, folder: int | None = None) -> bool:
         """Whether `pid`, which `running_pid()` gave, may be sent a signal as this profile's engine
         (`nulavio vault lock --force`): the engine's `+` link names it too, and /proc does not show it as a later process
         that got a crashed engine's PID (`_reused_pid`: started after that link was made, and not this profile's engine
         by its command line). An engine takes its `.parentlock` lock before it makes the link, so a holder that started
         after the link is not the engine that made it; when a clock step or a renamed engine misleads that reading,
         nothing is signalled, the safe side. So `--force` signals no process that the /proc reading takes for gone
-        (#1142 review, rounds 2 and 3)."""
-        return pid == self.lock_link_pid() and not _reused_pid(pid, self.path / "lock", self.path)
+        (#1142 review, rounds 2 and 3). `folder`: as in `running_pid`, the link and its age read through that handle,
+        the one `running_pid` read the PID through (#1496)."""
+        link = self._link_pid(folder, strict=False)
+        return pid == link and not _reused_pid(pid, self.path / "lock", self.path, folder)
 
     def _link_pid(self, folder: int | None, *, strict: bool) -> int | None:
         """`lock_link_pid`, with the link read through `folder`, a handle on the profile folder, or by its path when

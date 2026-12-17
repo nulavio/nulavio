@@ -33,6 +33,8 @@ from nulavio_launcher.vault import cli as vault_cli  # noqa: E402
 from nulavio_launcher.vault import sodium, storage  # noqa: E402
 
 LOCK_FIXTURE_NOW = 1_800_000_000
+# A gocryptfs volume's row at a profile's folder, for a stand-in box's look at P (storage.MountLook).
+VOLUME_ROW = storage._MountRow(b"40", b"35", b"/", b"fuse.gocryptfs", b"/p.vault/cipher", b"0:50")
 # The bidi formatting controls (#1164): the marks, the embeddings and overrides, and the isolates.
 BIDI_CONTROLS = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
 
@@ -1351,6 +1353,41 @@ class ProfileTest(TempHome):
         ):
             self.assertFalse(profile._reused_pid(4242, mine / "lock", mine))
 
+    def test_another_profiles_folder_is_told_from_the_held_folder_not_from_ps_path(self):
+        """#1496 review: with a handle on the profile folder (`vault lock --force`'s, whose mount the lock checked),
+        the folder another process's command line names was still compared with the profile folder by its path
+        (os.stat(profile_dir)). Something put at that path after the look (here a link to the other folder; a cover
+        mounted over a folder above it does the same) made the two the same file: the process was kept for this
+        profile's engine, and --force could signal it. It is now compared with the held folder."""
+        base = Path(self._tmp.name)
+        mine, other, aside = base / "mine", base / "other", base / "checked"
+        mine.mkdir()
+        other.mkdir()
+        now = time.time()
+        (mine / "lock").symlink_to("127.0.0.1:+4242")
+        os.utime(mine / "lock", (now - 120, now - 120), follow_symlinks=False)  # before the process started
+        (other / "lock").symlink_to("127.0.0.1:+4242")
+        os.utime(other / "lock", (now - 60, now - 60), follow_symlinks=False)  # made by that process
+        cmdline = b"\0".join([b"nulavio-bin", b"--profile", os.fsencode(str(other))]) + b"\0"
+        real_bytes, real_readlink = Path.read_bytes, os.readlink
+
+        def read_bytes(path):
+            return cmdline if str(path) == "/proc/4242/cmdline" else real_bytes(path)
+
+        def readlink(path, *args, **kwargs):
+            return "/usr/lib64/nulavio/nulavio-bin" if str(path) == "/proc/4242/exe" else real_readlink(path, *args, **kwargs)
+
+        held = os.open(mine, os.O_PATH | os.O_DIRECTORY)
+        self.addCleanup(os.close, held)
+        mine.rename(aside)  # after the look: the checked folder moved aside, and P's path leads to the other folder
+        mine.symlink_to(other)
+        with (
+            mock.patch.object(profile, "_start_time", return_value=now - 61),
+            mock.patch.object(os, "readlink", readlink),
+            mock.patch.object(Path, "read_bytes", read_bytes),
+        ):
+            self.assertTrue(profile._reused_pid(4242, mine / "lock", mine, held))  # another profile's engine
+
     def wait_for_state(self, pid: int, state: str, threads: int) -> None:
         """Waits until /proc shows `pid` in that state with that many threads (it gets there on its own)."""
         deadline = time.monotonic() + 10
@@ -1687,8 +1724,11 @@ class ProfileTest(TempHome):
 
         prof = self.make()
         box = mock.Mock()
+        box.mountpoint = prof.path  # the folder the lock holds a handle on and reads the engine's lock through (#1496)
         box.mounted.return_value = True
-        box._look_at_mountpoint.return_value = storage.MountLook([], None, None)  # nothing hides P (#992)
+        # The volume's row at P, and nothing hides P (#992): a look with no row at P goes by the bare folder's rule
+        # (#1496 review), which this stand-in box, mounted with no row, is not about.
+        box._look_at_mountpoint.return_value = storage.MountLook([VOLUME_ROW], None, None)
         tool = self.hold_parentlock(prof.path)
         self.lock_naming(prof, 999999999, made=time.time())  # the crashed engine's link: no such process here
         self.assertEqual(prof.running_pid(), tool.pid)  # in use
@@ -1709,8 +1749,11 @@ class ProfileTest(TempHome):
         from nulavio_launcher.vault import profiles
 
         box = mock.Mock()
+        box.mountpoint = prof.path  # the folder the lock holds a handle on and reads the engine's lock through (#1496)
         box.mounted.return_value = True
-        box._look_at_mountpoint.return_value = storage.MountLook([], None, None)  # nothing hides P (#992)
+        # The volume's row at P, and nothing hides P (#992): a look with no row at P goes by the bare folder's rule
+        # (#1496 review), which this stand-in box, mounted with no row, is not about.
+        box._look_at_mountpoint.return_value = storage.MountLook([VOLUME_ROW], None, None)
         with (
             mock.patch.object(profiles, "_container", return_value=(box, False)),
             mock.patch.object(profiles, "_plain", return_value=False),
