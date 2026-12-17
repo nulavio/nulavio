@@ -14092,5 +14092,198 @@ class VisibleVolumeTest(StorageCase):
         self.assertEqual(ctx.exception.code, "storage-failed")
 
 
+FUSERMOUNT = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
+
+
+class UnlockCleanUpTest(StorageCase):
+    """#991, the maintainer's decision of 2026-12-17: after a failed generation check, an unlock's clean-up ran
+    `fusermount -u P`, which takes the top mount at P: a file system mounted over P (or over a folder above P) between
+    the unlock's mount and that clean-up was unmounted in place of the volume. The clean-up now compares the mount a
+    handle on P reaches with the one a handle taken right after the mount (or the one the check used) reached, by
+    mount id, and unmounts nothing else: the volume stays mounted, the check's own reason is still the error, and
+    `vault.unlock-cleanup-refused` is logged with a code. Real gocryptfs mounts; the failed check is a stand-in that
+    brings the cover first.
+
+    A real file system over P itself cannot be made here: fusermount refuses a mount point on the volume, which it
+    cannot reach without allow_other ("failed to access mountpoint", probed with gocryptfs), so it takes root or a
+    mount namespace of the user's. That cover is faked by the mount id of the handles on P opened after it
+    (_another_mount_at_p), as a lookup of P would reach it; a cover over P's parent folder is real (_cover_above)."""
+
+    def _cover_above(self, prof: profile.Profile) -> Path:
+        """Another container's gocryptfs volume mounted over P's parent folder, with a P made in it (mount_other),
+        detached at the test's end. Returns the path of the cover's own file."""
+        kept = self.mount_other(prof.path.parent, "cover", nonempty=True)
+        self.addCleanup(subprocess.run, [FUSERMOUNT, "-u", "-z", str(prof.path.parent)], check=False, capture_output=True)
+        prof.path.mkdir(mode=0o700)
+        return kept
+
+    @contextlib.contextmanager
+    def _another_mount_at_p(self):
+        """Yields (cover, fusermount). After cover(prof), a handle on P opened after it (not one open then) is on
+        another mount by its fdinfo's mnt_id, as a file system mounted over P makes it. `fusermount` lists the
+        arguments of every fusermount run after cover() (the profile's creation runs its own before)."""
+        real_id, real_run, real_readlink = storage._mount_id, subprocess.run, os.readlink
+        target: list[bytes] = []
+        before: set[int] = set()
+        fusermount: list = []
+
+        def on_p(fd: int) -> bool:
+            try:
+                return bool(target) and os.fsencode(real_readlink(f"/proc/self/fd/{fd}")) == target[0]
+            except OSError:
+                return False
+
+        def cover(prof: profile.Profile) -> None:
+            target.append(os.fsencode(str(prof.path.resolve())))
+            before.update(int(fd) for fd in os.listdir("/proc/self/fd") if on_p(int(fd)))
+
+        def mount_id(fd: int):
+            return b"999999" if fd not in before and on_p(fd) else real_id(fd)
+
+        def run(argv, *args, **kwargs):
+            if target and Path(argv[0]).name.startswith("fusermount"):
+                fusermount.append([str(arg) for arg in argv[1:]])
+            return real_run(argv, *args, **kwargs)
+
+        with (
+            mock.patch.object(storage, "_mount_id", side_effect=mount_id),
+            mock.patch.object(storage.subprocess, "run", side_effect=run),
+        ):
+            yield cover, fusermount
+
+    def _failed_check(self, *, open_first: bool, cover=None, name: str = "work"):
+        """Unlock a protected profile whose generation check fails ("rollback") after it called `cover(prof)`.
+        `open_first`: the profile is already open (the unlock's shortcut, _already_open), else the unlock mounts the
+        volume itself. Returns the profile, its container, the error and the events logged."""
+        prof, _ = self.encrypted_profile(name)
+        box = profiles.container(prof)
+        if open_first:
+            first = profiles.unlock(prof, password=PASSWORD)
+            self.addCleanup(first.lock)
+
+        def check(_box, _vault, *_args, **_kwargs):
+            if cover is not None:
+                cover(prof)
+            raise storage.StorageError("rollback", "vault.json is older than the profile it protects")
+
+        events: list = []
+        with (
+            mock.patch.object(storage.Container, "_check_state", autospec=True, side_effect=check),
+            mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))),
+            self.assertRaises(storage.StorageError) as ctx,
+        ):
+            profiles.unlock(prof, password=PASSWORD)
+        return prof, box, ctx.exception, events
+
+    @staticmethod
+    def _volume_at(box: storage.Container) -> bool:
+        """Whether the profile's own whole volume still has a row at P, visible, covered or hidden."""
+        return any(box._whole_own_volume(row) for row in box._look_at_mountpoint().rows)
+
+    @staticmethod
+    def _refusals(events: list) -> list:
+        return [fields.get("code") for name, fields in events if name == "vault.unlock-cleanup-refused"]
+
+    def test_the_clean_up_unmounts_the_volume_when_nothing_was_mounted_over_it(self):
+        for open_first in (False, True):
+            with self.subTest(open_first=open_first):
+                prof, box, error, events = self._failed_check(open_first=open_first, name=f"work-{open_first:d}")
+                self.assertEqual(error.code, "rollback")
+                self.assertFalse(box.mounted())
+                self.assertEqual(mode(prof.path), 0o500)
+                self.assertEqual(self._refusals(events), [])
+
+    def test_the_clean_up_runs_no_fusermount_when_a_file_system_was_mounted_over_the_folder(self):
+        for open_first in (False, True):
+            with self.subTest(open_first=open_first):
+                with self._another_mount_at_p() as (cover, fusermount):
+                    _prof, box, error, events = self._failed_check(
+                        open_first=open_first, cover=cover, name=f"work-{open_first:d}"
+                    )
+                self.assertEqual(error.code, "rollback")  # the check's own reason, as before
+                self.assertEqual(fusermount, [])  # nothing at P was unmounted, the cover least of all
+                self.assertTrue(self._volume_at(box))
+                self.assertEqual(self._refusals(events), ["other-mount"])
+                box.unmount()  # no cover is really there: the volume is unmounted by hand
+                self.assertFalse(box.mounted())
+
+    def _assert_left_above(self, *, open_first: bool) -> None:
+        kept: list[Path] = []
+        _prof, box, error, events = self._failed_check(
+            open_first=open_first, cover=lambda prof: kept.append(self._cover_above(prof))
+        )
+        self.assertEqual(error.code, "rollback")
+        self.assertEqual(kept[0].read_text(), MARKER)  # the cover is still mounted
+        self.assertTrue(self._volume_at(box))  # and the refused volume, hidden under it
+        self.assertEqual(self._refusals(events), ["other-mount"])
+
+    def test_a_fresh_unlocks_clean_up_leaves_a_file_system_mounted_over_a_folder_above_the_profile(self):
+        self._assert_left_above(open_first=False)
+
+    def test_an_open_profiles_clean_up_leaves_a_file_system_mounted_over_a_folder_above_the_profile(self):
+        self._assert_left_above(open_first=True)
+
+    def test_the_clean_up_unmounts_nothing_when_the_volumes_mount_id_cannot_be_read(self):
+        # Two unreadable ids are not one mount (#1502): the refused volume is left mounted, and decrypted.
+        for open_first in (False, True):
+            with self.subTest(open_first=open_first):
+                unreadable = mock.patch.object(storage, "_mount_id", return_value=None)
+                started: list = []
+                try:
+                    _prof, box, error, events = self._failed_check(
+                        open_first=open_first,
+                        cover=lambda _prof, started=started, unreadable=unreadable: started.append(unreadable.start()),
+                        name=f"work-{open_first:d}",
+                    )
+                finally:
+                    if started:
+                        unreadable.stop()
+                self.assertEqual(error.code, "rollback")
+                self.assertTrue(self._volume_at(box))
+                self.assertEqual(self._refusals(events), ["mount-id-unreadable"])
+                box.unmount()  # by hand, for the next round
+                self.assertFalse(box.mounted())
+
+    def test_an_open_volume_that_cannot_be_opened_is_unmounted_only_while_it_is_the_mount_at_its_folder(self):
+        # _already_open(): the open of the volume for its check failed, and the volume was unmounted by path once the
+        # mount table showed the profile's own volume alone at P. A cover mounted after that look was unmounted in its
+        # place. That look now goes with a handle on P, whose mount the clean-up compares before fusermount runs.
+        prof, _ = self.encrypted_profile()
+        box = profiles.container(prof)
+        self.addCleanup(profiles.unlock(prof, password=PASSWORD).lock)
+        again = box.load_vault()
+        again.unlock_password(PASSWORD)
+        self.addCleanup(again.lock)
+        real_open, real_refusal = os.open, storage.Container.own_volume_refusal
+        failed: list = []
+        events: list = []
+        with self._another_mount_at_p() as (cover, fusermount):
+
+            def opening(path, flags, *args, **kwargs):  # the open of the volume for its check
+                if os.fspath(path) == os.fspath(prof.path) and flags == os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC:
+                    failed.append(True)
+                    raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), os.fspath(path))
+                return real_open(path, flags, *args, **kwargs)
+
+            def refusal(this, *args, **kwargs):
+                said = real_refusal(this, *args, **kwargs)
+                if len(failed) == 1:  # the look right before the clean-up: the cover comes just after it
+                    failed.append(cover(prof))
+                return said
+
+            with (
+                mock.patch.object(storage.os, "open", side_effect=opening),
+                mock.patch.object(storage.Container, "own_volume_refusal", autospec=True, side_effect=refusal),
+                mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))),
+                self.assertRaises(storage.StorageError) as ctx,
+            ):
+                box.mount(again)
+        self.assertEqual((ctx.exception.code, str(ctx.exception)), ("storage-failed", "PermissionError"))
+        self.assertEqual(len(failed), 2)  # the open failed, and the cover came after the look that followed
+        self.assertEqual(fusermount, [])
+        self.assertTrue(self._volume_at(box))
+        self.assertEqual(self._refusals(events), ["other-mount"])
+
+
 if __name__ == "__main__":
     unittest.main()
