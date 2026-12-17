@@ -33,6 +33,8 @@ from nulavio_launcher.vault import cli as vault_cli  # noqa: E402
 from nulavio_launcher.vault import sodium, storage  # noqa: E402
 
 LOCK_FIXTURE_NOW = 1_800_000_000
+# A gocryptfs volume's row at a profile's folder, for a stand-in box's look at P (storage.MountLook).
+VOLUME_ROW = storage._MountRow(b"40", b"35", b"/", b"fuse.gocryptfs", b"/p.vault/cipher", b"0:50")
 # The bidi formatting controls (#1164): the marks, the embeddings and overrides, and the isolates.
 BIDI_CONTROLS = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
 
@@ -1689,7 +1691,9 @@ class ProfileTest(TempHome):
         box = mock.Mock()
         box.mountpoint = prof.path  # the folder the lock holds a handle on and reads the engine's lock through (#1496)
         box.mounted.return_value = True
-        box._look_at_mountpoint.return_value = storage.MountLook([], None, None)  # nothing hides P (#992)
+        # The volume's row at P, and nothing hides P (#992): a look with no row at P goes by the bare folder's rule
+        # (#1496 review), which this stand-in box, mounted with no row, is not about.
+        box._look_at_mountpoint.return_value = storage.MountLook([VOLUME_ROW], None, None)
         tool = self.hold_parentlock(prof.path)
         self.lock_naming(prof, 999999999, made=time.time())  # the crashed engine's link: no such process here
         self.assertEqual(prof.running_pid(), tool.pid)  # in use
@@ -1712,7 +1716,9 @@ class ProfileTest(TempHome):
         box = mock.Mock()
         box.mountpoint = prof.path  # the folder the lock holds a handle on and reads the engine's lock through (#1496)
         box.mounted.return_value = True
-        box._look_at_mountpoint.return_value = storage.MountLook([], None, None)  # nothing hides P (#992)
+        # The volume's row at P, and nothing hides P (#992): a look with no row at P goes by the bare folder's rule
+        # (#1496 review), which this stand-in box, mounted with no row, is not about.
+        box._look_at_mountpoint.return_value = storage.MountLook([VOLUME_ROW], None, None)
         with (
             mock.patch.object(profiles, "_container", return_value=(box, False)),
             mock.patch.object(profiles, "_plain", return_value=False),
