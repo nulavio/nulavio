@@ -272,7 +272,8 @@ def _present(entry: Path) -> bool:
 def _mount_id(fd: int) -> bytes | None:
     """The id of the mount an open handle is on, as the mount table's first field writes it: `mnt_id` in
     /proc/self/fdinfo (Linux 3.15 and later). The one reader of it (#1502), for the mount a handle on P reaches
-    (reached_mount_id, #992) and for the bare folder's repair (Container._on_parent_mount, #991). None when it cannot
+    (reached_mount_id, #992), for the bare folder's repair (Container._on_parent_mount, #991) and for the clean-up
+    after a failed generation check (Container._unmount_checked, #991). None when it cannot
     be read: the file cannot be read, has no `mnt_id`, or one that is not a number. Two Nones are not one mount. An id
     means something only while its handle is held open, as ids are per mount namespace and a freed one is reused
     (#979's caution). Nothing is read through the handle itself."""
@@ -1204,6 +1205,9 @@ class Container:
                     os.fchmod(bare, LOCKED_MODE)
             finally:
                 os.close(bare)
+            # Right after the mount, a handle on what a lookup of P reaches: the volume this unlock mounted, which the
+            # clean-up below unmounts and nothing else (#991). Held until then, so its mount id stays its own.
+            anchor = self._anchor()
             try:
                 self._check_state(vault, new_volume=self.new_volume)
                 self.new_volume = False
@@ -1211,11 +1215,16 @@ class Container:
                 # Whatever went wrong with the check (a rollback, a damaged record, an I/O error):
                 # a volume whose generation was not checked does not stay open, also when a file
                 # in it is held open (it is then detached), and the reason given is the check's.
+                # Only while the mount at P is still the one the handle reached (_unmount_checked).
+                held, anchor = anchor, None
                 with contextlib.suppress(StorageError, subprocess.SubprocessError, OSError):
-                    self.unmount(wait=2.0, lazy_after=True)
+                    self._unmount_checked(held, lazy_after=True)
                 if isinstance(exc, RECORD_ERRORS):
                     raise StorageError("storage-failed", type(exc).__name__) from None
                 raise
+            finally:
+                if anchor is not None:
+                    os.close(anchor)
             self._settle_recovery_code(vault)
             return True
 
@@ -1225,7 +1234,8 @@ class Container:
         refused as another file system is, #801), and only after the same generation check a fresh unlock makes
         (#984). Another file system there (SSHFS, alone or over or under a volume) is refused and left alone: it is
         not the profile's volume, and its files are not read as the volume's record. A volume whose check fails is
-        refused too, and unmounted as a fresh unlock unmounts one, but never detached: an engine that has files open
+        refused too, and unmounted as a fresh unlock unmounts one (only while the mount at P is still the one the
+        check's handle reached, _unmount_checked, #991), but never detached: an engine that has files open
         in it keeps them, and the volume stays mounted then (an unlock in an earlier version may have left a refused
         volume mounted under a cover, U-T21). `new_volume` is never assumed here: a volume mounted by another request
         had its record written by that request.
@@ -1234,7 +1244,9 @@ class Container:
         volume before the handle is seen and refused, and one mounted after it is not what the handle reaches, so
         the check reads and writes the record in the volume or not at all. A volume whose folder cannot be opened
         is not checked, so it is refused, and unmounted when the profile's own volume alone is at P (#1011 review,
-        round 2; its source too since #801). The table
+        round 2; its source too since #801), looked at through an O_PATH handle on P that the clean-up compares
+        (#991); otherwise nothing is unmounted and the refusal is logged (`vault.unlock-cleanup-refused`, "no-handle"
+        when that handle cannot be taken, "not-own-volume" when it reaches anything else). The table
         is read once before the handle too: another file system already at P is refused without opening it, so a FUSE
         mount whose directory open never answers does not hold the state lock (round 3). Another encrypted folder's
         volume is refused and left mounted like another file system: it is not the profile's to unmount (#801)."""
@@ -1244,9 +1256,20 @@ class Container:
         try:
             volume = os.open(self.mountpoint, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         except OSError as exc:
-            if self.own_volume_refusal() is None:
+            anchor = self._anchor()  # O_PATH: it opens nothing in the file system it reaches
+            try:
+                refusal = None if anchor is None else self.own_volume_refusal(anchor)
+            except BaseException:
+                os.close(anchor)
+                raise
+            if anchor is None:
+                log.event("vault.unlock-cleanup-refused", code="no-handle")
+            elif refusal is None:
                 with contextlib.suppress(StorageError, subprocess.SubprocessError, OSError):
-                    self.unmount(wait=2.0)
+                    self._unmount_checked(anchor)
+            else:
+                os.close(anchor)
+                log.event("vault.unlock-cleanup-refused", code="not-own-volume")
             raise StorageError("storage-failed", type(exc).__name__) from None
         try:
             refusal = self.own_volume_refusal(volume)  # the mount this handle reached, not only the table (#992)
@@ -1257,16 +1280,95 @@ class Container:
             os.close(volume)
             raise
         try:
-            try:
-                self._check_state(vault, volume)
-            finally:
-                os.close(volume)  # before the unmount below: a handle held on the volume would keep it busy
+            self._check_state(vault, volume)
         except BaseException as exc:
+            # The handle the check used is the volume's: the clean-up unmounts the mount at P only while it is that one,
+            # and closes the handle before fusermount runs, as a handle held on the volume would keep it busy (#991).
+            held, volume = volume, None
             with contextlib.suppress(StorageError, subprocess.SubprocessError, OSError):
-                self.unmount(wait=2.0)
+                self._unmount_checked(held)
             if isinstance(exc, RECORD_ERRORS):
                 raise StorageError("storage-failed", type(exc).__name__) from None
             raise
+        finally:
+            if volume is not None:
+                os.close(volume)
+
+    def _anchor(self) -> int | None:
+        """An O_PATH handle on the folder P resolves to, where fusermount's own lookup of P lands: the mount it reaches
+        now (#991). It opens nothing in the file system it reaches, so a volume whose daemon is gone gives one too.
+        None when it cannot be taken."""
+        try:
+            return os.open(resolved_folder(self.mountpoint), os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except (OSError, StorageError):
+            return None
+
+    def _unmount_checked(self, anchor: int | None, *, lazy_after: bool = False) -> None:
+        """The clean-up of an unlock whose generation check failed (mount(), _already_open()): unmount the volume
+        (unmount(), 2 seconds for files held open, then a detach with `lazy_after`), and only it (#991, the
+        maintainer's decision of 2026-12-17). `anchor`: a handle on P that reached the volume, taken right after the
+        unlock mounted it or the one its check used; this closes it.
+
+        fusermount takes only a path and unmounts the mount a lookup of P reaches, so a file system mounted over P
+        meanwhile, or at a P made again after a folder above it was renamed aside (no privilege needed), would go in the
+        volume's place; a cover over a folder above P would not (fusermount unmounts P's last name inside P's parent),
+        and is refused like the rest. Right before every fusermount (each attempt and the
+        detach) a new handle on P is taken and its mount id compared with the anchor's (_mount_id), and the mount it
+        reaches must be the profile's own volume alone at P (own_volume_refusal()). The first comparison is made while
+        the anchor is held, so its id is still that mount's; the anchor is then closed, as a handle held on the volume
+        keeps it busy, and later attempts compare with the id it had. Anything else is refused: nothing is unmounted,
+        the volume stays mounted, `vault.unlock-cleanup-refused` is logged with a code ("other-mount", "not-own-volume",
+        "mount-id-unreadable" when an id cannot be read, as two unreadable ids are not one mount, or "no-handle" when
+        P cannot be opened; _already_open() logs "no-handle" and "not-own-volume" itself when it has no handle to give
+        this, or one that reaches something else), and this raises "storage-failed", which the unlock leaves under the
+        check's own error.
+        With nothing at P (a folder above it renamed aside, or a mount table that cannot be read at unmount()'s first look, which
+        reads as nothing there; after a first attempt, at a later look), unmount() runs no fusermount, and after a first attempt
+        none more while no gocryptfs volume is at P; nothing is refused or logged then. Between that comparison and fusermount's
+        own lookup of P is a window no path-only tool closes (R98)."""
+        held = [anchor] if anchor is not None else []
+        try:
+            expected = _mount_id(anchor) if anchor is not None else None
+
+            def confirm() -> None:
+                try:
+                    refusal = self._cleanup_refusal(expected, anchored=anchor is not None)
+                finally:
+                    while held:  # before fusermount: a handle held on the volume would keep it busy
+                        os.close(held.pop())
+                if refusal is not None:
+                    code, said = refusal
+                    log.event("vault.unlock-cleanup-refused", code=code)
+                    raise StorageError("storage-failed", said)
+
+            self.unmount(wait=2.0, lazy_after=lazy_after, confirm=confirm)
+        finally:
+            while held:
+                os.close(held.pop())
+
+    def _cleanup_refusal(self, expected: bytes | None, *, anchored: bool) -> tuple[str, str] | None:
+        """Why the mount a handle on P reaches now is not the volume whose id is `expected` (_unmount_checked), as a
+        code for the log and words; None when it is."""
+        if not anchored:
+            return "no-handle", "the profile's folder could not be opened right after it was mounted: nothing was unmounted"
+        if expected is None:
+            return "mount-id-unreadable", "the mount of the profile's volume cannot be read: nothing was unmounted"
+        handle = self._anchor()
+        if handle is None:
+            return "no-handle", "the profile's folder cannot be opened: nothing was unmounted"
+        try:
+            reached = _mount_id(handle)
+            refusal = None if reached != expected else self.own_volume_refusal(handle)
+        finally:
+            os.close(handle)
+        if reached is None:
+            return "mount-id-unreadable", "the mount at the profile's folder cannot be read: nothing was unmounted"
+        if reached != expected:
+            return (
+                "other-mount",
+                "a lookup of the profile's folder reaches another file system than its volume: nothing was unmounted",
+            )
+        return ("not-own-volume", refusal) if refusal else None
 
     def _settle_new_key(self) -> str | None:
         """Under the state lock: finish ("finished") or undo ("undone") what an interrupted new key left
@@ -1684,7 +1786,7 @@ class Container:
                 break
             time.sleep(0.3)
 
-    def unmount(self, wait: float = 15.0, lazy_after: bool = False, unless=None, strict: bool = False) -> None:
+    def unmount(self, wait: float = 15.0, lazy_after: bool = False, unless=None, strict: bool = False, confirm=None) -> None:
         """Unmount; while files are still open, retry for `wait` seconds.
 
         `lazy_after`: then detach anyway (the volume disappears from the file
@@ -1717,6 +1819,10 @@ class Container:
         locked (#1050 review; the watcher's, #1059). The folder is still made
         0500 before that error, as after a lock. Everyone else reads it as
         before.
+
+        `confirm`: called right before every fusermount (each attempt and the
+        detach), after `unless`; it raises to stop with nothing more unmounted
+        (an unlock's clean-up, _unmount_checked, #991).
         """
         tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
         deadline = time.monotonic() + wait
@@ -1758,6 +1864,8 @@ class Container:
                 if not volume():  # asked again after the pause, right before the attempt: gone meanwhile, locked (#1101)
                     break
             check()
+            if confirm is not None:
+                confirm()
             result = subprocess.run([tool, "-u", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
             attempted, late = True, time.monotonic() > deadline
             succeeded = result.returncode == 0
@@ -1780,6 +1888,8 @@ class Container:
                 break
             if lazy_after:
                 check()
+                if confirm is not None:
+                    confirm()
                 subprocess.run([tool, "-u", "-z", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
                 # Whether the volume is still there, not whether anything is: one detached from over another file
                 # system leaves that one mounted at P, and the profile is locked (#1144). A detach that failed, or
