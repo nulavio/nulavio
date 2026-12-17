@@ -14211,26 +14211,30 @@ class UnlockCleanUpTest(StorageCase):
     def test_the_clean_up_compares_again_before_every_later_fusermount(self):
         # A file held open in the volume makes the first `fusermount -u P` fail (busy), and the cover comes right after
         # it: before the next attempt (an unlock of the open profile, which never detaches, and a fresh unlock), or
-        # before the detach a fresh unlock makes once its 2 seconds are over (the wait is made to pass inside that first
-        # attempt). The comparison is made again before each, with the id the first handle had.
+        # before the detach a fresh unlock makes once its 2 seconds are over. The clean-up's clock is held still, so a
+        # slow cover never takes it past those 2 seconds, and is moved past them inside that first attempt only for
+        # the detach. The comparison is made again before each, with the id the first handle had.
         for open_first, at_detach in ((True, False), (False, False), (False, True)):
             with self.subTest(open_first=open_first, at_detach=at_detach):
                 swapped: list = []
                 held: list = []
+                now = [time.monotonic()]
+                clock = mock.Mock(wraps=time)  # storage's clock only: it stands still unless the detach case moves it
+                clock.monotonic.side_effect = lambda now=now: now[0]
 
                 def hold(prof, held=held):
                     held.append(os.open(prof.path / "held.txt", os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o600))
                     os.write(held[-1], MARKER.encode())
                     self.addCleanup(os.close, held[-1])
 
-                def after(ran, result, held=held, swapped=swapped, at_detach=at_detach):
+                def after(ran, result, held=held, swapped=swapped, at_detach=at_detach, now=now):
                     argv = ran[-1]
                     if held and not swapped and argv[:1] == ["-u"] and result.returncode != 0:
-                        if at_detach:
-                            time.sleep(2.2)  # the clean-up's 2 seconds are over: the next step is the detach
                         swapped.append((len(ran), argv, *self._swap_cover(Path(argv[-1]))))
+                        if at_detach:
+                            now[0] += 2.5  # the clean-up's 2 seconds are over: the next step is the detach
 
-                with self._fusermounts(after) as ran:
+                with self._fusermounts(after) as ran, mock.patch.object(storage, "time", clock):
                     _prof, _box, error, events = self._failed_check(
                         open_first=open_first, cover=hold, name=f"held-{open_first:d}{at_detach:d}"
                     )
