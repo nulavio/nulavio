@@ -30,6 +30,7 @@ nulavio-chooser-gone-headline = Este perfil não existe mais
 nulavio-chooser-gone = Ele pode ter sido excluído. Nada foi alterado.
 nulavio-chooser-unread-headline = Não foi possível ler este perfil
 nulavio-chooser-unexpected = Algo deu errado. Nada foi alterado.
+nulavio-chooser-left-open = Não foi possível abrir este perfil com segurança, e o Nulavio não conseguiu bloqueá-lo de novo, então ele ficou desbloqueado. Bloqueie o perfil ou verifique o que está montado na pasta dele.
 nulavio-chooser-recovery-finished = A troca do código de recuperação que tinha ficado pela metade foi concluída: o código novo abre este perfil, o anterior não abre mais.
 nulavio-chooser-recovery-undone = A troca do código de recuperação que tinha ficado pela metade foi desfeita: o código anterior ainda abre este perfil, o novo não. Para ter um novo, troque de novo nos métodos de desbloqueio do perfil.
 nulavio-chooser-recovery-unsettled = Não foi possível concluir agora a troca do código de recuperação que tinha ficado pela metade: os dois códigos ainda abrem este perfil. Isso é tentado de novo na próxima vez que o perfil for desbloqueado.

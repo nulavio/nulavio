@@ -143,6 +143,22 @@ MESSAGES = {
     "longer open it (`nulavio vault status` shows what it has)",
 }
 
+# An unlock whose generation check failed and whose clean-up refused to unmount the volume (#991), which it left mounted
+# and decrypted (VaultError.left_open, #1570): the check's reason, then that the profile was left unlocked, never that
+# nothing was opened, and what to do. Keyed by the check's codes; any other is said as "storage-failed" (answer_code).
+# The Shell's words for the helper's `<code>-left-open` are err_<code>_left_open; the chooser has one notice for all.
+_LEFT_UNLOCKED = "so it was left unlocked: lock it (`nulavio vault lock`), or check what is mounted at its folder"
+_LEFT_OPEN = f"Nulavio could not lock the profile again after the check, {_LEFT_UNLOCKED}"
+LEFT_OPEN = {
+    "rollback": f"the profile's key file is older than the profile (restored from a backup?); {_LEFT_OPEN}",
+    "record-missing": f"the record inside the profile that its key file belongs with is missing; {_LEFT_OPEN}. Then "
+    "restore the profile's encrypted files (its .vault folder: cipher/ with vault.json) together from a backup",
+    "wrong-container": f"this key file belongs to another profile; {_LEFT_OPEN}",
+    # No check may have run (a P that could not be opened, #1571 review): no "after the check" here.
+    "storage-failed": f"the profile's encrypted storage could not be checked; Nulavio could not lock the profile again, "
+    f"{_LEFT_UNLOCKED}",
+}
+
 # What a removal leaves behind, said where one is made (ADR 0015).
 REMOVAL_NOTE = (
     "A copy of the profile's key file made before now still opens the profile's files with what was removed, "
@@ -287,7 +303,9 @@ def refusal(exc: VaultError | StorageError, fallback: str) -> str:
     """The words for a refused command: its MESSAGES entry, or `fallback` for a code with none; an entry refused at
     P.plaintext-migrating names that entry and what it is, so that the person knows what to move away (#1069), and a
     protection refused for a file system mounted inside the profile (#991 review), or at the profile's folder or at
-    P.vault (#1526), names that mount point."""
+    P.vault (#1526), names that mount point. An unlock whose clean-up left the volume mounted says so (LEFT_OPEN, #1570)."""
+    if exc.left_open:
+        return LEFT_OPEN.get(exc.code, LEFT_OPEN["storage-failed"])
     if names_entry(exc):
         return staging_refused(exc.entry, exc.what, exc.code)
     if isinstance(exc, MountedInProfile):  # names the mount point (#991 review)
@@ -354,8 +372,10 @@ def unlock_for_run(prof: profile.Profile, *, password_stdin: bool = False):
         try:
             return profiles.unlock(prof, keyring=keyring())
         except VaultError as exc:
-            # An entry refused beside the profile refuses the password the same way: said once (#1121 review).
-            if "password" not in methods or exc.code in STAGING_CODES or names_entry(exc):
+            # An entry refused beside the profile refuses the password the same way: said once (#1121 review). So is an
+            # unlock left unlocked after its failed check (#1570): a password cannot pass that check, and its own try
+            # would end with other words.
+            if "password" not in methods or exc.code in STAGING_CODES or names_entry(exc) or exc.left_open:
                 raise
             _err(f"{refusal(exc, exc.code)}; asking for the password instead")
     if "password" not in methods:
@@ -820,6 +840,15 @@ def spawn_phone_session(request: dict, timeout: float = 20.0) -> dict:
 HOLD_REFUSALS = frozenset({"locked", "busy", "storage-failed"})
 
 
+def answer_code(exc: VaultError) -> str:
+    """The code the helper answers for a refusal (`_api`, a phone unlock's session): the error's own, or for an unlock
+    whose clean-up left the volume mounted, `<code>-left-open` with the check's code when LEFT_OPEN has words for it,
+    else "storage-failed-left-open" (#1570). The Shell says each with err_<code>_left_open, the chooser with one notice."""
+    if exc.left_open:
+        return f"{exc.code if exc.code in LEFT_OPEN else 'storage-failed'}-left-open"
+    return exc.code
+
+
 def mounted_inside(exc: Exception) -> dict:
     """What an answer of the helper's (`_api`) or of `vault hold` says beside "storage-failed" for a folder at
     P.plaintext-migrating with a file system mounted at a folder inside it (storage.MOUNTED_INSIDE, #991): the entry, as
@@ -1062,8 +1091,9 @@ def _api(args) -> int:
         result = api_request(request)
     except (VaultError, StorageError) as exc:
         # A file system mounted inside the staged folder (#991) is "storage-failed" with the entry and what it is
-        # beside it (mounted_inside(), #1493). Any other "storage-failed" stays the code alone.
-        result = {"error": exc.code, **mounted_inside(exc)}
+        # beside it (mounted_inside(), #1493). Any other "storage-failed" stays the code alone. An unlock whose clean-up
+        # left the volume mounted has a code of its own (answer_code(), #1570).
+        result = {"error": answer_code(exc), **mounted_inside(exc)}
     except profile.ProfileInUse:
         result = {"error": "in-use"}
     except (profile.ProfileError, ValueError, OSError) as exc:

@@ -70,7 +70,7 @@ const IDS = [
   "must-choose", "agent-headline", "agent-window", "migrating-headline", "migrating", "staging-refused-headline",
   "staging-unproven-headline", "profile-folder-refused-headline", "staging-mounted-inside-headline", "other-mount-headline",
   "busy-headline", "busy",
-  "helper-failed-headline", "helper-failed",
+  "helper-failed-headline", "helper-failed", "left-open",
 ];
 let l10n = null;
 const words = new Map();
@@ -559,6 +559,11 @@ function unlockDialog(document, profile, state, texts) {
           input.focus();
         } else if (UNAVAILABLE.has(code)) {
           say(t("storage-missing"), "error");
+        } else if (code.endsWith("-left-open")) {
+          // Refused, and the clean-up left the volume mounted (#1570): said as left unlocked, not as unexpected. One notice
+          // for every code, which names no check: after storage-failed none may have run (#1571 review).
+          console.error("Nulavio chooser: unlock", e);
+          say(t("left-open"), "error");
         } else if (STAGING.has(code)) {
           // Refused for what is at the staging path (written there while this step was up): no secret helps, so the
           // step closes and the notice that says what to do replaces it (#1132).

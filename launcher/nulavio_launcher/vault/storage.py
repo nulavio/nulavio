@@ -64,6 +64,23 @@ class StorageError(VaultError):
     pass
 
 
+class CleanupRefused(StorageError):
+    """An unlock's clean-up after a failed generation check that refused to unmount (Container._unmount_checked, #991):
+    nothing was unmounted, and the volume stays mounted and decrypted. "storage-failed", which the unlock leaves under
+    the check's own error, marked `left_open` (Container._clean_up, #1570)."""
+
+    def __init__(self, message: str):
+        super().__init__("storage-failed", message)
+
+
+def _left_open(exc: BaseException, refused: bool) -> BaseException:
+    """`exc`, the error of an unlock whose generation check failed, marked as one whose clean-up refused to unmount the
+    volume and left it mounted (VaultError.left_open, #1570) when `refused`. Another exception (an interrupt) is not."""
+    if refused and isinstance(exc, VaultError):
+        exc.left_open = True
+    return exc
+
+
 class EngineOnProfile(StorageError):
     """An interrupted protection that is not undone while an engine has the profile open (#1033): "in-use", as the
     helper's answer and the Shell's words have it. Or while one may have it open: its lock is there and cannot be
@@ -1215,12 +1232,13 @@ class Container:
                 # Whatever went wrong with the check (a rollback, a damaged record, an I/O error):
                 # a volume whose generation was not checked does not stay open, also when a file
                 # in it is held open (it is then detached), and the reason given is the check's.
-                # Only while the mount at P is still the one the handle reached (_unmount_checked).
+                # Only while the mount at P is still the one the handle reached (_unmount_checked); a refusal leaves
+                # it mounted, and the error says so (_clean_up, #1570).
                 held, anchor = anchor, None
-                with contextlib.suppress(StorageError, subprocess.SubprocessError, OSError):
-                    self._unmount_checked(held, lazy_after=True)
+                refused = self._clean_up(held, lazy_after=True)
                 if isinstance(exc, RECORD_ERRORS):
-                    raise StorageError("storage-failed", type(exc).__name__) from None
+                    raise _left_open(StorageError("storage-failed", type(exc).__name__), refused) from None
+                _left_open(exc, refused)
                 raise
             finally:
                 if anchor is not None:
@@ -1246,7 +1264,8 @@ class Container:
         is not checked, so it is refused, and unmounted when the profile's own volume alone is at P (#1011 review,
         round 2; its source too since #801), looked at through an O_PATH handle on P that the clean-up compares
         (#991); otherwise nothing is unmounted and the refusal is logged (`vault.unlock-cleanup-refused`, "no-handle"
-        when that handle cannot be taken, "not-own-volume" when it reaches anything else). The table
+        when that handle cannot be taken, "not-own-volume" when it reaches anything else). After any refused clean-up the
+        error is marked `left_open`: its words say the profile was left unlocked (_clean_up, #1570). The table
         is read once before the handle too: another file system already at P is refused without opening it, so a FUSE
         mount whose directory open never answers does not hold the state lock (round 3). Another encrypted folder's
         volume is refused and left mounted like another file system: it is not the profile's to unmount (#801)."""
@@ -1264,13 +1283,14 @@ class Container:
                 raise
             if anchor is None:
                 log.event("vault.unlock-cleanup-refused", code="no-handle")
+                refused = True
             elif refusal is None:
-                with contextlib.suppress(StorageError, subprocess.SubprocessError, OSError):
-                    self._unmount_checked(anchor)
+                refused = self._clean_up(anchor)
             else:
                 os.close(anchor)
                 log.event("vault.unlock-cleanup-refused", code="not-own-volume")
-            raise StorageError("storage-failed", type(exc).__name__) from None
+                refused = True
+            raise _left_open(StorageError("storage-failed", type(exc).__name__), refused) from None
         try:
             refusal = self.own_volume_refusal(volume)  # the mount this handle reached, not only the table (#992)
             if refusal:
@@ -1285,10 +1305,10 @@ class Container:
             # The handle the check used is the volume's: the clean-up unmounts the mount at P only while it is that one,
             # and closes the handle before fusermount runs, as a handle held on the volume would keep it busy (#991).
             held, volume = volume, None
-            with contextlib.suppress(StorageError, subprocess.SubprocessError, OSError):
-                self._unmount_checked(held)
+            refused = self._clean_up(held)
             if isinstance(exc, RECORD_ERRORS):
-                raise StorageError("storage-failed", type(exc).__name__) from None
+                raise _left_open(StorageError("storage-failed", type(exc).__name__), refused) from None
+            _left_open(exc, refused)
             raise
         finally:
             if volume is not None:
@@ -1302,6 +1322,19 @@ class Container:
             return os.open(resolved_folder(self.mountpoint), os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         except (OSError, StorageError):
             return None
+
+    def _clean_up(self, anchor: int | None, *, lazy_after: bool = False) -> bool:
+        """_unmount_checked() for an unlock whose generation check failed, whose own failure is never the unlock's error
+        (that stays the check's): True when it refused to unmount (CleanupRefused), which leaves the volume mounted and
+        decrypted, and the unlock's error says so (`left_open`, #1570). False when it unmounted the volume, and when it
+        failed otherwise (fusermount busy past its wait, an error of its own): the error's words stay the check's."""
+        try:
+            self._unmount_checked(anchor, lazy_after=lazy_after)
+        except CleanupRefused:
+            return True
+        except (StorageError, subprocess.SubprocessError, OSError):
+            pass
+        return False
 
     def _unmount_checked(self, anchor: int | None, *, lazy_after: bool = False) -> None:
         """The clean-up of an unlock whose generation check failed (mount(), _already_open()): unmount the volume
@@ -1320,8 +1353,9 @@ class Container:
         the volume stays mounted, `vault.unlock-cleanup-refused` is logged with a code ("other-mount", "not-own-volume",
         "mount-id-unreadable" when an id cannot be read, as two unreadable ids are not one mount, or "no-handle" when
         P cannot be opened; _already_open() logs "no-handle" and "not-own-volume" itself when it has no handle to give
-        this, or one that reaches something else), and this raises "storage-failed", which the unlock leaves under the
-        check's own error.
+        this, or one that reaches something else), and this raises CleanupRefused ("storage-failed"), which the unlock
+        leaves under the check's own error, marked `left_open` so that its words say the profile was left unlocked (_clean_up,
+        #1570).
         With nothing at P (a folder above it renamed aside, or a mount table that cannot be read at unmount()'s first look, which
         reads as nothing there; after a first attempt, at a later look), unmount() runs no fusermount, and after a first attempt
         none more while no gocryptfs volume is at P; nothing is refused or logged then. Between that comparison and fusermount's
@@ -1339,7 +1373,7 @@ class Container:
                 if refusal is not None:
                     code, said = refusal
                     log.event("vault.unlock-cleanup-refused", code=code)
-                    raise StorageError("storage-failed", said)
+                    raise CleanupRefused(said)
 
             self.unmount(wait=2.0, lazy_after=lazy_after, confirm=confirm)
         finally:
@@ -2848,8 +2882,10 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
                     container.mount(vault)
                     _copy_staged(staging, path)  # never through a file system mounted in it since the look (#991)
                     container.unmount()
-                except BaseException:
+                except BaseException as exc:
                     _undo(path, staging)
+                    if isinstance(exc, VaultError):
+                        exc.left_open = False  # a volume its check's clean-up left mounted is gone, undone (#1570)
                     raise
                 try:
                     _mark_complete(container.root, operation)

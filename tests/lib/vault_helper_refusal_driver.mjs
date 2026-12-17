@@ -102,6 +102,8 @@ const CASES = {
   forget_vault_folder_mounted: [forget, { error: "vault-folder-mounted" }],
   forget_busy: [forget, { error: "busy" }],
   forget_done: [forget, { forgotten: true }],
+  // #1570: an unlock whose clean-up after a failed check left the volume open: a code of its own, passed on as it is.
+  left_open_unlock: [unlock, { error: "rollback-left-open" }],
 };
 
 const out = {};

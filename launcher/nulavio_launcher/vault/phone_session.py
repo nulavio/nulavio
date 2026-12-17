@@ -590,13 +590,15 @@ def main() -> int:
     try:
         (pair if session.kind == "pair" else unlock)(session, request, emit)
     except (VaultError, OSError) as exc:
-        from .cli import mounted_inside
+        from .cli import answer_code, mounted_inside
 
-        session.set("failed", error=getattr(exc, "code", "failed"))
+        # An unlock whose clean-up after a failed check left the volume mounted: the helper's code for it (#1570).
+        code = answer_code(exc) if isinstance(exc, VaultError) else "failed"
+        session.set("failed", error=code)
         # A file system mounted inside the staged folder, met as the profile is settled (profiles.container): the entry
         # and what it is beside "storage-failed", as the helper's own answers say it (#991, #1493, #1544 review), which
         # the helper passes on (spawn_phone_session). Any other refusal stays the code alone.
-        emit({"error": getattr(exc, "code", "failed"), **mounted_inside(exc)})
+        emit({"error": code, **mounted_inside(exc)})
     finally:
         request.pop("current", None)
         request.pop("password", None)
