@@ -1291,7 +1291,7 @@ class Container:
                 os.close(volume)
 
     def _anchor(self) -> int | None:
-        """An O_PATH handle on P, by its path as fusermount takes it: the mount a lookup of P reaches now (#991). It opens
+        """An O_PATH handle on the folder P resolves to, where fusermount's own lookup of P lands: the mount it reaches now (#991). It opens
         nothing in the file system it reaches, so a volume whose daemon is gone gives one too. None when it cannot be
         taken."""
         try:
