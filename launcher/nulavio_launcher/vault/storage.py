@@ -994,7 +994,8 @@ class Container:
         release (_lock_bare_if_locked), which opens P by its path, is left out: the folder was repaired through the
         handle, and what is at P by then may be another folder, or a file system mounted over a folder above P, that
         the caller never checked (#1496 review). A call that finds the lock busy meanwhile leaves its repair to this
-        holder, which has made the checked folder 0500 through its handle already."""
+        holder, which has repaired the checked folder through its handle already, as _lock_bare_mountpoint() decides
+        (left alone with an engine on it or on another mount than P's parent)."""
         if self._lock_owner == threading.get_ident():  # this call runs under the lock already (a lock after exit)
             self._lock_bare_mountpoint(handle)
             return

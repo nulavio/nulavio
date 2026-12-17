@@ -13921,12 +13921,13 @@ class VisibleVolumeTest(StorageCase):
         self.assertEqual(len(decoy), 1)
         self.assertTrue(self._alive(decoy[0]), "the engine in the cover was signalled")
 
-    def test_a_forced_lock_whose_open_of_the_folder_finds_nothing_after_its_volume_went_refuses_a_cover(self):
-        # #1496 fix check: on the mounted route, a held open of P that found nothing (None, what _hold_folder() gives
-        # for ENOENT and ENOTDIR) left a look by P's path with no bare folder's rule. With the volume lazily unmounted
-        # and a FUSE file system of the user's mounted over P's parent before that open, the look found no row at P,
-        # the unmount found nothing mounted, and its repair by P's path made the cover's P read-only after reading its
-        # P/lock. The parent half of the bare folder's rule now applies there, as _covered() applies it.
+    def _lock_with_no_open_of_the_folder_after_its_volume_went(self, *, with_engine: bool) -> None:
+        """#1496 fix check: on the mounted route, a held open of P that found nothing (None, what _hold_folder() gives
+        for ENOENT and ENOTDIR) left a look by P's path with no bare folder's rule. With the volume lazily unmounted and
+        a FUSE file system of the user's mounted over P's parent before that open, the look found no row at P, the
+        unmount found nothing mounted, and its repair by P's path read the cover's P/lock and, with no engine named
+        there, made the cover's P read-only (0500). The parent half of the bare folder's rule now applies there, as
+        _covered() applies it."""
         prof, _ = self.encrypted_profile()
         profiles.unlock(prof, password=PASSWORD)
         self.assertTrue(storage.Container(prof.path).gocryptfs_mounted())
@@ -13934,7 +13935,8 @@ class VisibleVolumeTest(StorageCase):
 
         def held(*args, **kwargs):
             subprocess.run(["fusermount3", "-u", "-z", str(prof.path)], check=True, capture_output=True)
-            decoy.append(self._engine_in(self._cover_parent(prof)))
+            hidden = self._cover_parent(prof)
+            decoy.append(self._engine_in(hidden) if with_engine else None)
             return None  # the cover answers ENOENT to that one open
 
         with (
@@ -13944,8 +13946,15 @@ class VisibleVolumeTest(StorageCase):
             profiles.lock(prof, force=True, wait=5)
         self.assertEqual(ctx.exception.code, "storage-failed")
         self.assertEqual(len(decoy), 1)
-        self.assertTrue(self._alive(decoy[0]), "the engine in the cover was signalled")
+        if with_engine:
+            self.assertTrue(self._alive(decoy[0]), "the engine in the cover was signalled")
         self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)  # the cover's P: not repaired
+
+    def test_a_forced_lock_whose_open_of_the_folder_finds_nothing_after_its_volume_went_refuses_a_cover(self):
+        self._lock_with_no_open_of_the_folder_after_its_volume_went(with_engine=False)
+
+    def test_a_forced_lock_whose_open_of_the_folder_finds_nothing_reads_no_engines_lock_in_a_cover(self):
+        self._lock_with_no_open_of_the_folder_after_its_volume_went(with_engine=True)
 
     def _covered_bare_profile(self) -> tuple[profile.Profile, Path]:
         """A protected profile with nothing mounted at P, and a gocryptfs volume of another folder mounted over P's
