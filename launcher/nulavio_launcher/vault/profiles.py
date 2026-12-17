@@ -530,16 +530,29 @@ def _covered(box: Container) -> bool:
     before anything is settled or repaired (#1496, item 1): with something mounted at P, a handle on P that reaches a
     mount hidden by a file system mounted over a folder above P (MountLook.hidden()); with nothing, the bare folder's
     rule (_bare_cover). Only a look that refuses counts: one that cannot be made (a table that cannot be read, a link
-    loop, a handle that cannot be taken) goes on as before, to the settling's own strict looks, which refuse what they
+    loop) goes on as before, to the settling's own strict looks, which refuse what they
     cannot read ("storage-failed"); taking it for refused would skip the refusal of what an interrupted protection left
     beside P, and the lock's next looks, if the table reads again by then, would unmount the user's file system at P
-    (#1068 review, round 2). Nothing at P is not refused: there is no P/lock to read and no folder to repair."""
+    (#1068 review, round 2).
+
+    A held open of P that finds nothing (ENOENT, ENOTDIR) or fails (EACCES, EIO) is not taken for "not covered" (#1496
+    review): a FUSE program of the user's can give that answer to that one lookup and show a P afterwards, since FUSE
+    keeps no error answer, and the settling would then read its P/lock and make its P read-only. The parent half of the
+    bare folder's rule (_user_fuse_above) still applies then: a FUSE file system of the user's that a handle on P's
+    parent reaches, or one mounted at P's parent, is a cover, and so is a handle on P's parent that cannot be taken or
+    whose mount cannot be read, as the bare folder's rule refuses it. What it costs: a lock request or the watcher
+    then settles nothing for a profile inside such a file system (an interrupted protection, a new key); other
+    launcher calls still do (residual-risks.md, R95)."""
     try:
         held = _hold_folder(box)
     except OSError:
-        return False
+        held = None
     if held is None:
-        return False
+        try:
+            above = _parent_look(box)
+            return above.reached is None or _user_fuse_above(above) is not None
+        except (OSError, RuntimeError):  # a table that cannot be read: not a refusal, as above (#1068 review, round 2)
+            return False
     try:
         look = box._look_at_mountpoint(strict_table=True, handle=held)
         return look.hidden() if look.rows else _bare_cover(box, look) is not None
@@ -596,11 +609,26 @@ def _bare_cover(box: Container, look: storage.MountLook) -> bytes | None:
     """With no row at P (`look`, taken with a handle on P), the type of the mount for which the bare folder's rule
     refuses P (_bare_folder_or_refuse), b"?" when it is not known, or None: P passes. Reads the table at P's parent
     strictly; its errors raise."""
-    above = Container(box.mountpoint.parent)._look_at_mountpoint(strict_table=True)
+    above = _parent_look(box)
     if look.reached is None or above.reached is None or look.reached != above.reached:
         return look.reached_kind or above.reached_kind or b"?"
     if look.reached_user_fuse():
         return look.reached_kind
+    return _user_fuse_above(above)
+
+
+def _parent_look(box: Container) -> storage.MountLook:
+    """A look at P's parent folder, with a handle on it taken for that look, the table read strictly; its errors
+    raise."""
+    return Container(box.mountpoint.parent)._look_at_mountpoint(strict_table=True)
+
+
+def _user_fuse_above(above: storage.MountLook) -> bytes | None:
+    """The parent half of the bare folder's rule (_bare_cover), on a look at P's parent (_parent_look): the type of a
+    FUSE file system mounted by this user (storage.user_fuse()) that a handle on P's parent reaches, or of one mounted
+    at P's parent (visible there or under another file system); None when there is none."""
+    if above.reached_user_fuse():
+        return above.reached_kind
     return next((row.kind for row in above.rows if storage.user_fuse(row.kind, row.options)), None)
 
 

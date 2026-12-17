@@ -13845,6 +13845,38 @@ class VisibleVolumeTest(StorageCase):
                     request()
                 self.assertEqual(stat.S_IMODE(os.stat(hidden).st_mode), 0o700)
 
+    def test_a_lock_through_a_cover_whose_first_open_of_the_folder_fails_settles_nothing(self):
+        # #1496 review: _container()'s first look took a held open of P that found nothing (ENOENT, ENOTDIR) or failed
+        # (EACCES, EIO) for "not covered", and settled and repaired by path through the cover: a FUSE program of the
+        # user's can answer so to that one lookup and show a P afterwards (FUSE keeps no error answer). Its P/lock was
+        # read and its P made read-only before the lock's own look refused. The parent half of the bare folder's rule
+        # now still applies: a FUSE file system of the user's that P's parent reaches is a cover, nothing is settled.
+        prof, hidden = self._covered_bare_profile()
+        real = profiles._hold_folder
+        # None: what _hold_folder() gives for ENOENT and ENOTDIR; any other error it raises.
+        for answer in (None, PermissionError(errno.EACCES, "Permission denied"), OSError(errno.EIO, "I/O error")):
+            calls = []
+            os.chmod(hidden, 0o700)
+
+            def held(box, answer=answer, calls=calls):
+                calls.append(True)
+                if len(calls) == 1:  # _covered()'s, the first: the cover answers so once
+                    if isinstance(answer, OSError):
+                        raise answer
+                    return answer
+                return real(box)
+
+            with (
+                self.subTest(answer=answer),
+                mock.patch.object(profiles, "_hold_folder", side_effect=held),
+                mock.patch.object(log, "event") as event,
+                self.assertRaises(profiles.OtherFileSystem) as ctx,
+            ):
+                profiles.lock(prof, force=True)
+            self.assertEqual(ctx.exception.code, "storage-failed")
+            self.assertEqual(stat.S_IMODE(os.stat(hidden).st_mode), 0o700, answer)  # the cover's P: not repaired
+            event.assert_any_call("vault.closing-not-settled", profile=prof.name)
+
     def test_a_lock_through_a_cover_leaves_the_covers_folder_mode_as_it_is(self):
         # #1496, item 1, unpatched: the cover's P was made read-only by the repair that ran before the lock's look.
         prof, hidden = self._covered_bare_profile()
