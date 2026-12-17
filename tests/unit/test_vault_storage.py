@@ -13813,13 +13813,45 @@ class VisibleVolumeTest(StorageCase):
             decoy.append(self._engine_in(hidden))
 
         with (
-            self._swap_after(profiles, "_look_or_refuse", cover),
+            self._swap_after(profiles, "_bare_folder_or_refuse", cover),  # the mounted route's look too (#1496 review)
             mock.patch.object(storage.Container, "unmount", autospec=True),  # the read and the signal, not the unmount
         ):
             profiles.lock(prof, force=True, wait=5)
         self.assertEqual(len(decoy), 1)
         self.assertTrue(self._alive(decoy[0]), "the engine in the cover was signalled")
         wait_for(lambda: not self._alive(engine))
+
+    def test_a_forced_lock_whose_volume_went_before_its_look_refuses_a_cover_mounted_meanwhile(self):
+        # #1496 review: lock() took the mounted route from a read of the table by P's path, made before its handle on
+        # P. With the volume gone after that read and a FUSE file system of the user's mounted over P's parent before
+        # the handle, the held look found no row at P, so nothing hid P (MountLook.hidden() with no rows), and no bare
+        # folder rule ran: the lock read the cover's P/lock through the handle and --force signalled the process both
+        # of its marks named. With no row at P the mounted route now applies the bare folder's rule as well.
+        prof, _ = self.encrypted_profile()
+        profiles.unlock(prof, password=PASSWORD)
+        box = storage.Container(prof.path)
+        self.assertTrue(box.gocryptfs_mounted())
+        decoy = []
+
+        def swap():
+            subprocess.run(["fusermount3", "-u", "-z", str(prof.path)], check=True, capture_output=True)
+            decoy.append(self._engine_in(self._cover_parent(prof)))
+
+        real = profiles._hold_folder_or_refuse
+
+        def held(*args, **kwargs):
+            if not decoy:
+                swap()
+            return real(*args, **kwargs)
+
+        with (
+            mock.patch.object(profiles, "_hold_folder_or_refuse", side_effect=held),
+            self.assertRaises(profiles.HiddenVolume) as ctx,
+        ):
+            profiles.lock(prof, force=True, wait=5)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertEqual(len(decoy), 1)
+        self.assertTrue(self._alive(decoy[0]), "the engine in the cover was signalled")
 
     def _covered_bare_profile(self) -> tuple[profile.Profile, Path]:
         """A protected profile with nothing mounted at P, and a gocryptfs volume of another folder mounted over P's

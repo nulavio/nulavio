@@ -352,8 +352,14 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
         if not refused:
             # The engine's lock is read through P, and with `force` its engine signalled: never through a file system
             # mounted over a folder above P, which hides the volume whose row is at P (#992). With P.vault refused,
-            # _volume_visible_or_refuse() above has looked already, with the same handle.
-            _look_or_refuse(box, prof, handle=held)
+            # _volume_visible_or_refuse() above has looked already, with the same handle. `mounted` was read by P's
+            # path before the handle was taken: a volume gone since leaves no row at P for the look to compare with
+            # what the handle reaches, so the bare folder's rule applies then too (#1496 review), and a cover mounted
+            # meanwhile is refused as on the bare route.
+            if held is not None:
+                _bare_folder_or_refuse(box, prof, held)
+            else:
+                _look_or_refuse(box, prof)
         pid = prof.running_pid(folder=held) if held is not None else None
         if pid:
             if not force:
@@ -592,7 +598,9 @@ def _bare_folder_or_refuse(box: Container, prof: profile.Profile, held: int) -> 
     _hold_folder): the look goes by it, and the engine's lock is then read through it, never by P's path (#1496,
     item 2), so what is read is the folder this look checked; nothing at P is no engine's lock, and the lock does
     not come here then. The table read strictly, as every look of a lock (#1050). Something mounted at P since the
-    lock's own look is refused as _look_or_refuse() would refuse it."""
+    lock's own look is refused as _look_or_refuse() would refuse it. The mounted route's look comes here too (#1496
+    review): it took that route from a read by P's path before its handle, and a volume gone since leaves no row at P,
+    as on this route."""
     try:
         look = box._look_at_mountpoint(strict_table=True, handle=held)
         kind = None if look.rows else _bare_cover(box, look)
