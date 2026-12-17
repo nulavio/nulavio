@@ -22,11 +22,11 @@ import time
 import unittest
 import uuid
 from pathlib import Path
-from typing import NamedTuple
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
+from harness import flock_by, listing, lock_rows
 from marionette import Marionette, MarionetteError
 from staged_mount import StagedMount
 from vault_interrupt import INTERRUPTED_MIGRATION
@@ -42,44 +42,6 @@ READY = sodium.available() and storage.tools_available()
 
 def contains(directory: Path, needle: bytes) -> bool:
     return any(needle in p.read_bytes() for p in directory.rglob("*") if p.is_file())
-
-
-class LockRow(NamedTuple):
-    """One lock in /proc/locks. A lease's breaker (a process whose open waits for the lease to be given up) is listed
-    under the lease's row number, marked waiting, with no inode."""
-
-    row: str
-    waiting: bool
-    kind: str  # FLOCK, POSIX, OFDLCK, LEASE...
-    state: str  # ADVISORY for a lock; ACTIVE, BREAKING or BREAKER for a lease
-    pid: int
-    inode: int | None
-
-
-def lock_rows() -> list[LockRow]:
-    """The kernel's locks, read once. Matched by inode and PID, never by device: on Btrfs the device shown there is the
-    file system's, not the st_dev of a file in a subvolume."""
-    rows = []
-    for line in Path("/proc/locks").read_text().splitlines():
-        fields = line.split()
-        waiting = fields[1] == "->"
-        kind, state, _type, pid, where = fields[2 if waiting else 1 :][:5]
-        place = where.split(":")
-        rows.append(LockRow(fields[0], waiting, kind, state, int(pid), int(place[2]) if len(place) == 3 else None))
-    return rows
-
-
-def flock_by(pid: int, path: Path, *, waiting: bool = False) -> bool:
-    """Whether `pid` holds (or, `waiting`, waits for) a flock on the file now named `path`."""
-    try:
-        inode = os.stat(path, follow_symlinks=False).st_ino
-    except FileNotFoundError:
-        return False
-    return any(r.kind == "FLOCK" and r.waiting == waiting and r.pid == pid and r.inode == inode for r in lock_rows())
-
-
-def listing(folder: Path) -> tuple[int, list[str]]:
-    return os.lstat(folder).st_ino, sorted(p.name for p in folder.iterdir())
 
 
 def force_cleanup(tmp: Path) -> None:

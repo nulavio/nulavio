@@ -12414,6 +12414,516 @@ class MigrationUnderLockTest(unittest.TestCase):
         storage._release(prof_dir, fd2)
 
 
+# A stand-in for a confined engine (StartHoldTest): it waits for `go`, then takes a profile lock as an engine does (a
+# POSIX write lock over the whole of .parentlock, then the `+` lock link), and runs until `stop` is there. With a third
+# file name, it starts a process of its own first that keeps the descriptors it was given, writes that one's PID
+# there, and exits at once (bubblewrap's monitor gone, its process inside still holding the lock's copy).
+STAND_IN = """
+import fcntl, os, subprocess, sys, time
+folder, go, stop = sys.argv[1:4]
+if len(sys.argv) > 4:
+    kept = [int(fd) for fd in os.listdir('/proc/self/fd') if int(fd) > 2]
+    inner = subprocess.Popen([sys.executable, '-I', '-c', 'import time\\nwhile True: time.sleep(1)'], pass_fds=kept)
+    open(sys.argv[4], 'w').write(str(inner.pid))
+    sys.exit(0)
+while not os.path.exists(go):
+    if os.path.exists(stop):
+        sys.exit(0)
+    time.sleep(0.01)
+fd = os.open(os.path.join(folder, '.parentlock'), os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.lockf(fd, fcntl.LOCK_EX)
+os.symlink('127.0.0.1:+%d' % os.getpid(), os.path.join(folder, 'lock'))
+while not os.path.exists(stop):
+    time.sleep(0.01)
+"""
+
+
+class StartHoldTest(unittest.TestCase):
+    """#1561: a confined start's hold of the protection's lock beside P (storage.hold_for_start, StartHold). The lock is
+    held from before `nulavio run --confined` looks inside P until its engine holds P's lock; what that run saw is read
+    again under it; and once bubblewrap has a copy of the lock (`--sync-fd`), it is let go only when our engine has P
+    or nothing else can hold it."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="nv-starthold-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = self.tmp / "work"
+        self.path.mkdir(mode=0o700)
+        self.name = self.tmp / "work.migrating.lock"
+        self.staging = self.tmp / "work.plaintext-migrating"
+
+    def free(self) -> bool:
+        """Whether another taker gets the lock now (it is let go again at once)."""
+        fd = storage._migration_lock(self.path, wait=False)
+        if fd is None:
+            return False
+        storage._release(self.path, fd)
+        return True
+
+    def named_inode(self) -> int | None:
+        try:
+            return os.stat(self.name, follow_symlinks=False).st_ino
+        except FileNotFoundError:
+            return None
+
+    def stand_in(self, hold: storage.StartHold, *extra: str, go: bool = False) -> tuple[subprocess.Popen, Path, Path]:
+        """The stand-in engine, started as confine.start() starts bubblewrap: with a copy of the hold's lock."""
+        go_file, stop = self.tmp / "go", self.tmp / "stop"
+        if go:
+            go_file.touch()
+        hold.spawning = True
+        child = subprocess.Popen(
+            [sys.executable, "-I", "-c", STAND_IN, str(self.path), str(go_file), str(stop), *extra], pass_fds=(hold.fd,)
+        )
+        hold.child = child
+
+        def end() -> None:
+            stop.touch()
+            if child.poll() is None:
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+
+        self.addCleanup(end)
+        return child, go_file, stop
+
+    def hand_over_in_thread(self, hold: storage.StartHold) -> threading.Thread:
+        thread = threading.Thread(target=hold.hand_over, kwargs={"interval": 0.01})
+        thread.start()
+        self.addCleanup(thread.join, 30)
+        return thread
+
+    def read(self) -> mock._patch:
+        """Profile.running_pid, counted: `self.reads` lists what each of hand_over()'s reads gave."""
+        self.reads: list = []
+        real = profile.Profile.running_pid
+
+        def running_pid(prof, *args, **kwargs):
+            try:
+                found = real(prof, *args, **kwargs)
+            except OSError as exc:
+                self.reads.append(exc)
+                raise
+            self.reads.append(found)
+            return found
+
+        return mock.patch.object(profile.Profile, "running_pid", autospec=True, side_effect=running_pid)
+
+    def read_again(self, times: int = 5) -> None:
+        """Wait until hand_over() has read P's lock `times` more times."""
+        seen = len(self.reads)
+        wait_for(lambda: len(self.reads) >= seen + times)
+
+    def test_a_free_lock_is_held_then_let_go_with_its_name_once(self):
+        hold = storage.hold_for_start(self.path, protected=False)
+        self.assertIsNotNone(hold.fd)
+        self.assertEqual(self.named_inode(), os.fstat(hold.fd).st_ino)
+        self.assertFalse(self.free())
+        hold.release()
+        self.assertIsNone(self.named_inode())
+        self.assertTrue(self.free())
+        hold.release()  # once only: nothing to do the second time
+        self.assertIsNone(hold.fd)
+
+    def test_a_lock_held_by_another_process_refuses_after_the_wait(self):
+        held = storage._migration_lock(self.path, wait=False)
+        self.addCleanup(storage._release, self.path, held)
+        inode = os.fstat(held).st_ino
+        started = time.monotonic()
+        with self.assertRaises(storage.MigrationBusy) as refused:
+            storage.hold_for_start(self.path, protected=False, wait=0.2)
+        self.assertGreaterEqual(time.monotonic() - started, 0.2)
+        self.assertEqual(refused.exception.code, "migration-busy")
+        self.assertEqual(self.named_inode(), inode)  # the holder's lock is left as it is
+        self.assertFalse(self.free())
+        with mock.patch.object(storage, "MIGRATION_WAIT", 0.1), self.assertRaises(storage.MigrationBusy):
+            storage.hold_for_start(self.path, protected=False)  # the wait is MIGRATION_WAIT when none is given
+
+    def test_a_holder_that_lets_go_during_the_wait_gives_the_lock(self):
+        held = storage._migration_lock(self.path, wait=False)
+        timer = threading.Timer(0.2, storage._release, (self.path, held))
+        timer.start()
+        self.addCleanup(timer.join)
+        hold = storage.hold_for_start(self.path, protected=False, wait=10)
+        self.addCleanup(hold.release)
+        self.assertIsNotNone(hold.fd)
+        self.assertEqual(self.named_inode(), os.fstat(hold.fd).st_ino)
+
+    def test_a_staged_entry_seen_under_the_lock_refuses_and_is_left(self):
+        def folder():
+            self.staging.mkdir()
+            (self.staging / "staged.txt").write_text("staged")
+
+        for make in (folder, lambda: self.staging.symlink_to("nowhere")):
+            with self.subTest(make):
+                make()
+                with self.assertRaises(storage.ChangedWhileStarting) as refused:
+                    storage.hold_for_start(self.path, protected=False)
+                self.assertEqual(refused.exception.code, "changed-while-starting")
+                self.assertTrue(os.path.lexists(self.staging))
+                self.assertIsNone(self.named_inode())
+                self.assertTrue(self.free())
+                if self.staging.is_symlink():
+                    self.staging.unlink()
+                else:
+                    shutil.rmtree(self.staging)
+
+    def test_a_staged_folder_made_by_the_holder_it_waited_for_refuses(self):
+        # A protection that renamed P away while this start waited for its lock (killed then, or its undo pending).
+        held = storage._migration_lock(self.path, wait=False)
+
+        def protect_and_stop() -> None:
+            self.staging.mkdir()
+            storage._release(self.path, held)
+
+        timer = threading.Timer(0.2, protect_and_stop)
+        timer.start()
+        self.addCleanup(timer.join)
+        with self.assertRaises(storage.ChangedWhileStarting):
+            storage.hold_for_start(self.path, protected=False, wait=10)
+        self.assertTrue(self.staging.is_dir())
+        self.assertTrue(self.free())
+
+    def test_a_key_file_that_came_or_went_refuses(self):
+        root = storage.Container(self.path).root
+        root.mkdir(mode=0o700)
+        hold = storage.hold_for_start(self.path, protected=False)  # an empty P.vault: still a plain profile
+        hold.release()
+        with self.assertRaises(storage.ChangedWhileStarting):
+            storage.hold_for_start(self.path, protected=True)  # protected when `nulavio run` looked, not now
+        self.assertTrue(self.free())
+        storage.Container(self.path).vault_path.write_text("{}")
+        with self.assertRaises(storage.ChangedWhileStarting):
+            storage.hold_for_start(self.path, protected=False)  # protected since `nulavio run` looked
+        self.assertTrue(self.free())
+        hold = storage.hold_for_start(self.path, protected=True)
+        self.assertIsNotNone(hold.fd)
+        hold.release()
+        self.assertIsNone(self.named_inode())
+
+    def test_a_look_up_that_fails_under_the_lock_is_storage_failed_and_lets_go(self):
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if Path(path) == self.staging:
+                raise OSError(errno.EIO, "I/O error")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(storage.os, "lstat", side_effect=lstat), self.assertRaises(storage.StorageError) as refused:
+            storage.hold_for_start(self.path, protected=False)
+        self.assertEqual(refused.exception.code, "storage-failed")
+        self.assertIsNone(self.named_inode())
+        self.assertTrue(self.free())
+
+    def test_a_link_at_the_lock_path_is_storage_failed(self):
+        target = self.tmp / "elsewhere"
+        self.name.symlink_to(target)
+        with self.assertRaises(storage.StorageError) as refused:
+            storage.hold_for_start(self.path, protected=False)
+        self.assertEqual(refused.exception.code, "storage-failed")
+        self.assertTrue(self.name.is_symlink())
+        self.assertFalse(target.exists())
+
+    def test_a_parent_that_cannot_be_written_gives_a_hold_without_a_lock_as_patch_0018_does(self):
+        denied = mock.patch.object(storage, "_migration_lock", side_effect=PermissionError(errno.EACCES, "denied"))
+        with denied, mock.patch.object(storage.os, "access", return_value=False):
+            hold = storage.hold_for_start(self.path, protected=False)
+            self.assertIsNone(hold.fd)
+            hold.release()
+            for entry in (self.name, self.staging):
+                with self.subTest(entry):
+                    entry.touch()
+                    with self.assertRaises(storage.StorageError) as refused:
+                        storage.hold_for_start(self.path, protected=False)
+                    self.assertEqual(refused.exception.code, "storage-failed")
+                    entry.unlink()
+        with denied, mock.patch.object(storage.os, "access", return_value=True), self.assertRaises(storage.StorageError):
+            storage.hold_for_start(self.path, protected=False)  # a parent that can be written: refused, as any other
+
+    def test_a_linked_profile_folder_is_locked_beside_the_folder_it_leads_to(self):
+        # `nulavio run` follows a link at P; a protection of the folder it leads to (by that folder's own name, or by
+        # `nulavio vault --path`, which resolves it) and patch 0018 lock beside that folder, not beside the link.
+        link = self.tmp / "linked"
+        link.symlink_to(self.path)
+        hold = storage.hold_for_start(link, protected=False)
+        self.addCleanup(hold.release)
+        self.assertEqual(hold.path, self.path.resolve())
+        self.assertEqual(self.named_inode(), os.fstat(hold.fd).st_ino)
+        self.assertFalse(os.path.lexists(self.tmp / "linked.migrating.lock"))
+        self.assertFalse(self.free(), "a protection of the folder itself would not wait")
+        hold.release()
+        self.assertIsNone(self.named_inode())
+        self.assertTrue(self.free())
+        # Beside the link's name: what `nulavio run` saw changed. Beside the folder it leads to: an interrupted
+        # protection of that folder, which starting the link never settles, and the refusal says so.
+        for staged, refused in (
+            (self.staging, storage.LinkTargetUnsettled),
+            (self.tmp / "linked.plaintext-migrating", storage.ChangedWhileStarting),
+        ):
+            with self.subTest(staged=staged.name):
+                staged.mkdir()
+                with self.assertRaises(refused):
+                    storage.hold_for_start(link, protected=False)
+                self.assertTrue(staged.is_dir())
+                staged.rmdir()
+                self.assertIsNone(self.named_inode())
+                self.assertTrue(self.free())
+        # The key file is looked for beside the name `nulavio run` looked at: the link's.
+        storage.Container(link).root.mkdir(mode=0o700)
+        storage.Container(link).vault_path.write_text("{}")
+        storage.hold_for_start(link, protected=True).release()
+        with self.assertRaises(storage.ChangedWhileStarting):
+            storage.hold_for_start(link, protected=False)
+        self.assertTrue(self.free())
+
+    def test_an_interrupted_protection_of_a_linked_folder_says_where_to_settle_it(self):
+        link = self.tmp / "linked"
+        link.symlink_to(self.path)
+        self.staging.mkdir()
+        with self.assertRaises(storage.LinkTargetUnsettled) as refused:
+            storage.hold_for_start(link, protected=False)
+        self.assertEqual(refused.exception.code, "link-target-unsettled")
+        said = vault_cli.refusal(refused.exception, str(refused.exception))
+        self.assertEqual(said, vault_cli.MESSAGES["link-target-unsettled"])
+        self.assertIn("the folder it leads to", said)
+        self.assertIn("nulavio vault status --path", said)
+        self.assertTrue(self.staging.is_dir())
+        self.assertIsNone(self.named_inode())
+        self.assertTrue(self.free())
+
+    def test_a_protection_of_a_linked_folder_that_ends_during_the_wait_refuses(self):
+        # The key file beside the folder the link leads to is looked at before the wait and again under the lock.
+        link = self.tmp / "linked"
+        link.symlink_to(self.path)
+        root = storage.Container(self.path).root
+
+        def protect() -> None:  # renamed away, key file written, copied, staged copy deleted
+            root.mkdir(mode=0o700)
+            storage.Container(self.path).vault_path.write_text("{}")
+
+        def finish() -> None:  # one already past its rename and key file when this start looked
+            self.staging.rmdir()
+
+        def undo() -> None:  # an undo of an interrupted one, by the folder's own name
+            self.staging.rmdir()
+            shutil.rmtree(root)
+
+        for name, before, during in (
+            ("protected", lambda: None, protect),
+            ("finished", lambda: (protect(), self.staging.mkdir()), finish),
+            ("undone", lambda: (protect(), self.staging.mkdir()), undo),
+        ):
+            shutil.rmtree(root, ignore_errors=True)
+            shutil.rmtree(self.staging, ignore_errors=True)
+            with self.subTest(name):
+                before()
+                held = storage._migration_lock(self.path, wait=False)
+
+                def end(held=held, during=during) -> None:
+                    during()
+                    storage._release(self.path, held)
+
+                timer = threading.Timer(0.2, end)
+                timer.start()
+                self.addCleanup(timer.join)
+                with self.assertRaises(storage.ChangedWhileStarting):
+                    storage.hold_for_start(link, protected=False, wait=10)
+                timer.join()
+                self.assertIsNone(self.named_inode())
+                self.assertTrue(self.free())
+        shutil.rmtree(root, ignore_errors=True)
+        # A folder protected before this start looked is started through the link as before #1561 (a plain start).
+        protect()
+        hold = storage.hold_for_start(link, protected=False)
+        self.assertIsNotNone(hold.fd)
+        hold.release()
+        self.assertTrue(self.free())
+
+    def test_a_link_at_p_that_cannot_be_followed_is_refused_before_any_lock(self):
+        # The folder it leads to may be one its own protection renamed away and is putting back under that folder's
+        # lock (mounted, then copied into): a lock beside the link's name would not wait for it.
+        loop = self.tmp / "loop"
+        loop.symlink_to(loop)
+        (self.tmp / "nowhere").symlink_to(self.tmp / "nothing")
+        renamed = self.tmp / "renamed"
+        renamed.symlink_to(self.path)
+        held = storage._migration_lock(self.path, wait=False)  # the protection's, the folder renamed away under it
+        self.path.rename(self.staging)
+        try:
+            for link in (self.tmp / "nowhere", loop, renamed):
+                with self.subTest(link=link.name):
+                    with self.assertRaises(storage.LinkUnresolved) as refused:
+                        storage.hold_for_start(link, protected=False, wait=0)
+                    self.assertEqual(refused.exception.code, "link-unresolved")
+                    said = vault_cli.refusal(refused.exception, str(refused.exception))
+                    self.assertEqual(said, vault_cli.MESSAGES["link-unresolved"])
+                    self.assertFalse(os.path.lexists(link.with_name(link.name + ".migrating.lock")))
+            self.assertEqual(os.stat(self.name).st_ino, os.fstat(held).st_ino)
+        finally:
+            self.staging.rename(self.path)
+            storage._release(self.path, held)
+        hold = storage.hold_for_start(renamed, protected=False)  # put back: locked beside it again
+        self.assertEqual(hold.path, self.path.resolve())
+        hold.release()
+        self.assertTrue(self.free())
+
+    def test_a_parent_that_is_not_there_gives_a_hold_without_a_lock(self):
+        missing = self.tmp / "gone" / "work"
+        hold = storage.hold_for_start(missing, protected=False)
+        self.assertIsNone(hold.fd)
+        hold.release()
+        self.assertFalse(missing.parent.exists())
+
+    def test_the_hold_is_handed_over_once_our_engine_holds_the_profile(self):
+        hold = storage.hold_for_start(self.path, protected=False)
+        child, go, _stop = self.stand_in(hold)
+        with self.read():
+            thread = self.hand_over_in_thread(hold)
+            self.read_again()
+            self.assertTrue(thread.is_alive())
+            self.assertFalse(self.free())
+            go.touch()
+            thread.join(30)
+        self.assertEqual(self.reads[-1], child.pid)
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(child.poll(), "released only because the stand-in had exited")
+        self.assertEqual(profile.Profile(name="work", path=self.path).running_pid(strict=True), child.pid)
+        self.assertIsNone(self.named_inode())
+        self.assertTrue(self.free())  # the stand-in's copy is let go with ours: it is one lock
+
+    def test_a_child_that_exits_first_lets_the_hold_go(self):
+        hold = storage.hold_for_start(self.path, protected=False)
+        child, _go, stop = self.stand_in(hold)
+        stop.touch()  # before it takes P's lock
+        hold.hand_over(interval=0.01)
+        self.assertIsNotNone(child.poll())
+        self.assertIsNone(self.named_inode())
+        self.assertTrue(self.free())
+
+    def test_a_process_left_inside_keeps_the_lock_after_the_child_exits(self):
+        # bubblewrap's monitor killed alone: its process inside keeps the copy. Let go through our copy, the lock would
+        # be let go for that copy too (one open file), under an engine still starting.
+        hold = storage.hold_for_start(self.path, protected=False)
+        inner_pid = self.tmp / "inner.pid"
+        child, _go, _stop = self.stand_in(hold, str(inner_pid))
+        child.wait(timeout=30)
+        inner = int(inner_pid.read_text())
+
+        def kill_inner() -> None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(inner, signal.SIGKILL)
+
+        self.addCleanup(kill_inner)
+        hold.hand_over(interval=0.01)
+        self.assertIsNotNone(self.named_inode())
+        self.assertFalse(self.free())
+        os.kill(inner, signal.SIGKILL)
+        wait_for(self.free)
+
+    def test_a_lock_held_by_a_process_outside_our_sandbox_is_no_hand_over(self):
+        hold = storage.hold_for_start(self.path, protected=False)
+        foreign_folder = self.path  # another engine, not started by this start, takes P's lock and keeps it
+        go, stop = self.tmp / "foreign-go", self.tmp / "foreign-stop"
+        go.touch()
+        foreign = subprocess.Popen([sys.executable, "-I", "-c", STAND_IN, str(foreign_folder), str(go), str(stop)])
+
+        def end() -> None:
+            stop.touch()
+            foreign.wait(timeout=30)
+
+        self.addCleanup(end)
+        wait_for(lambda: profile.Profile(name="work", path=self.path).running_pid(strict=True) == foreign.pid)
+        child, _go, child_stop = self.stand_in(hold)
+        with self.read():
+            thread = self.hand_over_in_thread(hold)
+            self.read_again()
+            self.assertEqual(set(self.reads), {foreign.pid})  # read as the engine on P, and not taken for ours
+            self.assertTrue(thread.is_alive())
+            self.assertFalse(self.free())
+            child_stop.touch()
+            thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.assertIsNotNone(child.poll())
+        self.assertTrue(self.free())
+
+    def test_an_engine_lock_that_cannot_be_read_is_no_hand_over(self):
+        hold = storage.hold_for_start(self.path, protected=False)
+        child, _go, stop = self.stand_in(hold)
+        unread = mock.patch.object(profile.Profile, "running_pid", side_effect=OSError(errno.EBUSY, "busy"))
+        with unread as reading:
+            thread = self.hand_over_in_thread(hold)
+            wait_for(lambda: reading.call_count >= 5)
+            self.assertTrue(thread.is_alive())
+            self.assertFalse(self.free())
+            stop.touch()
+            thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.assertIsNotNone(child.poll())
+
+    def test_an_interrupted_hand_over_closes_only_our_copy(self):
+        hold = storage.hold_for_start(self.path, protected=False)
+        child, _go, stop = self.stand_in(hold)
+        with mock.patch.object(storage.time, "sleep", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            hold.hand_over()
+        hold.release()  # as `nulavio run` lets it go on its way out
+        self.assertIsNone(hold.fd)
+        self.assertIsNotNone(self.named_inode())
+        self.assertFalse(self.free(), "let go under an engine still starting")
+        stop.touch()
+        child.wait(timeout=30)
+        self.assertTrue(self.free())
+
+    def test_a_lock_opened_at_a_standard_descriptor_is_moved_to_3_or_above(self):
+        # A launcher started with stdin, stdout or stderr closed: the lock's open gets that number, which the start
+        # then gives the engine as /dev/null, so `--sync-fd` would name /dev/null and bubblewrap keep no copy.
+        launcher = Path(storage.__file__).resolve().parents[2]
+        script = (
+            "import fcntl, json, os, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from nulavio_launcher.vault import storage\n"
+            "out = os.dup(1)\n"
+            "for fd in (0, 1, 2):\n"
+            "    os.close(fd)\n"
+            "hold = storage.hold_for_start(storage.Path(sys.argv[2]), protected=False)\n"
+            "name = sys.argv[2] + '.migrating.lock'\n"
+            "seen = {'fd': hold.fd, 'cloexec': bool(fcntl.fcntl(hold.fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC),\n"
+            "        'named': os.fstat(hold.fd).st_ino == os.stat(name).st_ino,\n"
+            "        'busy': storage._migration_lock(storage.Path(sys.argv[2]), wait=False) is None, 'open': []}\n"
+            "for fd in (0, 1, 2):\n"
+            "    try:\n"
+            "        os.fstat(fd)\n"
+            "        seen['open'].append(fd)\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "hold.release()\n"
+            "seen['gone'] = not os.path.lexists(name)\n"
+            "os.write(out, json.dumps(seen).encode())\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", script, str(launcher), str(self.path)], capture_output=True, timeout=60
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        seen = json.loads(done.stdout)
+        self.assertGreaterEqual(seen["fd"], 3)
+        self.assertTrue(seen["cloexec"])
+        self.assertTrue(seen["named"])
+        self.assertTrue(seen["busy"], "the move let the lock go")
+        self.assertEqual(seen["open"], [], "the lock's first descriptor was left open")
+        self.assertTrue(seen["gone"])
+        self.assertTrue(self.free())
+
+    def test_a_start_that_may_have_happened_closes_only_our_copy(self):
+        # Stopped inside the start (Ctrl+C in Popen): whether bubblewrap got a copy is unknown.
+        hold = storage.hold_for_start(self.path, protected=False)
+        inode = self.named_inode()
+        hold.spawning = True
+        hold.release()
+        self.assertEqual(self.named_inode(), inode)
+        self.assertTrue(self.free())  # no copy was made here, so nothing holds it
+
+
 class VisibleVolumeTest(StorageCase):
     """#992: the rows of the mount table at a profile's folder P are not always the mount a path lookup of P reaches.
     A bind mount of the profile's whole volume stacked over it, or of one of its folders, has the volume's type and

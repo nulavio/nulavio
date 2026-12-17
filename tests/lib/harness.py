@@ -40,6 +40,7 @@ import warnings
 import zlib
 from html import escape
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "launcher"))
@@ -763,6 +764,8 @@ class FixtureServer:
 class Session:
     """Disposable Nulavio home + running engine + Marionette client."""
 
+    set_up = False  # `nulavio setup` has made the profile: prepare() runs it once per session
+
     def __init__(self, profile: str = "itest", setup_args: tuple[str, ...] = (), run_args: tuple[str, ...] = ()):
         self.run_args = run_args
         self.tmp = Path(tempfile.mkdtemp(prefix="nulavio-itest-"))
@@ -799,7 +802,9 @@ class Session:
             download_dir = os.fsencode(self.downloads).decode("utf-8")
         except UnicodeError as exc:
             raise ValueError(f"browser.download.dir path is not valid UTF-8: {self.downloads!r}; check TMPDIR") from exc
-        self.nulavio("setup", "--yes", "--profile", self.profile_name, *self.setup_args)
+        if not self.set_up:
+            self.nulavio("setup", "--yes", "--profile", self.profile_name, *self.setup_args)
+            self.set_up = True
         dry = self.nulavio("run", "--dry-run", "--profile", self.profile_name, *self.run_args)
         command = engine_command(dry.stdout)
         prefs = dict(TEST_PREFS)
@@ -823,7 +828,9 @@ class Session:
             raise ValueError("a pref string cannot hold NUL")
         return '"' + text.translate(_JS_ESCAPES) + '"'
 
-    def start(self) -> Marionette:
+    def start(self, spawn=None) -> Marionette:
+        """Prepare the profile, start the engine with the command `nulavio run --dry-run` printed, and connect.
+        `spawn(command, **popen_kwargs)` starts it and returns its Popen (subprocess.Popen when None)."""
         command = self.prepare()
         command += ["--marionette", "--new-instance"]
         env = dict(self.env)
@@ -835,7 +842,7 @@ class Session:
         port_file = self.profile_dir / "MarionetteActivePort"
         engine_log = os.environ.get("NULAVIO_TEST_ENGINE_LOG")  # debugging aid; may contain page console output
         output = open(engine_log, "ab") if engine_log else subprocess.DEVNULL  # noqa: SIM115
-        self.process = subprocess.Popen(
+        self.process = (spawn or subprocess.Popen)(
             command,
             env=env,
             stdout=output,
@@ -1459,6 +1466,54 @@ class GeckoProfileSession:
 
 
 MOUNTINFO = Path("/proc/self/mountinfo")
+
+
+class LockRow(NamedTuple):
+    """One lock in /proc/locks. A lease's breaker (a process whose open waits for the lease to be given up) is listed
+    under the lease's row number, marked waiting, with no inode."""
+
+    row: str
+    waiting: bool
+    kind: str  # FLOCK, POSIX, OFDLCK, LEASE...
+    state: str  # ADVISORY for a lock; ACTIVE, BREAKING or BREAKER for a lease
+    pid: int
+    inode: int | None
+
+
+def lock_rows() -> list[LockRow]:
+    """The kernel's locks, read once. Matched by inode and PID, never by device: on Btrfs the device shown there is the
+    file system's, not the st_dev of a file in a subvolume."""
+    rows = []
+    for line in Path("/proc/locks").read_text().splitlines():
+        fields = line.split()
+        waiting = fields[1] == "->"
+        kind, state, _type, pid, where = fields[2 if waiting else 1 :][:5]
+        place = where.split(":")
+        rows.append(LockRow(fields[0], waiting, kind, state, int(pid), int(place[2]) if len(place) == 3 else None))
+    return rows
+
+
+def flock_by(pid: int, path: Path, *, waiting: bool = False) -> bool:
+    """Whether `pid` holds (or, `waiting`, waits for) a flock on the file now named `path`."""
+    try:
+        inode = os.stat(path, follow_symlinks=False).st_ino
+    except FileNotFoundError:
+        return False
+    return any(r.kind == "FLOCK" and r.waiting == waiting and r.pid == pid and r.inode == inode for r in lock_rows())
+
+
+def listing(folder: Path) -> tuple[int, list[str]]:
+    return os.lstat(folder).st_ino, sorted(p.name for p in folder.iterdir())
+
+
+def snapshot(folder: Path) -> tuple[int, dict[str, tuple[int, int, int]]]:
+    """A folder's inode, and each entry's (inode, size, mtime_ns) by its path inside, read with lstat: what a test
+    compares to show that nothing in it was made, removed or written."""
+    entries = {}
+    for path in sorted(folder.rglob("*")):
+        st = os.lstat(path)
+        entries[str(path.relative_to(folder))] = (st.st_ino, st.st_size, st.st_mtime_ns)
+    return os.lstat(folder).st_ino, entries
 
 
 def mount_rows() -> list[tuple[int, str, str]]:

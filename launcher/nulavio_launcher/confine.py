@@ -47,6 +47,24 @@ Where the engine could not build those namespaces inside bubblewrap (Ubuntu's
 `bwrap-userns-restrict` AppArmor profile takes the capabilities away, #282),
 the confined start is refused: hiding the home folder is not bought with the
 engine's own sandbox (SEC-19).
+
+Inside, the profile's parent folder is an in-memory one, so the engine takes
+only an in-memory `<profile>.migrating.lock` (engine patch 0018) and sees no
+staged folder of the host's. The launcher takes the host's lock instead
+(vault.storage.hold_for_start) and holds it until the engine holds the
+profile's own lock (#1561). It hands bubblewrap a copy of it (`--sync-fd`,
+start()), which bubblewrap's own process inside keeps until the sandbox
+exits, so a launcher stopped mid-start does not let it go under an engine
+that is still starting. The sandboxed command is not given that copy, but
+can reach it: with no PID namespace and the host's /proc, a process inside
+can reopen the lock's file through bubblewrap's process (write to it, change
+its mode, wait for the lock) and end that process, with no ptrace, and where
+ptrace is allowed (ptrace_scope 0, Fedora's default) take bubblewrap's copy
+with pidfd_getfd and let the lock go. Before the hand-over a compromised
+engine can so, with the launcher running or not, have the lock let go early, keep it
+for itself or leave its file unusable, within that profile's lock (R97). The
+launcher's own descriptors could not be opened or taken from inside. The
+launcher stays bubblewrap's parent until the browser exits.
 """
 
 from __future__ import annotations
@@ -336,6 +354,25 @@ def seen_inside(path: Path, hidden: list[Path], read_only: list[Path] = (), writ
             "could not keep files there. Give the folder's own path (no link), or run without --confined"
         )
     return None
+
+
+def start(command: list[str], hold=None, **popen) -> subprocess.Popen:
+    """Start a command wrap() made. With a hold of the protection's lock (vault.storage.StartHold) that has a lock,
+    bubblewrap gets a copy of it (`--sync-fd`), which its own process inside keeps until the sandbox exits; the
+    sandboxed command is not given it, though it can reach it through that process (the module's words, #1561).
+    `hold.spawning` is set from just before the start, and `hold.child` once it
+    is known."""
+    if hold is None or hold.fd is None:
+        return subprocess.Popen(command, **popen)
+    fd = hold.fd
+    hold.spawning = True
+    try:
+        child = subprocess.Popen([command[0], "--sync-fd", str(fd), *command[1:]], pass_fds=(fd,), **popen)
+    except OSError:
+        hold.spawning = False  # nothing was started: no other copy of the lock exists
+        raise
+    hold.child = child
+    return child
 
 
 def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised: bool = False,

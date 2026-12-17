@@ -1986,6 +1986,390 @@ class GuardAtLaunchTest(TempHome):
         self.assertIn("marionette.port", said)
 
 
+class ConfinedStartHoldTest(TempHome):
+    """#1561: `nulavio run --confined` holds the protection's lock beside the profile from before it looks inside the
+    profile until its engine holds the profile's lock (storage.hold_for_start), and lets it go on every refusal."""
+
+    def setUp(self):
+        super().setUp()
+        self.prof = profile.create("work")
+        self.prof.path.joinpath("prefs.js").write_text("")
+        self.prof.path.joinpath("user.js").write_text(GuardAtLaunchTest.PROTECTIVE)
+        self.lock = self.prof.path.with_name("work.migrating.lock")
+
+    def run_cli(self, *extra: str, dry_run: bool = True) -> tuple[int, str]:
+        eng = engine_mod.Engine(path=self.home / "engine" / "nulavio", version="160.0.1", vendor="Nulavio")
+        err = io.StringIO()
+        with (
+            mock.patch.object(engine_mod, "find_engine", return_value=eng),
+            mock.patch.object(engine_mod, "check_supported"),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(err),
+        ):
+            code = cli.main(["run", *(["--dry-run"] if dry_run else []), "--profile", "work", *extra])
+        return code, err.getvalue()
+
+    def free(self) -> bool:
+        fd = storage._migration_lock(self.prof.path, wait=False)
+        if fd is None:
+            return False
+        storage._release(self.prof.path, fd)
+        return True
+
+    def assert_let_go(self) -> None:
+        self.assertFalse(os.path.lexists(self.lock), "the lock's name was left")
+        self.assertTrue(self.free())
+
+    @staticmethod
+    def wrapped(command, **_):
+        return ["/usr/bin/bwrap", "--ro-bind", "/", "/", "--", *command]
+
+    def test_a_held_lock_refuses_the_start_before_the_profile_is_looked_at(self):
+        held = storage._migration_lock(self.prof.path, wait=False)
+        self.addCleanup(storage._release, self.prof.path, held)
+        before = {name: self.prof.path.joinpath(name).read_bytes() for name in ("user.js", "prefs.js")}
+        with (
+            mock.patch.object(storage, "MIGRATION_WAIT", 0.2),
+            mock.patch.object(profile, "prepare_for_launch") as prepare,
+            mock.patch.object(confine, "wrap") as wrap,
+        ):
+            code, said = self.run_cli("--confined")
+        self.assertEqual(code, 1, said)
+        self.assertEqual(said, f"nulavio: {vault_cli.MESSAGES['migration-busy']}\n")
+        prepare.assert_not_called()
+        wrap.assert_not_called()
+        self.assertEqual({name: self.prof.path.joinpath(name).read_bytes() for name in before}, before)
+        self.assertEqual(os.stat(self.lock).st_ino, os.fstat(held).st_ino)
+        self.assertFalse(self.free())
+
+    def test_every_refusal_under_the_hold_lets_it_go(self):
+        def opened(command, **_):
+            os.symlink(f"127.0.0.1:+{os.getpid()}", self.prof.path / "lock")
+            return command
+
+        weak = 'user_pref("security.sandbox.content.level", 0);\n'
+        refused = confine.ConfineError("no bubblewrap")
+        cases = {
+            "the Guard": (3, "refusing to start", mock.patch.object(confine, "wrap", side_effect=self.wrapped), weak),
+            "the confinement": (1, "no bubblewrap", mock.patch.object(confine, "wrap", side_effect=refused), ""),
+            "opened meanwhile": (1, "is open", mock.patch.object(confine, "wrap", side_effect=opened), ""),
+            "a dry run": (0, "", mock.patch.object(confine, "wrap", side_effect=self.wrapped), ""),
+        }  # fmt: skip
+        for case, (expected, words, patch, prefs_js) in cases.items():
+            with self.subTest(case), patch:
+                self.prof.path.joinpath("prefs.js").write_text(prefs_js)
+                try:
+                    code, said = self.run_cli("--confined")
+                finally:
+                    (self.prof.path / "lock").unlink(missing_ok=True)
+                self.assertEqual(code, expected, said)
+                self.assertIn(words, said)
+                self.assert_let_go()
+        os.symlink(f"127.0.0.1:+{os.getpid()}", self.prof.path / "lock")
+        code, said = self.run_cli("--confined")
+        self.assertEqual(code, 1, said)
+        self.assertIn("already open", said)
+        self.assert_let_go()
+
+    def test_a_profile_changed_before_the_hold_was_taken_is_not_started(self):
+        real = storage._migration_lock
+        staging = self.prof.path.with_name("work.plaintext-migrating")
+        key_file = storage.Container(self.prof.path).vault_path
+
+        def change(make):
+            def taken(*args, **kwargs):
+                fd = real(*args, **kwargs)
+                if fd is not None and not os.path.lexists(staging) and not key_file.exists():
+                    make()
+                return fd
+
+            return taken
+
+        for name, make, undo in (
+            ("a staged folder", lambda: staging.mkdir(), lambda: staging.rmdir()),
+            ("a key file", lambda: (key_file.parent.mkdir(), key_file.write_text("{}")), lambda: shutil.rmtree(key_file.parent)),
+        ):
+            with self.subTest(name), mock.patch.object(storage, "_migration_lock", side_effect=change(make)):
+                code, said = self.run_cli("--confined")
+                self.assertEqual(code, 1, said)
+                self.assertEqual(said, f"nulavio: {vault_cli.MESSAGES['changed-while-starting']}\n")
+            self.assert_let_go()
+            undo()
+
+    def test_a_linked_profile_folder_that_cannot_be_followed_is_refused_before_any_lock(self):
+        # Its folder renamed away for a moment, as its own protection does under that folder's lock: the start is
+        # refused before it takes a lock beside the link's name, which would not wait for that protection.
+        folder = self.prof.path.with_name("elsewhere")
+        self.prof.path.rename(folder)
+        self.prof.path.symlink_to(folder.with_name("gone"))
+        with (
+            mock.patch.object(profile, "prepare_for_launch", side_effect=AssertionError("prepared")),
+            mock.patch.object(confine, "wrap", side_effect=AssertionError("wrapped")),
+        ):
+            for dry_run in (True, False):
+                with self.subTest(dry_run=dry_run):
+                    code, said = self.run_cli("--confined", dry_run=dry_run)
+                    self.assertEqual(code, 1, said)
+                    self.assertEqual(said, f"nulavio: {vault_cli.MESSAGES['link-unresolved']}\n")
+                    self.assertFalse(os.path.lexists(self.lock))
+                    self.assertFalse(os.path.lexists(folder.with_name("gone.migrating.lock")))
+        self.prof.path.unlink()
+        self.prof.path.symlink_to(folder)
+        with mock.patch.object(confine, "wrap", side_effect=self.wrapped):
+            code, said = self.run_cli("--confined")
+        self.assertEqual(code, 0, said)
+        self.assertFalse(os.path.lexists(self.lock))
+        self.assertFalse(os.path.lexists(folder.with_name("elsewhere.migrating.lock")))
+
+    def test_an_unconfined_or_temporary_start_takes_no_hold(self):
+        with (
+            mock.patch.object(storage, "hold_for_start", side_effect=AssertionError("held")),
+            mock.patch.object(confine, "wrap", side_effect=self.wrapped),
+        ):
+            for extra in ((), ("--temporary", "--confined")):
+                with self.subTest(extra):
+                    code, said = self.run_cli(*extra)
+                    self.assertEqual(code, 0, said)
+
+    def started(
+        self,
+        code: int,
+        *,
+        interrupts: int = 0,
+        interrupt_wait: bool = False,
+        signum: int = signal.SIGINT,
+        then: tuple[int, ...] = (),
+        in_release: int = 0,
+        exits_first: bool = False,
+    ):
+        """A real start with stand-ins for bubblewrap's process and the engine's lock: the engine's lock names the
+        stand-in on the third read after the start. `interrupts`: Ctrl+C (`signum`) pressed that many times at the
+        first wait for the hand-over (the handler then in place is called), then each of `then`; `in_release`: that
+        many more as the lock is let go (_release); `exits_first`: bubblewrap exits at that first wait, before the
+        engine holds the profile; `interrupt_wait`: Ctrl+C while waiting for the browser. Returns (exit status, what was
+        said, what the start saw)."""
+        seen: dict = {"reads": 0, "events": []}
+        path = self.prof.path
+
+        class Child:
+            pid = 4242
+            returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                seen["at_wait"] = (os.path.lexists(path.with_name("work.migrating.lock")), seen_free())
+                seen["handler_at_wait"] = signal.getsignal(signal.SIGINT)
+                if interrupt_wait:
+                    raise KeyboardInterrupt
+                self.returncode = code
+                return code
+
+            def terminate(self):
+                pass
+
+        def seen_free() -> bool:
+            fd = storage._migration_lock(path, wait=False)
+            if fd is None:
+                return False
+            storage._release(path, fd)
+            return True
+
+        def popen(argv, **kwargs):
+            seen["argv"], seen["kwargs"] = argv, kwargs
+            seen["handlers"] = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGHUP)}
+            seen["held"] = not seen_free()
+            seen["child"] = Child()
+            return seen["child"]
+
+        real = profile.Profile.running_pid
+
+        def running_pid(prof, *args, **kwargs):
+            if "child" not in seen:
+                return real(prof, *args, **kwargs)
+            seen["reads"] += 1
+            return Child.pid if seen["reads"] >= 3 and not exits_first else None
+
+        real_sleep = time.sleep
+
+        def sleep(interval):
+            if threading.current_thread() is not threading.main_thread():
+                return real_sleep(interval)  # storage.time is the time module: another test's leftover thread
+            if seen.get("pressed") is None:
+                seen["pressed"] = 0
+                for each in (signum,) * interrupts + then:
+                    signal.getsignal(each)(each, None)  # raises KeyboardInterrupt when it is not waited
+                    seen["pressed"] += 1
+                if exits_first:
+                    seen["child"].returncode = code
+
+        real_release = storage._release
+
+        def let_go(*args):
+            for _ in range(in_release):
+                signal.getsignal(signum)(signum, None)  # before _release's own try/finally, as in StartHold.release
+                seen["pressed"] += 1
+            return real_release(*args)
+
+        sleep = mock.patch.object(storage.time, "sleep", side_effect=sleep)
+        release = mock.patch.object(storage, "_release", side_effect=let_go)
+        real_event = cli.log.event
+        with (
+            mock.patch.object(confine, "wrap", side_effect=self.wrapped),
+            mock.patch.object(confine.subprocess, "Popen", side_effect=popen),
+            mock.patch.object(profile.Profile, "running_pid", autospec=True, side_effect=running_pid),
+            mock.patch.object(cli.os, "execve", side_effect=AssertionError("execve")),
+            sleep,
+            release as released,
+            mock.patch.object(
+                cli.log, "event", side_effect=lambda name, **kw: (seen["events"].append(name), real_event(name, **kw))
+            ),
+        ):
+            status, said = self.run_cli("--confined", dry_run=False)
+        seen["released"] = released.call_count
+        return status, said, seen
+
+    def test_a_confined_start_holds_the_lock_until_its_engine_holds_the_profile(self):
+        for code, expected in ((7, 7), (-15, 143), (0, 0)):
+            with self.subTest(code):
+                status, said, seen = self.started(code)
+                self.assertEqual(status, expected, said)
+                self.assertTrue(seen["held"], "the lock was not held when bubblewrap started")
+                fd = seen["kwargs"]["pass_fds"][0]
+                self.assertEqual(seen["argv"][:3], ["/usr/bin/bwrap", "--sync-fd", str(fd)])
+                self.assertEqual(seen["argv"][3:5], ["--ro-bind", "/"])
+                self.assertTrue(seen["kwargs"]["start_new_session"])
+                self.assertEqual(seen["reads"], 3)
+                self.assertEqual(seen["at_wait"], (False, True), "the lock was not let go once the engine held the profile")
+                self.assert_let_go()
+
+    def test_ctrl_c_before_the_hand_over_waits_for_it_then_leaves_the_browser(self):
+        before = signal.getsignal(signal.SIGINT)
+        status, said, seen = self.started(0, interrupts=1)
+        self.assertEqual(status, 130, said)
+        self.assertEqual(seen["pressed"], 1)
+        self.assertEqual(seen["reads"], 3, "the hand-over was not waited for")
+        self.assertNotIn("at_wait", seen)  # the browser is not waited for
+        self.assertGreaterEqual(seen["released"], 1)
+        self.assert_let_go()
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+    def test_ctrl_c_during_the_browser_returns_130_with_the_lock_let_go(self):
+        before = signal.getsignal(signal.SIGINT)
+        status, said, seen = self.started(0, interrupt_wait=True)
+        self.assertEqual(status, 130, said)
+        self.assertEqual(seen["at_wait"], (False, True))
+        self.assertIs(seen["handler_at_wait"], before)  # Ctrl+C acts at once again once the hand-over is done
+        self.assert_let_go()
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+    def test_a_second_ctrl_c_before_the_hand_over_leaves_the_browser_and_the_lock_to_bubblewrap(self):
+        before = signal.getsignal(signal.SIGINT)
+        status, said, seen = self.started(0, interrupts=2)
+        self.assertEqual(status, 130, said)
+        self.assertEqual(seen["pressed"], 1)  # the second raised
+        self.assertNotIn("at_wait", seen)
+        self.assertEqual(seen["released"], 0, "let go through our copy, which bubblewrap's shares")
+        self.assertTrue(os.path.lexists(self.lock))  # the name stays with the lock bubblewrap's process holds (R97)
+        self.assertTrue(self.free())  # here no copy was really made
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+    def test_a_second_ctrl_c_while_the_handed_over_lock_is_let_go_does_not_stop_that(self):
+        # Once the hand-over is done, the lock is let go through our copy, which bubblewrap's shares: a Ctrl+C then
+        # must not leave it held, with its name, until the browser closes.
+        before = signal.getsignal(signal.SIGINT)
+        status, said, seen = self.started(0, interrupts=1, in_release=1)
+        self.assertEqual(status, 130, said)
+        self.assertEqual(seen["pressed"], 2)
+        self.assertEqual(seen["reads"], 3)
+        self.assertNotIn("at_wait", seen)
+        self.assert_let_go()
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+    def test_a_ctrl_c_then_a_bubblewrap_that_exits_before_the_hand_over_gives_its_status(self):
+        status, said, seen = self.started(1, interrupts=1, exits_first=True)
+        self.assertEqual(status, 1, said)
+        self.assertIn("at_wait", seen)
+        self.assertIn("engine.exit", seen["events"])
+        self.assert_let_go()
+
+    def test_a_closed_terminal_before_the_hand_over_waits_for_it_too(self):
+        before = signal.getsignal(signal.SIGHUP)
+        status, said, seen = self.started(0, interrupts=1, signum=signal.SIGHUP)
+        self.assertEqual(status, 129, said)
+        self.assertEqual(seen["pressed"], 1)
+        self.assertEqual(seen["reads"], 3, "the hand-over was not waited for")
+        self.assertNotIn("at_wait", seen)
+        self.assert_let_go()
+        self.assertIs(signal.getsignal(signal.SIGHUP), before)
+
+    def test_a_closed_terminal_that_sends_sighup_twice_still_waits_for_the_hand_over(self):
+        # bash resends SIGHUP to its jobs and the kernel sends one more when the session leader exits: a SIGHUP is
+        # never a second Ctrl+C, so the lock is still let go under our engine.
+        before = signal.getsignal(signal.SIGHUP)
+        status, said, seen = self.started(0, interrupts=2, signum=signal.SIGHUP)
+        self.assertEqual(status, 129, said)
+        self.assertEqual(seen["pressed"], 2)
+        self.assertEqual(seen["reads"], 3, "the hand-over was not waited for")
+        self.assertGreaterEqual(seen["released"], 1)
+        self.assertNotIn("at_wait", seen)
+        self.assert_let_go()
+        self.assertIs(signal.getsignal(signal.SIGHUP), before)
+
+    def test_a_closed_terminal_then_two_ctrl_c_before_the_hand_over_gives_the_first_signals_status(self):
+        # The second Ctrl+C stops the wait; the status is still 128 plus the first signal's number.
+        before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGHUP)}
+        status, said, seen = self.started(0, interrupts=1, signum=signal.SIGHUP, then=(signal.SIGINT, signal.SIGINT))
+        self.assertEqual(status, 129, said)
+        self.assertEqual(seen["pressed"], 2)  # the second Ctrl+C raised
+        self.assertNotIn("at_wait", seen)
+        self.assertEqual(seen["released"], 0, "let go through our copy, which bubblewrap's shares")
+        self.assertEqual({sig: signal.getsignal(sig) for sig in before}, before)
+
+    def test_a_signal_the_launcher_was_started_with_ignored_stays_ignored(self):
+        before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGHUP, before)
+        status, said, seen = self.started(0)
+        self.assertEqual(status, 0, said)
+        self.assertIs(seen["handlers"][signal.SIGHUP], signal.SIG_IGN)  # nohup: a closed terminal still does nothing
+        self.assertIsNot(seen["handlers"][signal.SIGINT], signal.default_int_handler)
+        self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+
+    def test_a_launcher_started_with_sigint_ignored_keeps_it_ignored(self):
+        before = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGINT, before)
+        status, said, seen = self.started(0)
+        self.assertEqual(status, 0, said)
+        self.assertIs(seen["handlers"][signal.SIGINT], signal.SIG_IGN)  # a Ctrl+C still does nothing
+        self.assertIs(seen["handler_at_wait"], signal.SIG_IGN)
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+
+    def test_a_supervised_confined_start_returns_0_and_restores_the_signal_handlers(self):
+        args = cli.build_parser().parse_args(["run", "--confined", "--profile", "work"])
+        eng = engine_mod.Engine(path=self.home / "engine" / "nulavio", version="160.0.1", vendor="Nulavio")
+        before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        child = mock.Mock(pid=4242, returncode=9)
+        child.poll.return_value = None
+        child.wait.return_value = 9
+        handlers: list = []
+
+        def popen(argv, **kwargs):
+            handlers.append(signal.getsignal(signal.SIGINT))
+            return child
+
+        with (
+            mock.patch.object(confine, "wrap", side_effect=self.wrapped),
+            mock.patch.object(confine.subprocess, "Popen", side_effect=popen),
+            mock.patch.object(storage.StartHold, "hand_over", autospec=True, side_effect=lambda hold: hold.release()),
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(cli._run(args, eng, self.prof, supervise=True, coordinate=True), 0)
+        self.assertEqual({sig: signal.getsignal(sig) for sig in before}, before)
+        child.wait.assert_called_once_with()
+        self.assertEqual(handlers, [before[signal.SIGINT]])  # set after the start, as before
+
+
 def gone_pid() -> int:
     """The PID of a process that has exited and been reaped."""
     child = subprocess.Popen([sys.executable, "-I", "-c", ""])

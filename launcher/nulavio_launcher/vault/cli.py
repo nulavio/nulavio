@@ -60,6 +60,22 @@ MESSAGES = {
     # chooser's words for "migrating", which the Shell's pages say too (err_migrating).
     "migrating": "protecting this profile is not finished: its files are still set aside, and another Nulavio process "
     "is protecting it or settling a protection that was stopped. Nothing was started or changed; try again once that is done",
+    # A confined start whose launcher could not take the protection's lock, or found the profile changed once it held
+    # it (storage.MigrationBusy and storage.ChangedWhileStarting, #1561): `nulavio run --confined` only.
+    "migration-busy": "another Nulavio process is protecting this profile, settling a protection of it, or starting it: "
+    "nothing was started or changed. Try again in a moment",
+    "changed-while-starting": "this profile was protected, or a protection of it was stopped, while it was being "
+    "started: nothing was started or changed. Start it again",
+    # A confined start of a profile whose folder is a link, with an interrupted protection of the folder it leads to
+    # that is not settled (storage.LinkTargetUnsettled, #1561): starting the link never settles it.
+    "link-target-unsettled": "this profile's folder is a link, and a protection of the folder it leads to was stopped "
+    "and is not settled: nothing was started or changed. With Nulavio closed, run `nulavio vault status --path` with "
+    "that folder, or use it by its own profile name, which settles it; then start this profile again",
+    # A confined start of a profile whose folder is a link that cannot be followed to a folder (storage.LinkUnresolved,
+    # #1561): refused before any lock, since the folder may be one its own protection is putting back.
+    "link-unresolved": "this profile's folder is a link that leads nowhere, to a folder this user cannot reach, or into "
+    "a loop: nothing was started or changed. If that folder is being protected, start this profile again once that "
+    "is done",
     # A lock request while an engine runs on the bare folder of a protected profile, nothing mounted there
     # (profiles.EngineOnBareFolder, #1073): never "locked", nor "open", which `status` does not say of it.
     "bare-folder-in-use": "this profile's encrypted files are not open, but Nulavio has its folder open without its "

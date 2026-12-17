@@ -157,7 +157,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     locked = box is not None and not gocryptfs
     if locked:
         return _run_encrypted(args, eng, prof, box)
-    return _run(args, eng, prof, box=box)
+    return _run(args, eng, prof, box=box, coordinate=True)
 
 
 def _refuse_other_mount(prof) -> None:
@@ -193,7 +193,7 @@ def _run_encrypted(args: argparse.Namespace, eng, prof, box) -> int:
         _err(vault_cli.MESSAGES["not-recorded"])
     vault_cli.restore_core_limit(core_limit)  # the engine keeps the system's own setting
     try:
-        return _run(args, eng, prof, supervise=True, box=box)
+        return _run(args, eng, prof, supervise=True, box=box, coordinate=True)
     finally:
         try:
             vault_profiles.lock(prof, after_exit=True)
@@ -262,9 +262,34 @@ def _unenterable_meta(prof) -> str | None:
     return None
 
 
-def _run(args: argparse.Namespace, eng, prof, supervise: bool = False, box=None) -> int:
+def _run(args: argparse.Namespace, eng, prof, supervise: bool = False, box=None, coordinate: bool = False) -> int:
     """Prepare the profile, audit it and start the engine on it. `box`: a protected profile's container, whose folder
-    is looked at once more right before the engine is started (#1013)."""
+    is looked at once more right before the engine is started (#1013).
+
+    `coordinate` (a saved profile, not a temporary one), with --confined: the protection's lock beside the profile is
+    held from before anything in it is looked at until the confined engine holds the profile's own lock (#1561). The
+    engine inside bubblewrap cannot see or take that lock itself, so a protection or an undo of an interrupted one
+    waits for this start, or this start for it (vault.storage.hold_for_start)."""
+    hold = None
+    if coordinate and getattr(args, "confined", False):
+        from .vault import cli as vault_cli
+        from .vault import storage
+
+        try:
+            hold = storage.hold_for_start(prof.path, protected=box is not None)
+        except storage.StorageError as exc:
+            _err(vault_cli.refusal(exc, str(exc)))
+            log.event("launch.refused", profile=prof.name, code=exc.code)
+            return 1
+    try:
+        return _start(args, eng, prof, supervise, box, hold)
+    finally:
+        if hold is not None:
+            hold.release()
+
+
+def _start(args: argparse.Namespace, eng, prof, supervise: bool, box, hold) -> int:
+    """_run()'s start, under `hold` when it has one."""
     quoted = _unenterable(prof)
     if quoted:
         # Before anything in it is looked at: Python 3.12's exists() raises there, and newer ones would call the
@@ -355,19 +380,63 @@ def _run(args: argparse.Namespace, eng, prof, supervise: bool = False, box=None)
         # shlex.split (the integration harness, #956). A command with nothing to quote reads as it did.
         _out(shlex.join(command))
         return 0
-    if supervise:
-        # The volume must stay mounted exactly as long as the engine runs.
+    if supervise or confined:
+        # Supervised: the volume must stay mounted exactly as long as the engine runs. Confined: the launcher holds the
+        # protection's lock until the engine holds the profile's (#1561), and stays bubblewrap's parent until it exits;
+        # unsupervised, it returns bubblewrap's exit status, and that browser (a plain profile's, or an unlocked protected
+        # one's) still outlives Ctrl+C and a closed terminal (its own session).
         output = None if args.engine_output else subprocess.DEVNULL
-        child = subprocess.Popen(command, env=engine_mod.launch_env(), stdout=output, stderr=output,
-                                 start_new_session=True)  # fmt: skip
-        previous = {sig: signal.signal(sig, lambda *_: child.terminate()) for sig in (signal.SIGINT, signal.SIGTERM)}
+        previous = {}
+        interrupted: list[int] = []
+        waited = (signal.SIGINT, signal.SIGHUP)
         try:
+            if hold is not None and not supervise:
+                # A Ctrl+C, or a closed terminal (SIGHUP, which bubblewrap and the engine do not get: each is in a
+                # session of its own), before the hand-over waits for it, so the lock is let go under our engine rather
+                # than left with bubblewrap until the browser closes (R97). Only a second Ctrl+C before the hand-over
+                # stops waiting (not one while the handed-over lock is let go). A SIGHUP never does: a closed terminal
+                # can send it twice (bash resends it to its jobs, and the kernel sends one when the session leader
+                # exits). The status is 128 plus the first signal's number. One the launcher was started with ignored
+                # (nohup) stays ignored. A Python handler: the engine does not inherit it.
+                def wait_for_hand_over(signum, _frame):
+                    if signum == signal.SIGINT and signal.SIGINT in interrupted and not hold.handed:
+                        raise KeyboardInterrupt
+                    interrupted.append(signum)
+
+                for sig in waited:
+                    if signal.getsignal(sig) is not signal.SIG_IGN:
+                        previous[sig] = signal.signal(sig, wait_for_hand_over)
+            child = confine.start(command, hold, env=engine_mod.launch_env(), stdout=output, stderr=output,
+                                  start_new_session=True)  # fmt: skip
+            if supervise:
+                previous = {sig: signal.signal(sig, lambda *_: child.terminate()) for sig in (signal.SIGINT, signal.SIGTERM)}
+            if hold is not None:
+                hold.hand_over()
+            if not supervise:
+                for sig in waited:
+                    if sig in previous:
+                        signal.signal(sig, previous.pop(sig))
+            if interrupted and child.poll() is None:
+                # Stopped before the hand-over, now done (or no lock to hand over): the browser goes on. One whose
+                # bubblewrap exited first goes on below, to its exit status.
+                return 128 + interrupted[0]
             child.wait()
+        except KeyboardInterrupt:
+            # Unsupervised: a second Ctrl+C before the hand-over (the status is still 128 plus the first signal's number:
+            # 129 after a SIGHUP), or one once it is done; the browser goes on. `interrupted` is only filled before the
+            # hand-over of an unsupervised start.
+            # Supervised, a Ctrl+C ends the engine through the handlers above, but one inside confine.start() or before
+            # they are in place lands here too, and the engine is left running while the volume is locked, or the
+            # temporary profile removed, behind it: a window that was there before #1561 (the same KeyboardInterrupt
+            # went up through the same finally blocks), not changed here.
+            return 128 + interrupted[0] if interrupted else 130
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
         log.event("engine.exit", profile=prof.name, code=child.returncode)
-        return 0
+        if supervise:
+            return 0
+        return child.returncode if child.returncode >= 0 else 128 - child.returncode
     if not args.engine_output:
         devnull = os.open(os.devnull, os.O_WRONLY)
         os.dup2(devnull, 1)
