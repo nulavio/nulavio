@@ -148,8 +148,8 @@ MESSAGES = {
 # nothing was opened, and what to do. Keyed by the check's codes; any other is said as "storage-failed" (answer_code).
 # The Shell's words for the helper's `<code>-left-open` are err_<code>_left_open; the chooser has one notice for all.
 _LEFT_OPEN = (
-    "Nulavio could not lock the profile again after that, so it was left unlocked: lock it (`nulavio vault lock`), or "
-    "check what is mounted at its folder"
+    "Nulavio could not lock the profile again after the check, so it was left unlocked: lock it (`nulavio vault lock`), "
+    "or check what is mounted at its folder"
 )
 LEFT_OPEN = {
     "rollback": f"the profile's key file is older than the profile (restored from a backup?); {_LEFT_OPEN}",

@@ -14244,7 +14244,7 @@ class UnlockCleanUpTest(StorageCase):
                 self.assertEqual(kept.read_text(), MARKER)  # the cover is still mounted
                 self.assertIn(str(aside), storage.mounted_paths())  # and the volume, decrypted, where it was moved
                 self.assertEqual(self._refusals(events), ["other-mount"])
-                self.assertTrue(self._left_open(error))  # and the error says it was left open (#1570)
+                self.assertTrue(self._left_open(error))  # and the error says it was left unlocked (#1570)
 
     def test_the_clean_up_compares_again_before_every_later_fusermount(self):
         # A file held open in the volume makes the first `fusermount -u P` fail (busy), and the cover comes right after
@@ -14504,7 +14504,7 @@ class UnlockCleanUpTest(StorageCase):
         # #1570: a refused clean-up leaves the volume mounted and decrypted, and the unlock still fails with the check's
         # own error, whose words said that nothing was opened: in the CLI (refusal(), what `nulavio vault unlock` and
         # `nulavio run` say) and in the helper's answer, which the Shell's pages and the chooser word by its code. Both
-        # say now that the profile was left open and what to do; the usual case, the volume unmounted, keeps its words.
+        # say now that the profile was left unlocked and what to do; the usual case, the volume unmounted, keeps its words.
         _prof, _box, usual, _events = self._failed_check(open_first=False, name="usual")
         self.assertEqual(vault_cli.refusal(usual, "fallback"), vault_cli.MESSAGES["rollback"])
         self.assertIn("nothing was opened", vault_cli.refusal(usual, "fallback"))

@@ -560,7 +560,7 @@ function unlockDialog(document, profile, state, texts) {
         } else if (UNAVAILABLE.has(code)) {
           say(t("storage-missing"), "error");
         } else if (code.endsWith("-left-open")) {
-          // Its check failed and the clean-up left the volume mounted (#1570): said as left open, not as unexpected.
+          // Its check failed and the clean-up left the volume mounted (#1570): said as left unlocked, not as unexpected.
           console.error("Nulavio chooser: unlock", e);
           say(t("left-open"), "error");
         } else if (STAGING.has(code)) {

@@ -1265,7 +1265,7 @@ class Container:
         round 2; its source too since #801), looked at through an O_PATH handle on P that the clean-up compares
         (#991); otherwise nothing is unmounted and the refusal is logged (`vault.unlock-cleanup-refused`, "no-handle"
         when that handle cannot be taken, "not-own-volume" when it reaches anything else). After any refused clean-up the
-        error is marked `left_open`: its words say the profile was left open (_clean_up, #1570). The table
+        error is marked `left_open`: its words say the profile was left unlocked (_clean_up, #1570). The table
         is read once before the handle too: another file system already at P is refused without opening it, so a FUSE
         mount whose directory open never answers does not hold the state lock (round 3). Another encrypted folder's
         volume is refused and left mounted like another file system: it is not the profile's to unmount (#801)."""
@@ -1354,7 +1354,7 @@ class Container:
         "mount-id-unreadable" when an id cannot be read, as two unreadable ids are not one mount, or "no-handle" when
         P cannot be opened; _already_open() logs "no-handle" and "not-own-volume" itself when it has no handle to give
         this, or one that reaches something else), and this raises CleanupRefused ("storage-failed"), which the unlock
-        leaves under the check's own error, marked `left_open` so that its words say the profile was left open (_clean_up,
+        leaves under the check's own error, marked `left_open` so that its words say the profile was left unlocked (_clean_up,
         #1570).
         With nothing at P (a folder above it renamed aside, or a mount table that cannot be read at unmount()'s first look, which
         reads as nothing there; after a first attempt, at a later look), unmount() runs no fusermount, and after a first attempt

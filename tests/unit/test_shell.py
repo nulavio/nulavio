@@ -756,7 +756,7 @@ class VaultLeftOpenTest(unittest.TestCase):
     mounted and decrypted, and the unlock failed with the check's own code, whose words said that nothing was opened.
     The helper answers such a failure as `<code>-left-open` now (vault.cli.answer_code: the check's code when it has
     words of its own, else "storage-failed"), which the Shell's pages word through their err_* messages and the chooser
-    with a notice of its own: the profile was left open, and what to do. The usual case keeps its code and words."""
+    with a notice of its own: the profile was left unlocked, and what to do. The usual case keeps its code and words."""
 
     LEFT_OPEN = ("rollback", "record-missing", "wrong-container", "storage-failed")
     WORDS: ClassVar[dict] = {
