@@ -28,7 +28,7 @@ Nulavio is complete when all of the following are verified (tests or recorded ev
 
 | Area | State (verified) |
 |---|---|
-| Engine | Track B: the Firefox 161.0.1 candidate was built from verified source with all 15 patches in a rootless container (`rehearse_release.sh --precheck`, the mozconfig.no-lto variant, 2026-12-05); the networking check, the unit suite and the integration suite passed on that build. The release build itself comes from `release.yml`. Track A uses the distribution Firefox. |
+| Engine | Track B: the Firefox 162.0.1 candidate was built from verified source with all 17 patches in a rootless container (`rehearse_release.sh --precheck`, the mozconfig.no-lto variant, 2026-12-17); the networking check and the unit suite passed on that build, and the integration suite passed on it once one test was adapted to 162.0.1 no longer offering tabs to a page's screen-sharing request (#1521). The release build itself comes from `release.yml`. Track A uses the distribution Firefox. |
 | Shell | Built-in add-on with privileged modules: the window band, new tab and first run, Settings, download warning, search, profiles, Smart Profile Routing, Vault pages, passwords (provider chooser, look-alike warning), Guard review, the assistant and the AI Bridge |
 | Profiles | Engine profile groups (`SelectableProfileService`); isolation by separate instances and directories; templates, temporary profiles; protected profiles are encrypted at rest (Vault) |
 | Guard | Launcher pre-launch audit (`guard.py`); refuses profiles with automation prefs (Marionette, remote agent); at run time, a review page for extensions, certificates and watched prefs changed while the browser was closed (S13) |
