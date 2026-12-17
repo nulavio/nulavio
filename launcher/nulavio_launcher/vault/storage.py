@@ -995,7 +995,7 @@ class Container:
         handle, and what is at P by then may be another folder, or a file system mounted over a folder above P, that
         the caller never checked (#1496 review). A call that finds the lock busy meanwhile leaves its repair to this
         holder, which has repaired the checked folder through its handle already, as _lock_bare_mountpoint() decides
-        (0500 with no engine on it, a broader mode narrowed to 0700 with one, left alone on another device or mount
+        (0500 with no engine on it, a broader mode narrowed to its owner's bits with one, left alone on another device or mount
         than P's parent or when a mount id cannot be read), and does not repair what is at P by its path."""
         if self._lock_owner == threading.get_ident():  # this call runs under the lock already (a lock after exit)
             self._lock_bare_mountpoint(handle)
