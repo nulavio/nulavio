@@ -14105,16 +14105,17 @@ class UnlockCleanUpTest(StorageCase):
     brings the cover first.
 
     A real file system over P itself cannot be made here: fusermount refuses a mount point on the volume, which it
-    cannot reach without allow_other ("failed to access mountpoint", probed with gocryptfs), so it takes root or a
-    mount namespace of the user's. That cover is faked by the mount id of the handles on P opened after it
-    (_another_mount_at_p), as a lookup of P would reach it; a cover over P's parent folder is real (_cover_above)."""
+    cannot reach without allow_other ("failed to access mountpoint", probed with gocryptfs), so it takes root, or a
+    process of the user's when the launcher runs in a user and mount namespace that process owns. That cover is
+    faked by the mount id of the handles on P opened after it (_another_mount_at_p), as a lookup of P would reach
+    it; a cover over P's parent folder is real (_cover_above)."""
 
-    def _cover_above(self, prof: profile.Profile) -> Path:
-        """Another container's gocryptfs volume mounted over P's parent folder, with a P made in it (mount_other),
-        detached at the test's end. Returns the path of the cover's own file."""
-        kept = self.mount_other(prof.path.parent, "cover", nonempty=True)
-        self.addCleanup(subprocess.run, [FUSERMOUNT, "-u", "-z", str(prof.path.parent)], check=False, capture_output=True)
-        prof.path.mkdir(mode=0o700)
+    def _cover_above(self, folder: Path) -> Path:
+        """Another container's gocryptfs volume mounted over the parent of the profile's folder `folder` (P), with a P
+        made in it (mount_other), detached at the test's end. Returns the path of the cover's own file."""
+        kept = self.mount_other(folder.parent, "cover", nonempty=True)
+        self.addCleanup(subprocess.run, [FUSERMOUNT, "-u", "-z", str(folder.parent)], check=False, capture_output=True)
+        folder.mkdir(mode=0o700)
         return kept
 
     @contextlib.contextmanager
@@ -14151,11 +14152,14 @@ class UnlockCleanUpTest(StorageCase):
         ):
             yield cover, fusermount
 
-    def _failed_check(self, *, open_first: bool, cover=None, name: str = "work"):
+    def _failed_check(self, *, open_first: bool, cover=None, name: str = "work", made=None):
         """Unlock a protected profile whose generation check fails ("rollback") after it called `cover(prof)`.
         `open_first`: the profile is already open (the unlock's shortcut, _already_open), else the unlock mounts the
-        volume itself. Returns the profile, its container, the error and the events logged."""
+        volume itself. `made`: called once the profile is made. Returns the profile, its container, the error and the
+        events logged."""
         prof, _ = self.encrypted_profile(name)
+        if made is not None:
+            made()
         box = profiles.container(prof)
         if open_first:
             first = profiles.unlock(prof, password=PASSWORD)
@@ -14210,7 +14214,7 @@ class UnlockCleanUpTest(StorageCase):
     def _assert_left_above(self, *, open_first: bool) -> None:
         kept: list[Path] = []
         _prof, box, error, events = self._failed_check(
-            open_first=open_first, cover=lambda prof: kept.append(self._cover_above(prof))
+            open_first=open_first, cover=lambda prof: kept.append(self._cover_above(prof.path))
         )
         self.assertEqual(error.code, "rollback")
         self.assertEqual(kept[0].read_text(), MARKER)  # the cover is still mounted
@@ -14222,6 +14226,36 @@ class UnlockCleanUpTest(StorageCase):
 
     def test_an_open_profiles_clean_up_leaves_a_file_system_mounted_over_a_folder_above_the_profile(self):
         self._assert_left_above(open_first=True)
+
+    def test_the_clean_up_refuses_a_cover_its_own_handle_reached_and_a_folder_it_could_not_open(self):
+        # The handle taken right after the mount is compared, and the mount it reached must be the profile's own volume
+        # too: a cover mounted between gocryptfs and that handle (over P's parent folder, real) is what both handles
+        # reach, and it is refused as not the volume ("not-own-volume"). A handle that could not be taken at all is
+        # refused too ("no-handle"). A fresh unlock in both.
+        for case, code in (("cover", "not-own-volume"), ("no handle", "no-handle")):
+            with self.subTest(case):
+                real_anchor, kept, armed = storage.Container._anchor, [], []
+
+                def anchor(this, case=case, kept=kept, armed=armed, real_anchor=real_anchor):
+                    if armed and not kept:  # the first handle after the profile was made: right after the unlock's mount
+                        if case == "no handle":
+                            kept.append(None)
+                            return None
+                        kept.append(self._cover_above(this.mountpoint))
+                    return real_anchor(this)
+
+                with mock.patch.object(storage.Container, "_anchor", autospec=True, side_effect=anchor):
+                    prof, box, error, events = self._failed_check(
+                        open_first=False, name=case.replace(" ", "-"), made=lambda armed=armed: armed.append(True)
+                    )
+                self.assertEqual(error.code, "rollback")
+                if kept[0] is not None:
+                    self.assertEqual(kept[0].read_text(), MARKER)  # the cover is still mounted
+                    subprocess.run([FUSERMOUNT, "-u", str(prof.path.parent)], check=True, capture_output=True)
+                self.assertTrue(self._volume_at(box))
+                self.assertEqual(self._refusals(events), [code])
+                box.unmount()
+                self.assertFalse(box.mounted())
 
     def test_the_clean_up_unmounts_nothing_when_the_volumes_mount_id_cannot_be_read(self):
         # Two unreadable ids are not one mount (#1502): the refused volume is left mounted, and decrypted.
