@@ -13781,6 +13781,74 @@ class VisibleVolumeTest(StorageCase):
             profiles.lock(prof)  # not EngineOnBareFolder: nothing was there at the open that counts
         self.assertTrue(self._alive(engine))
 
+    def test_a_lock_whose_handle_on_its_folder_cannot_be_taken_reads_nothing(self):
+        # #1496 review: a handle on P that cannot be taken for another reason than nothing there (EACCES, say) is a
+        # failed look, "storage-failed", never a lock said done nor a read of the engine's lock by P's path instead.
+        # Nothing mounted at P and an engine on the bare folder: with the volume open, the same.
+        prof, _ = self.encrypted_profile()
+        engines = []
+        for opened in (True, False):
+            if opened:
+                vault = profiles.unlock(prof, password=PASSWORD)
+            else:
+                vault = None
+                os.chmod(prof.path, 0o700)  # as a protection stopped before its mount leaves it (#1054)
+                engines.append(self._engine_in(prof.path))
+            with (
+                self.subTest(opened=opened),
+                mock.patch.object(profiles, "_hold_folder", side_effect=PermissionError(errno.EACCES, "denied")),
+                mock.patch.object(profile.Profile, "running_pid", side_effect=AssertionError("read")),
+                mock.patch.object(profile.Profile, "may_signal", side_effect=AssertionError("signalled")),
+                mock.patch.object(storage.Container, "unmount", side_effect=AssertionError("unmounted")),
+                self.assertRaises(storage.StorageError) as ctx,
+            ):
+                profiles.lock(prof, force=True)
+            self.assertEqual(ctx.exception.code, "storage-failed")
+            if vault is not None:
+                self.assertTrue(storage.Container(prof.path).gocryptfs_mounted())  # nothing was unmounted
+                vault.lock()
+                profiles.lock(prof)  # unpatched, for the bare folder's case next
+                self.assertFalse(storage.Container(prof.path).mounted())
+        self.assertTrue(self._alive(engines[0]))
+
+    def test_a_lock_of_a_folder_replaced_by_a_link_after_its_check_reads_nothing_through_it(self):
+        # #1496 review, item 3 with ENOTDIR: a link put at P after _refuse_profile_link() looked. The held open of P
+        # (O_NOFOLLOW) answers ENOTDIR: nothing at P that counts, so no engine's lock to read, never one read through
+        # the link. Here the link leads to a folder with a live engine on it, which is not signalled.
+        prof, _ = self.encrypted_profile()
+        aside, elsewhere = prof.path.with_name(prof.path.name + ".checked"), self.tmp / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        engine = self._engine_in(elsewhere)
+
+        def swap():
+            os.rename(prof.path, aside)
+            os.symlink(elsewhere, prof.path)
+
+        with self._swap_after(profiles, "_refuse_profile_link", swap):
+            profiles.lock(prof, force=True, wait=5)  # not EngineOnBareFolder, nothing signalled
+        self.assertTrue(prof.path.is_symlink())
+        self.assertTrue(self._alive(engine))
+        self.assertEqual(stat.S_IMODE(os.stat(elsewhere).st_mode), 0o700)
+
+    def test_the_watcher_waits_a_handle_on_its_folder_that_cannot_be_taken_as_an_unreadable_lock(self):
+        # #1496 review: the watcher's _Engine takes a handle on P of its own before every read of the engine's lock.
+        # One that cannot be taken (EACCES, say) is an engine's lock that cannot be read: an engine for one grace
+        # period, then none, logged once as such, never a lock read by P's path instead nor no engine at once.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        denied = PermissionError(errno.EACCES, "denied")
+        with (
+            mock.patch.object(profiles, "_hold_folder", side_effect=denied),
+            mock.patch.object(profile.Profile, "running_pid", side_effect=AssertionError("read")),
+            mock.patch.object(profiles.log, "event") as event,
+        ):
+            engine = profiles._Engine(prof, box, grace=60)
+            self.assertTrue(engine())
+            self.assertTrue(engine.deferring)
+            engine = profiles._Engine(prof, box, grace=0)
+            self.assertFalse(engine())
+        event.assert_any_call("vault.autolock-unreadable-lock", profile=prof.name, code="EACCES")
+
     def test_the_watcher_reads_the_engines_lock_in_the_folder_it_looked_at(self):
         # #1496, item 2: the watcher's _Engine looked at the stack at P and then read the engine's lock by P's path.
         # A folder put at P between the two was what it read, and its engine kept the watcher waiting (with a volume
