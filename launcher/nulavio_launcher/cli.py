@@ -421,12 +421,14 @@ def _start(args: argparse.Namespace, eng, prof, supervise: bool, box, hold) -> i
                 return 128 + interrupted[0]
             child.wait()
         except KeyboardInterrupt:
-            # Unsupervised: a second Ctrl+C before the hand-over, or one once it is done; the browser goes on.
+            # Unsupervised: a second Ctrl+C before the hand-over (the status is still 128 plus the first signal's number:
+            # 129 after a SIGHUP), or one once it is done; the browser goes on. `interrupted` is only filled before the
+            # hand-over of an unsupervised start.
             # Supervised, a Ctrl+C ends the engine through the handlers above, but one inside confine.start() or before
             # they are in place lands here too, and the engine is left running while the volume is locked, or the
             # temporary profile removed, behind it: a window that was there before #1561 (the same KeyboardInterrupt
             # went up through the same finally blocks), not changed here.
-            return 130
+            return 128 + interrupted[0] if interrupted else 130
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)

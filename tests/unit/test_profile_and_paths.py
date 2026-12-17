@@ -2138,12 +2138,13 @@ class ConfinedStartHoldTest(TempHome):
         interrupts: int = 0,
         interrupt_wait: bool = False,
         signum: int = signal.SIGINT,
+        then: tuple[int, ...] = (),
         in_release: int = 0,
         exits_first: bool = False,
     ):
         """A real start with stand-ins for bubblewrap's process and the engine's lock: the engine's lock names the
         stand-in on the third read after the start. `interrupts`: Ctrl+C (`signum`) pressed that many times at the
-        first wait for the hand-over (the handler then in place is called); `in_release`: that many more as the lock
+        first wait for the hand-over (the handler then in place is called), then each of `then`; `in_release`: that many more as the lock
         is let go (_release); `exits_first`: bubblewrap exits at that first wait, before the engine holds the profile;
         `interrupt_wait`: Ctrl+C while waiting for the browser. Returns (exit status, what was said, what the start
         saw)."""
@@ -2197,8 +2198,8 @@ class ConfinedStartHoldTest(TempHome):
                 return real_sleep(interval)  # storage.time is the time module: another test's leftover thread
             if seen.get("pressed") is None:
                 seen["pressed"] = 0
-                for _ in range(interrupts):
-                    signal.getsignal(signum)(signum, None)  # raises KeyboardInterrupt when it is not waited
+                for each in (signum,) * interrupts + then:
+                    signal.getsignal(each)(each, None)  # raises KeyboardInterrupt when it is not waited
                     seen["pressed"] += 1
                 if exits_first:
                     seen["child"].returncode = code
@@ -2315,6 +2316,16 @@ class ConfinedStartHoldTest(TempHome):
         self.assertNotIn("at_wait", seen)
         self.assert_let_go()
         self.assertIs(signal.getsignal(signal.SIGHUP), before)
+
+    def test_a_closed_terminal_then_two_ctrl_c_before_the_hand_over_gives_the_first_signals_status(self):
+        # The second Ctrl+C stops the wait; the status is still 128 plus the first signal's number.
+        before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGHUP)}
+        status, said, seen = self.started(0, interrupts=1, signum=signal.SIGHUP, then=(signal.SIGINT, signal.SIGINT))
+        self.assertEqual(status, 129, said)
+        self.assertEqual(seen["pressed"], 2)  # the second Ctrl+C raised
+        self.assertNotIn("at_wait", seen)
+        self.assertEqual(seen["released"], 0, "let go through our copy, which bubblewrap's shares")
+        self.assertEqual({sig: signal.getsignal(sig) for sig in before}, before)
 
     def test_a_signal_the_launcher_was_started_with_ignored_stays_ignored(self):
         before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
