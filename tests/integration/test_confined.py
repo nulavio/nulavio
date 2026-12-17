@@ -334,12 +334,35 @@ class ConfinedLinkedHomeTest(unittest.TestCase):
         self.assertEqual((self.user / "Transfers/confined-download.txt").read_text(), "confined")
 
 
+def started_at(pid: int) -> int | None:
+    """A process's start time (clock ticks since boot), None when it is gone: with its PID, what names it."""
+    return (harness.proc_stat(pid) or (None, None, None))[2]
+
+
+def tree(root: int) -> dict[int, int]:
+    """`root` and the processes under it now, each by its start time. One whose parent is no longer in that tree when
+    its start time is read (it exited, and its PID went to another process meanwhile) is left out."""
+    under = set(harness.descendants(root))
+    found = {}
+    for pid in (root, *under):
+        stat = harness.proc_stat(pid)
+        if stat and (pid == root or stat[1] in under or stat[1] == root):
+            found[pid] = stat[2]
+    return found
+
+
+def kill_tree(found: dict[int, int]) -> None:
+    """SIGKILL to each process of `tree()` that is still the one seen there (its start time, read once a handle on it
+    is held): a PID that another process got since is never signalled."""
+    harness.signal_checked(list(found), signal.SIGKILL, lambda pid: started_at(pid) == found[pid])
+
+
 def end_sandbox(process: subprocess.Popen) -> None:
     """Ends a started `nulavio run` or bubblewrap and every process under it: the engine is in a session of its own
-    inside bubblewrap (--new-session), so the process group alone would leave it running."""
+    inside bubblewrap (--new-session), so the process group alone would leave it running. `process` is this test's own
+    child, not reaped yet, so its PID is still its own."""
     if process.poll() is None:
-        under = set(harness.descendants(process.pid))
-        harness.signal_checked([process.pid, *under], signal.SIGKILL, lambda pid: pid == process.pid or pid in under)
+        kill_tree(tree(process.pid))
     process.wait(timeout=30)
 
 
@@ -737,11 +760,17 @@ class ConfinedMigrationLockTest(unittest.TestCase):
         self.assertTrue(harness.wait_until(bubblewrap, timeout=60, interval=0.01))
         self.assertTrue(found, f"the launcher ended before it started bubblewrap (status {launcher.poll()})")
         outer = found[0]
+        # Named by its start time while the launcher, its parent, still runs: once the launcher has ended, bubblewrap
+        # is no child of this test, and its PID could go to another process after it exits.
+        born = started_at(outer)
+        self.assertEqual(parent_of(outer), launcher.pid)
 
         def end_browser() -> None:
-            under = set(harness.descendants(outer))
-            harness.signal_checked([outer, *under], signal.SIGKILL, lambda pid: pid == outer or pid in under)
-            harness.wait_until(lambda: not any(os.path.exists(f"/proc/{pid}") for pid in (outer, *under)), timeout=30)
+            seen = tree(outer)
+            if seen.get(outer) != born:
+                return  # bubblewrap has exited, and its PID may be another process's now
+            kill_tree(seen)
+            harness.wait_until(lambda: all(started_at(pid) != when for pid, when in seen.items()), timeout=30)
 
         self.addCleanup(end_browser)
         if not os.path.lexists(self.lock) or self.prof.running_pid(strict=True) is not None:
