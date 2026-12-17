@@ -1322,10 +1322,10 @@ class Container:
         P cannot be opened; _already_open() logs "no-handle" and "not-own-volume" itself when it has no handle to give
         this, or one that reaches something else), and this raises "storage-failed", which the unlock leaves under the
         check's own error.
-        With nothing at P (a folder above it renamed aside, or a mount table that cannot be read at unmount()'s first
-        look, which reads as nothing there; after a first attempt, at a later look), unmount() runs no fusermount, and
-        after a first attempt none more while no gocryptfs volume is at P; nothing is refused or logged then. Between that comparison and fusermount's own lookup
-        of P is a window no path-only tool closes (R98)."""
+        With nothing at P (a folder above it renamed aside, or a mount table that cannot be read at unmount()'s first look, which
+        reads as nothing there; after a first attempt, at a later look), unmount() runs no fusermount, and after a first attempt
+        none more while no gocryptfs volume is at P; nothing is refused or logged then. Between that comparison and fusermount's
+        own lookup of P is a window no path-only tool closes (R98)."""
         held = [anchor] if anchor is not None else []
         try:
             expected = _mount_id(anchor) if anchor is not None else None
