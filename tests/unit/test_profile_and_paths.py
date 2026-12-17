@@ -2144,10 +2144,10 @@ class ConfinedStartHoldTest(TempHome):
     ):
         """A real start with stand-ins for bubblewrap's process and the engine's lock: the engine's lock names the
         stand-in on the third read after the start. `interrupts`: Ctrl+C (`signum`) pressed that many times at the
-        first wait for the hand-over (the handler then in place is called), then each of `then`; `in_release`: that many more as the lock
-        is let go (_release); `exits_first`: bubblewrap exits at that first wait, before the engine holds the profile;
-        `interrupt_wait`: Ctrl+C while waiting for the browser. Returns (exit status, what was said, what the start
-        saw)."""
+        first wait for the hand-over (the handler then in place is called), then each of `then`; `in_release`: that
+        many more as the lock is let go (_release); `exits_first`: bubblewrap exits at that first wait, before the
+        engine holds the profile; `interrupt_wait`: Ctrl+C while waiting for the browser. Returns (exit status, what was
+        said, what the start saw)."""
         seen: dict = {"reads": 0, "events": []}
         path = self.prof.path
 
