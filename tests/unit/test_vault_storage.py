@@ -14097,18 +14097,19 @@ FUSERMOUNT = shutil.which("fusermount3") or shutil.which("fusermount") or "fuser
 
 class UnlockCleanUpTest(StorageCase):
     """#991, the maintainer's decision of 2026-12-17: after a failed generation check, an unlock's clean-up ran
-    `fusermount -u P`, which takes the top mount at P: a file system mounted over P (or over a folder above P) between
-    the unlock's mount and that clean-up was unmounted in place of the volume. The clean-up now compares the mount a
-    handle on P reaches with the one a handle taken right after the mount (or the one the check used) reached, by
-    mount id, and unmounts nothing else: the volume stays mounted, the check's own reason is still the error, and
+    `fusermount -u P`, which takes the top mount at P: a file system mounted over P between the unlock's mount and that
+    clean-up was unmounted in place of the volume. The clean-up now compares the mount a handle on P reaches with the
+    one a handle taken right after the mount (or the one the check used) reached, by mount id, right before every
+    fusermount, and unmounts nothing else: the volume stays mounted, the check's own reason is still the error, and
     `vault.unlock-cleanup-refused` is logged with a code. Real gocryptfs mounts; the failed check is a stand-in that
-    brings the cover first.
+    brings the cover first, or a file held open in the volume that makes the first fusermount fail (busy), after which
+    the cover comes.
 
-    A real file system over P itself cannot be made here: fusermount refuses a mount point on the volume, which it
-    cannot reach without allow_other ("failed to access mountpoint", probed with gocryptfs), so it takes root, or a
-    process of the user's when the launcher runs in a user and mount namespace that process owns. That cover is
-    faked by the mount id of the handles on P opened after it (_another_mount_at_p), as a lookup of P would reach
-    it; a cover over P's parent folder is real (_cover_above)."""
+    A file system over the volume itself at P takes more than a plain process of the user's (fusermount cannot reach
+    the volume without allow_other), but a lookup of P reaches one without that: a process of the user's renames a
+    folder above P aside, makes P again and mounts its own file system there (_swap_cover), and `fusermount -u P` then
+    unmounted it, with the volume left mounted, decrypted, at the renamed path. A cover over P's parent folder
+    (_cover_above) was not unmounted before either: fusermount enters P's parent and unmounts P's last name there."""
 
     def _cover_above(self, folder: Path) -> Path:
         """Another container's gocryptfs volume mounted over the parent of the profile's folder `folder` (P), with a P
@@ -14118,39 +14119,31 @@ class UnlockCleanUpTest(StorageCase):
         folder.mkdir(mode=0o700)
         return kept
 
+    def _swap_cover(self, folder: Path) -> tuple[Path, Path]:
+        """What a process of the user's can do with no privilege: rename P's parent folder aside (the volume goes with
+        it, still mounted), make P again and mount another container's gocryptfs volume there. Returns the path of the
+        cover's own file and the volume's new path. The test's clean-up detaches both (unmount_under)."""
+        aside = Path(tempfile.mkdtemp(prefix="aside-", dir=self.tmp)) / folder.parent.name
+        os.rename(folder.parent, aside)
+        folder.parent.mkdir(mode=0o700)
+        return self.mount_other(folder, f"cover-{aside.parent.name}"), aside / folder.name
+
     @contextlib.contextmanager
-    def _another_mount_at_p(self):
-        """Yields (cover, fusermount). After cover(prof), a handle on P opened after it (not one open then) is on
-        another mount by its fdinfo's mnt_id, as a file system mounted over P makes it. `fusermount` lists the
-        arguments of every fusermount run after cover() (the profile's creation runs its own before)."""
-        real_id, real_run, real_readlink = storage._mount_id, subprocess.run, os.readlink
-        target: list[bytes] = []
-        before: set[int] = set()
-        fusermount: list = []
-
-        def on_p(fd: int) -> bool:
-            try:
-                return bool(target) and os.fsencode(real_readlink(f"/proc/self/fd/{fd}")) == target[0]
-            except OSError:
-                return False
-
-        def cover(prof: profile.Profile) -> None:
-            target.append(os.fsencode(str(prof.path.resolve())))
-            before.update(int(fd) for fd in os.listdir("/proc/self/fd") if on_p(int(fd)))
-
-        def mount_id(fd: int):
-            return b"999999" if fd not in before and on_p(fd) else real_id(fd)
+    def _fusermounts(self, after=None):
+        """Yields the arguments of every fusermount run from here on. `after(ran, result)`: called after each, with that
+        list (its last item is this run's)."""
+        real_run, ran = subprocess.run, []
 
         def run(argv, *args, **kwargs):
-            if target and Path(argv[0]).name.startswith("fusermount"):
-                fusermount.append([str(arg) for arg in argv[1:]])
-            return real_run(argv, *args, **kwargs)
+            result = real_run(argv, *args, **kwargs)
+            if Path(argv[0]).name.startswith("fusermount"):
+                ran.append([str(arg) for arg in argv[1:]])
+                if after is not None:
+                    after(ran, result)
+            return result
 
-        with (
-            mock.patch.object(storage, "_mount_id", side_effect=mount_id),
-            mock.patch.object(storage.subprocess, "run", side_effect=run),
-        ):
-            yield cover, fusermount
+        with mock.patch.object(storage.subprocess, "run", side_effect=run):
+            yield ran
 
     def _failed_check(self, *, open_first: bool, cover=None, name: str = "work", made=None):
         """Unlock a protected profile whose generation check fails ("rollback") after it called `cover(prof)`.
@@ -14198,18 +14191,57 @@ class UnlockCleanUpTest(StorageCase):
                 self.assertEqual(self._refusals(events), [])
 
     def test_the_clean_up_runs_no_fusermount_when_a_file_system_was_mounted_over_the_folder(self):
+        # The cover comes before the clean-up's first fusermount: a folder above P renamed aside, P made again and
+        # another file system mounted there, which `fusermount -u P` took in the volume's place.
         for open_first in (False, True):
-            with self.subTest(open_first=open_first):
-                with self._another_mount_at_p() as (cover, fusermount):
-                    _prof, box, error, events = self._failed_check(
-                        open_first=open_first, cover=cover, name=f"work-{open_first:d}"
-                    )
+            with self.subTest(open_first=open_first), self._fusermounts() as ran:
+                swapped: list = []
+
+                def cover(prof, swapped=swapped, ran=ran):
+                    swapped.append((len(ran), *self._swap_cover(prof.path)))
+
+                _prof, _box, error, events = self._failed_check(open_first=open_first, cover=cover, name=f"work-{open_first:d}")
+                start, kept, aside = swapped[0]
                 self.assertEqual(error.code, "rollback")  # the check's own reason, as before
-                self.assertEqual(fusermount, [])  # nothing at P was unmounted, the cover least of all
-                self.assertTrue(self._volume_at(box))
+                self.assertEqual(ran[start:], [])  # nothing at P was unmounted, the cover least of all
+                self.assertEqual(kept.read_text(), MARKER)  # the cover is still mounted
+                self.assertIn(str(aside), storage.mounted_paths())  # and the volume, decrypted, where it was moved
                 self.assertEqual(self._refusals(events), ["other-mount"])
-                box.unmount()  # no cover is really there: the volume is unmounted by hand
-                self.assertFalse(box.mounted())
+
+    def test_the_clean_up_compares_again_before_every_later_fusermount(self):
+        # A file held open in the volume makes the first `fusermount -u P` fail (busy), and the cover comes right after
+        # it: before the next attempt (an unlock of the open profile, which never detaches, and a fresh unlock), or
+        # before the detach a fresh unlock makes once its 2 seconds are over (the wait is made to pass inside that first
+        # attempt). The comparison is made again before each, with the id the first handle had.
+        for open_first, at_detach in ((True, False), (False, False), (False, True)):
+            with self.subTest(open_first=open_first, at_detach=at_detach):
+                swapped: list = []
+                held: list = []
+
+                def hold(prof, held=held):
+                    held.append(os.open(prof.path / "held.txt", os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o600))
+                    os.write(held[-1], MARKER.encode())
+                    self.addCleanup(os.close, held[-1])
+
+                def after(ran, result, held=held, swapped=swapped, at_detach=at_detach):
+                    argv = ran[-1]
+                    if held and not swapped and argv[:1] == ["-u"] and result.returncode != 0:
+                        if at_detach:
+                            time.sleep(2.2)  # the clean-up's 2 seconds are over: the next step is the detach
+                        swapped.append((len(ran), argv, *self._swap_cover(Path(argv[-1]))))
+
+                with self._fusermounts(after) as ran:
+                    _prof, _box, error, events = self._failed_check(
+                        open_first=open_first, cover=hold, name=f"held-{open_first:d}{at_detach:d}"
+                    )
+                self.assertEqual(len(swapped), 1)  # the first attempt failed, busy, and the cover came
+                start, first, kept, aside = swapped[0]
+                self.assertEqual(error.code, "rollback")
+                self.assertEqual(ran[start:], [])  # no fusermount after the cover: neither an attempt nor a detach
+                self.assertEqual(first, ["-u", str(kept.parent)])
+                self.assertEqual(kept.read_text(), MARKER)  # the cover is still mounted
+                self.assertEqual((aside / "held.txt").read_text(), MARKER)  # and the volume, decrypted, moved aside
+                self.assertEqual(self._refusals(events), ["other-mount"])
 
     def _assert_left_above(self, *, open_first: bool) -> None:
         kept: list[Path] = []
@@ -14291,18 +14323,19 @@ class UnlockCleanUpTest(StorageCase):
         real_open, real_refusal = os.open, storage.Container.own_volume_refusal
         failed: list = []
         events: list = []
-        with self._another_mount_at_p() as (cover, fusermount):
 
-            def opening(path, flags, *args, **kwargs):  # the open of the volume for its check
-                if os.fspath(path) == os.fspath(prof.path) and flags == os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC:
-                    failed.append(True)
-                    raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), os.fspath(path))
-                return real_open(path, flags, *args, **kwargs)
+        def opening(path, flags, *args, **kwargs):  # the open of the volume for its check
+            if os.fspath(path) == os.fspath(prof.path) and flags == os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC:
+                failed.append(True)
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), os.fspath(path))
+            return real_open(path, flags, *args, **kwargs)
+
+        with self._fusermounts() as ran:
 
             def refusal(this, *args, **kwargs):
                 said = real_refusal(this, *args, **kwargs)
                 if len(failed) == 1:  # the look right before the clean-up: the cover comes just after it
-                    failed.append(cover(prof))
+                    failed.append((len(ran), *self._swap_cover(prof.path)))
                 return said
 
             with (
@@ -14314,8 +14347,10 @@ class UnlockCleanUpTest(StorageCase):
                 box.mount(again)
         self.assertEqual((ctx.exception.code, str(ctx.exception)), ("storage-failed", "PermissionError"))
         self.assertEqual(len(failed), 2)  # the open failed, and the cover came after the look that followed
-        self.assertEqual(fusermount, [])
-        self.assertTrue(self._volume_at(box))
+        start, kept, aside = failed[1]
+        self.assertEqual(ran[start:], [])
+        self.assertEqual(kept.read_text(), MARKER)  # the cover is still mounted
+        self.assertIn(str(aside), storage.mounted_paths())  # and the volume, decrypted, where it was moved
         self.assertEqual(self._refusals(events), ["other-mount"])
 
 
