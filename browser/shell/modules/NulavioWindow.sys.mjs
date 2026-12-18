@@ -190,6 +190,7 @@ class WindowUI {
   #startPageChecked = false;
   #read = false; // a refresh has read the profile's state once: until then a new row is left as built (#599)
   #restoreSidebarRemoval = null;
+  #customizePanels = new WeakSet(); // #1579: the Customize panel documents listened to
 
   start() {
     if (this.#started) {
@@ -736,7 +737,10 @@ class WindowUI {
     const sidebarBox = doc.getElementById("sidebar-box");
     const panelShow = () => this.#yieldTabsForPanel(win);
     sidebarBox?.addEventListener("sidebar-show", panelShow);
-    const panelShown = () => this.#panelShown(win);
+    const panelShown = () => {
+      this.#closeCustomizeOnSettings(win);
+      this.#panelShown(win);
+    };
     win.addEventListener("SidebarShown", panelShown);
     const edgeEnter = () => this.#clearTabsYield(win);
     edge.addEventListener("mouseenter", edgeEnter);
@@ -1331,6 +1335,36 @@ class WindowUI {
         }
       }, BACKGROUND_TAB_MS);
     }, 0);
+  }
+
+  /** #1579: the engine's Customize panel links to Settings ("sidebar-customize-firefox-settings") and opens it in a
+      tab while the panel stays open beside it. Once the engine has handled that link (a click, or Enter as it reads
+      keys), the panel closes. The listener lives on the panel's document (not its window, which outlives each load), and
+      goes with it. */
+  #closeCustomizeOnSettings(win) {
+    const sidebar = win.SidebarController;
+    const panel = sidebar?.currentID === "viewCustomizeSidebar" ? sidebar.browser?.contentDocument : null;
+    if (!panel || this.#customizePanels.has(panel)) {
+      return;
+    }
+    this.#customizePanels.add(panel);
+    const settings = event => {
+      if (event.type === "keydown" && event.code !== "Enter") {
+        return;
+      }
+      const link = event.composedPath().find(node => node.localName === "a" && node.parentNode?.id === "manage-settings");
+      if (!link || !this.#windows.has(win)) {
+        return;
+      }
+      win.setTimeout(() => {
+        if (sidebar.isOpen && sidebar.currentID === "viewCustomizeSidebar" && sidebar.browser?.contentDocument === panel) {
+          sidebar.hide();
+        }
+      }, 0);
+    };
+    for (const type of ["click", "keydown"]) {
+      panel.addEventListener(type, settings);
+    }
   }
 
   /** #346: a side panel on the other side of the page (#527) has its own edge in Immersive. One just opened (the
