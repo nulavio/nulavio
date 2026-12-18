@@ -32,17 +32,19 @@ def _channel(c: float) -> float:
     return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
 
 
+# The generator emits the original spelling. Python also accepts non-ASCII digits
+# and whitespace that cannot separate channels in CSS.
+_COMPONENT = r"[ \t\n\r\f]*([0-9]+(?:\.[0-9]+)?|\.[0-9]+)[ \t\n\r\f]*"
+_RGBA = re.compile(r"rgba\(" + ",".join([_COMPONENT] * 4) + r"\)")
+
+
 def rgba(color: str) -> tuple[float, float, float, float]:
     if isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", color):
         return (*[float(int(color[i : i + 2], 16)) for i in (1, 3, 5)], 1.0)
-    match = re.fullmatch(r"rgba\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*\)", str(color))
-    if match:
-        try:
-            r, g, b, a = map(float, match.groups())
-            if all(math.isfinite(c) and 0 <= c <= 255 for c in (r, g, b)) and math.isfinite(a) and 0 <= a <= 1:
-                return r, g, b, a
-        except ValueError:
-            pass
+    if isinstance(color, str) and (match := _RGBA.fullmatch(color)):
+        r, g, b, a = map(float, match.groups())
+        if all(0 <= c <= 255 for c in (r, g, b)) and 0 <= a <= 1:
+            return r, g, b, a
     raise ValueError(f"expected #RRGGBB or valid rgba(), got {color!r}")
 
 
