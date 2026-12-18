@@ -59,6 +59,37 @@ class CompositeContrastTest(unittest.TestCase):
 
 
 class TokenValidationTest(unittest.TestCase):
+    def test_every_colour_is_validated_even_outside_the_contrast_pairs(self):
+        data = {
+            "ink": {"$type": "color", "$value": "#000000"},
+            "paper": {"$type": "color", "$value": "#ffffff"},
+            "unused": {"$type": "color", "$value": "rgba(1, 2, 3, .5)"},
+            "$extensions": {"nulavio.contrast": [{"fg": "ink", "bg": "paper", "min": 4.5}]},
+        }
+        for generate in (build_tokens.build, build_tokens.build_chrome):
+            self.assertIn("rgba(1, 2, 3, .5)", generate(data))
+            for name in ("ink", "unused"):
+                for value in ("#GGGGGG", "red", 5, "rgba(1,2,3,2)"):
+                    bad = contrast.with_overrides(data, {name: value})
+                    with (
+                        self.subTest(generate=generate.__name__, name=name, value=value),
+                        self.assertRaisesRegex(build_tokens.TokenError, name),
+                    ):
+                        generate(bad)
+
+    def test_colour_aliases_and_unused_primitives_are_checked(self):
+        data = {"ink": {"$type": "color", "$value": "{size}"}, "size": {"$type": "number", "$value": 5}}
+        with self.assertRaisesRegex(build_tokens.TokenError, "ink"):
+            build_tokens.build(data)
+        with self.assertRaisesRegex(build_tokens.TokenError, "color.primitive.bad"):
+            build_tokens.build_chrome({"color": {"primitive": {"bad": {"$type": "color", "$value": "red"}}}})
+
+    def test_rgba_uses_ascii_digits_css_whitespace_and_complete_decimals(self):
+        self.assertEqual(contrast.rgba("rgba(1.5,\t2,\n3, .5)"), (1.5, 2, 3, 0.5))
+        for value in ("rgba(1,\v2,3,1)", "rgba(١,2,3,1)", "rgba(1.,2,3,1)", "rgba(1,2,3,1\u00a0)"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                contrast.rgba(value)
+
     def test_invalid_and_cyclic_aliases_include_the_reference(self):
         for value, error in (("{missing}", "missing"), ("{a}", "cycle.*a"), ("prefix {a}", "invalid alias.*a")):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, error):
@@ -197,6 +228,11 @@ class AppearanceVariantTest(unittest.TestCase):
                 for border in ("subtle", "separator", "control"):
                     self.assertGreaterEqual(contrast.ratio(r(f"color.{theme}.border.{border}"), bg), 3, (theme, surface, border))
             self.assertEqual(contrast.rgba(r(f"color.{theme}.surface.frost"))[3], 1, "frost is solid under more contrast")
+
+    def test_invalid_colour_in_a_variant_names_the_overridden_token(self):
+        data = self.fixture("contrast", "x", {"color.light.bg.raised": "red", "color.dark.bg.raised": "#112233"})
+        with self.assertRaisesRegex(build_tokens.TokenError, "color.light.bg.raised"):
+            build_tokens.build_chrome(data)
 
     def test_variant_generation_fails_closed(self):
         bad = {
