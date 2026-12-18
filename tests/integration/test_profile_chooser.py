@@ -524,11 +524,9 @@ class ProfileChooserTest(unittest.TestCase):
         self.shoot("07-must-choose")
         self.close_chooser()
 
-    def test_02c_a_profile_that_locked_again_while_a_note_was_read_is_unlocked_again(self):
-        """Review of #267. An unlock that settles a recovery code replacement (#187) says so and waits for
-        "Abrir". The profile's watcher locks it again when nothing opens it for two minutes; opened then, the
-        engine got the locked folder, which is the failure this chooser removes."""
-        profile_id = self.create_protected("Aviso")
+    def unlock_to_recovery_note(self, name: str) -> tuple[Path, dict]:
+        """Leave the chooser waiting for Open after it undoes a pending recovery code replacement."""
+        profile_id = self.create_protected(name)
         path = self.profile_path(profile_id)
         self.call("return V.change(args[0], 'new-recovery-code', {current: args[1]}).then(() => true);", profile_id, PASSWORD)
         self.open_chooser()
@@ -540,9 +538,16 @@ class ProfileChooserTest(unittest.TestCase):
             harness.wait_until(lambda: (self.dialog() or {}).get("status", "").startswith(undone), timeout=90), self.dialog()
         )
         note = self.dialog()
-        self.assertEqual((note["level"], note["submit"], note["password"]), ("warn", self.word("open", "Aviso"), False))
+        self.assertEqual((note["level"], note["submit"], note["password"]), ("warn", self.word("open", name), False))
         self.assertTrue(storage.Container(path).mounted())
         self.assertEqual(self.instances(path), [], "started before the note was acknowledged")
+        return path, note
+
+    def test_02c_a_profile_that_locked_again_while_a_note_was_read_is_unlocked_again(self):
+        """Review of #267. An unlock that settles a recovery code replacement (#187) says so and waits for
+        "Abrir". The profile's watcher locks it again when nothing opens it for two minutes; opened then, the
+        engine got the locked folder, which is the failure this chooser removes."""
+        path, note = self.unlock_to_recovery_note("Aviso")
         self.shoot("06-settled-note")
         # As its watcher does after two minutes with no engine: locked again while the note is on screen.
         self.call(
@@ -567,6 +572,19 @@ class ProfileChooserTest(unittest.TestCase):
         self.assertTrue(
             harness.wait_until(lambda: (path / "lock").is_symlink(), timeout=60), "the engine did not take the profile"
         )
+        self.stop_instance(path)
+        self.assert_locks_again(path)
+
+    def test_02c_open_after_the_note_starts_the_still_unlocked_profile(self):
+        """#1097: the chooser must see the open volume when it rechecks the profile on Open."""
+        path, _ = self.unlock_to_recovery_note("Aviso aberto")
+        self.call("D().getElementById('nulavio-unlock-submit').click(); return true;")
+        self.assertTrue(harness.wait_until(lambda: self.call("return !W();"), timeout=30), self.dialog())
+        self.assertTrue(harness.wait_until(lambda: self.instances(path), timeout=90), "the profile did not start")
+        self.assertTrue(
+            harness.wait_until(lambda: (path / "lock").is_symlink(), timeout=60), "the engine did not take the profile"
+        )
+        self.assertTrue(storage.Container(path).mounted())
         self.stop_instance(path)
         self.assert_locks_again(path)
 

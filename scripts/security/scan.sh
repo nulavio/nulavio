@@ -3,18 +3,18 @@
 # fetched by fetch_tools.sh; nothing is installed system-wide.
 # docs/security/code-scanning.md explains each check and what to do with a finding.
 #
-#   scripts/security/scan.sh [check ...]      (default: every check, in this order)
+#   scripts/security/scan.sh [check ...]      (default: the checks below, plus staged locally)
 #
 #   - actionlint      GitHub Actions workflows: syntax, expressions, ShellCheck on run: blocks
 #   - zizmor          GitHub Actions security audits (online audits too when GH_TOKEN is set)
-#   - gitleaks        secrets in every commit of every branch the clone has (.gitleaks.toml,
-#                     .gitleaksignore)
+#   - gitleaks        secrets in the full history of HEAD in a local run with no arguments,
+#                     every ref in CI or when named explicitly (.gitleaks.toml, .gitleaksignore)
 #   - shellcheck      every shell script in the repository (tracked, or new and not ignored)
 #   - opengrep        Nulavio's rules (ci/sast/nulavio-rules.yml) on the repository
 #   - opengrep-rules  the same rules on their test cases (tests/fixtures/sast/)
 #
 #   scripts/security/scan.sh staged           secrets in the staged changes only (the pre-commit
-#                                             hook in scripts/git-hooks/; not run by default)
+#                                             hook in scripts/git-hooks/)
 #   scripts/security/scan.sh shell-files      list the files the shellcheck check reads
 #
 # Tools live in $NULAVIO_SECURITY_TOOLS, else $RUNNER_TEMP/nulavio-security-tools in
@@ -48,9 +48,16 @@ if [[ ${1-} == shell-files ]]; then
     exit 0
 fi
 
+history_scope=--all
 checks=("$@")
 if ((${#checks[@]} == 0)); then
     checks=("${all_checks[@]}")
+    # Other worktrees can have thousands of unrelated refs (#597). Scan every ancestor of
+    # this checkout, including merged branches, and the index. CI always keeps --all.
+    if [[ -z ${CI-} && -z ${GITHUB_ACTIONS-} ]]; then
+        history_scope=HEAD
+        checks+=(staged)
+    fi
 fi
 needed=()
 for check in "${checks[@]}"; do
@@ -124,13 +131,24 @@ check_gitleaks() {
         echo "gitleaks: this clone is shallow; the check needs every commit (actions/checkout: fetch-depth: 0)" >&2
         return 1
     fi
+    # Before the first commit the branch named by HEAD does not exist. Only a confirmed
+    # missing branch (exit 2) has no history to scan. The separate staged check still runs.
+    local branch ref_status=0
+    if [[ $history_scope == HEAD ]] && branch=$(git symbolic-ref -q HEAD) && [[ $branch == refs/heads/* ]]; then
+        git show-ref --exists "$branch" 2>/dev/null || ref_status=$?
+        if ((ref_status == 2)); then
+            echo "gitleaks: no commits on the current branch"
+            return 0
+        fi
+    fi
     # gitleaks' own `git log` shows no diff for a merge and leaves out type changes (a symlink
     # replaced by a file). --remerge-diff shows what a merge's resolution added; git skips it for
     # octopus merges, so the second pass reads those against their first parent. --text: binary
     # files (key files) and files that .gitattributes marks as binary are read too.
     local status=0
-    run_gitleaks git --log-opts="--all --full-history --text --remerge-diff" || status=1
-    run_gitleaks git --log-opts="--all --full-history --text --min-parents=3 --diff-merges=first-parent" || status=1
+    echo "gitleaks: history $history_scope"
+    run_gitleaks git --log-opts="--full-history --text --remerge-diff $history_scope" || status=1
+    run_gitleaks git --log-opts="--full-history --text --min-parents=3 --diff-merges=first-parent $history_scope" || status=1
     return "$status"
 }
 

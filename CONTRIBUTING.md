@@ -39,7 +39,7 @@ python3 -m venv .venv && .venv/bin/pip install --require-hashes -r requirements/
 .venv/bin/ruff check . && .venv/bin/ruff format --check .
 ```
 
-Security scanners (workflows, secrets in the history, shell scripts, Nulavio's own rules; pinned release binaries, nothing installed system-wide, Linux x86_64). CI runs the same checks and blocks on findings; see [code scanning](docs/security/code-scanning.md) for what each one checks and how to handle a false positive:
+Security scanners (workflows, secrets in the history, shell scripts, Nulavio's own rules; pinned release binaries, nothing installed system-wide, Linux x86_64). A local run without arguments checks the history reachable from `HEAD` and the staged changes for secrets. CI and an explicit `scripts/security/scan.sh gitleaks` check every ref in the clone. CI blocks on findings. See [code scanning](docs/security/code-scanning.md) for what each one checks and how to handle a false positive:
 
 ```sh
 scripts/security/scan.sh

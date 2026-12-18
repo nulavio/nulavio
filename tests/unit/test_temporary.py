@@ -259,7 +259,9 @@ class TempHome(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.home = Path(self._tmp.name) / "home"
-        self._env = mock.patch.dict(os.environ, {"NULAVIO_HOME": str(self.home), "LANG": "pt_BR.UTF-8"})
+        # profile.ui_language() checks LC_ALL and LC_MESSAGES before LANG (#1582).
+        env = {"NULAVIO_HOME": str(self.home), "LANG": "pt_BR.UTF-8", "LC_ALL": "", "LC_MESSAGES": ""}
+        self._env = mock.patch.dict(os.environ, env)
         self._env.start()
         self.old_umask = os.umask(0o022)
         self.created: list[temporary.Temporary] = []

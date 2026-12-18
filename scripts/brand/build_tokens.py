@@ -137,9 +137,11 @@ def require_both_themes(data: dict) -> None:
     names = {}
     for path, token in tokens.items():
         try:
-            resolve(tokens, path)
+            value = resolve(tokens, path)
+            if token.get("$type") == "color":
+                rgba(value)
         except ValueError as error:
-            raise TokenError(str(error)) from error
+            raise TokenError(f"{path}: {error}") from error
         theme, semantic = themed_path(path)
         key = (theme or "shared", semantic)
         if key in names:
@@ -219,6 +221,12 @@ def validate_variants(data: dict) -> None:
                 other = "dark" if theme == "light" else "light"
                 if theme is None or ".".join(other if p == theme else p for p in path.split(".")) not in overrides:
                     raise TokenError(f"{label}: {path} is overridden for one theme only")
+            after = flatten(with_overrides(data, overrides))
+            for path in overrides:
+                try:
+                    rgba(resolve(after, path))
+                except ValueError as error:
+                    raise TokenError(f"{label}: {path}: {error}") from error
             try:
                 changed = changed_paths(data, overrides)
             except ValueError as error:
@@ -307,7 +315,6 @@ def build(data: dict) -> str:
     # Element-level selectors let a subtree force a theme (mockups, previews).
     lines.append('[data-theme="dark"] {\n  color-scheme: dark;\n' + "\n".join(themes["dark"]) + "\n}\n")
     lines.append('[data-theme="light"] {\n  color-scheme: light;\n' + "\n".join(themes["light"]) + "\n}\n")
-    validate_variants(data)
     variants = build_variants(data)
     if variants:
         lines.append("/* UX6 appearance variants: set by lib/appearance.js from the person's options. */\n" + variants)
@@ -627,8 +634,7 @@ def _status_colour(tokens: dict[str, dict], theme: str, name: str) -> str:
     """A status colour as the illustrations write it: #RRGGBB, in capitals. The value goes into an SVG
     file's style sheet, so only that spelling is taken. One that is not a colour would be dropped by the
     engine, and the shield would lose its outline or its mark while the generator succeeded. The rgba()
-    form that contrast.py reads is refused as well: its parser takes white space and digits that XML and
-    CSS do not, and a translucent colour would show a page that the contrast pairs do not describe."""
+    form is refused as well: a translucent colour would show a page that the contrast pairs do not describe."""
     path = f"color.{theme}.status.{name}"
     value = resolve(tokens, path)
     if not (isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value)):
