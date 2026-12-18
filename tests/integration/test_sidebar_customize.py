@@ -48,6 +48,8 @@ const e = new KeyboardEvent('', {{key, code, keyCode}});
 tip.keydown(e); tip.keyup(e);
 """
 
+SHELL = "ChromeUtils.importESModule('resource://builtin-addons/nulavio-shell/modules/NulavioWindow.sys.mjs').NulavioWindow"
+
 STATE = """
 return {
   open: SidebarController.isOpen,
@@ -128,6 +130,25 @@ class SidebarCustomizeTest(unittest.TestCase):
         self.assertTrue(
             harness.wait_until(lambda: (s := self.m.chrome(STATE))["settings"] and not s["open"], 8), self.m.chrome(STATE)
         )
+
+    def test_a_panel_open_before_the_shell_starts_and_a_shell_that_stops(self):
+        """Review of #1581: a panel shown before the Shell attaches closes too; a Shell that stops leaves it alone."""
+        self.addCleanup(self.m.chrome, f"{SHELL}.start();")
+        # Shown while the Shell is stopped (as a restored panel can be before the Shell attaches to its window).
+        self.m.chrome(f"{SHELL}.stop();")
+        self.show_customize()
+        self.m.chrome(f"{SHELL}.start();")
+        self.m.chrome(CLICK)
+        self.assertTrue(
+            harness.wait_until(lambda: (s := self.m.chrome(STATE))["settings"] and not s["open"], 8), self.m.chrome(STATE)
+        )
+        self.close_settings()
+        # The link handled, then the Shell stops before the panel closes: the stopped Shell does not close it.
+        self.show_customize()
+        self.m.chrome(CLICK + f"{SHELL}.stop();")
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome(STATE)["settings"], 8), self.m.chrome(STATE))
+        self.assertFalse(harness.wait_until(lambda: not self.m.chrome(STATE)["open"], 1.5), self.m.chrome(STATE))
+        self.assertEqual(self.m.chrome(STATE)["current"], "viewCustomizeSidebar")
 
 
 if __name__ == "__main__":

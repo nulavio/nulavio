@@ -886,6 +886,7 @@ class WindowUI {
     this.#noticeHold(win);
     this.#paint(win);
     this.#unifyStartPage(win);
+    this.#closeCustomizeOnSettings(win); // a Customize panel already open (restored, or shown before the Shell started)
   }
 
   #toolbarPointerReturn(win, toolbox) {
@@ -1343,7 +1344,7 @@ class WindowUI {
       goes with it. */
   #closeCustomizeOnSettings(win) {
     const sidebar = win.SidebarController;
-    const panel = sidebar?.currentID === "viewCustomizeSidebar" ? sidebar.browser?.contentDocument : null;
+    const panel = sidebar?.isOpen && sidebar.currentID === "viewCustomizeSidebar" ? sidebar.browser?.contentDocument : null;
     if (!panel || this.#customizePanels.has(panel)) {
       return;
     }
@@ -1353,11 +1354,13 @@ class WindowUI {
         return;
       }
       const link = event.composedPath().find(node => node.localName === "a" && node.parentNode?.id === "manage-settings");
-      if (!link || !this.#windows.has(win)) {
+      const state = this.#windows.get(win);
+      if (!link || !state) {
         return;
       }
       win.setTimeout(() => {
-        if (sidebar.isOpen && sidebar.currentID === "viewCustomizeSidebar" && sidebar.browser?.contentDocument === panel) {
+        // The Shell may have stopped, or started again, in between: only the attachment that saw the link acts.
+        if (this.#windows.get(win) === state && sidebar.isOpen && sidebar.currentID === "viewCustomizeSidebar" && sidebar.browser?.contentDocument === panel) {
           sidebar.hide();
         }
       }, 0);
