@@ -10,7 +10,7 @@ These scanners add to what already runs in the `checks` job: ruff with its `S` r
 |---|---|---|---|
 | `actionlint` | actionlint 1.7.12 (MIT) | The workflows: syntax, expressions, and ShellCheck on every `run:` block | none |
 | `zizmor` | zizmor 1.31.1 (MIT) | The workflows, for security problems: template injection, credentials left in the checkout, broad permissions, dangerous triggers. In CI also its online audits, with the job's read-only token: is each pinned SHA a commit of the action's own repository, and does a pinned action have a known advisory | none |
-| `gitleaks` | gitleaks 8.30.1 (MIT) | Every commit of every branch the clone has, with gitleaks' default rules and one Nulavio rule (private key, keystore, keyring or password database files, such as `.jks`, `.p12`, `.pem`, `.gpg` or `.kdbx`). This includes what a merge's resolution added (also in an octopus merge), a symlink replaced by a file, and binary files or files that `.gitattributes` marks as binary, which gitleaks' own `git log` leaves out. Inline `gitleaks:allow` comments are ignored: every exception is in the two files on the right | `.gitleaks.toml`, `.gitleaksignore` |
+| `gitleaks` | gitleaks 8.30.1 (MIT) | Every commit reachable from `HEAD` and the staged changes by default locally, every ref the clone has in CI or when named explicitly, with gitleaks' default rules and one Nulavio rule (private key, keystore, keyring or password database files, such as `.jks`, `.p12`, `.pem`, `.gpg` or `.kdbx`). This includes what a merge's resolution added (also in an octopus merge), a symlink replaced by a file, and binary files or files that `.gitattributes` marks as binary, which gitleaks' own `git log` leaves out. Inline `gitleaks:allow` comments are ignored: every exception is in the two files on the right | `.gitleaks.toml`, `.gitleaksignore` |
 | `shellcheck` | ShellCheck 0.11.0 (GPL-3.0, run as a separate program) | Every shell script in the repository, at every severity: files ending in `.sh` and files starting with a `sh`, `bash`, `dash` or `ksh` `#!` line (14 today) | directives in the scripts |
 | `opengrep` | Opengrep 1.32.0 (LGPL-2.1) | Nulavio's own rules (below) on the code, including `tests/` | `ci/sast/nulavio-rules.yml`, `.semgrepignore` |
 | `opengrep-rules` | Opengrep 1.32.0 | The same rules on their test cases: each must match its "ruleid" lines and no other line | `tests/fixtures/sast/` |
@@ -22,10 +22,12 @@ The job is blocking: a finding fails it. Each check is its own step and runs eve
 ## Run them locally
 
 ```sh
-scripts/security/scan.sh                      # every check
-scripts/security/scan.sh gitleaks shellcheck  # some of them
+scripts/security/scan.sh                      # local default: HEAD history and staged changes for secrets
+scripts/security/scan.sh gitleaks shellcheck  # every ref for secrets, plus ShellCheck
 scripts/security/scan.sh shell-files          # the files the shellcheck check reads
 ```
+
+With no arguments and neither `CI` nor `GITHUB_ACTIONS` set to a non-empty value, gitleaks reads the whole history of the current commit, including merged branches, then runs the same staged check as the hook below. This keeps unrelated branches and other worktrees’ checkpoints out of the local scan ([#597](https://github.com/nulavio/nulavio/issues/597)). To include all refs locally, run `scripts/security/scan.sh gitleaks staged`. CI names `gitleaks` explicitly and scans all refs. Both history scopes require a non-shallow clone.
 
 The tools are cached in `~/.cache/nulavio-security-tools` (or `$NULAVIO_SECURITY_TOOLS`). Without `GH_TOKEN` in the environment, zizmor runs its offline audits only. Run them before pushing a change to workflows, shell scripts, privileged JavaScript, the launcher or the Companion app. They take a few seconds.
 
