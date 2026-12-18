@@ -82,9 +82,17 @@ class _MediaLinks(HTMLParser):
             if not value or name not in ("src", "poster", "href", "srcset"):
                 continue
             for candidate in value.split(",") if name == "srcset" else [value]:
-                url = urllib.parse.urljoin(self.page, candidate.strip().split(" ")[0])
+                # A srcset candidate is its URL then a descriptor, after any HTML whitespace (a tab too).
+                words = candidate.split() if name == "srcset" else [candidate.strip()]
+                if not words or not words[0]:
+                    continue
+                url = urllib.parse.urljoin(self.page, words[0])
                 path = urllib.parse.urlsplit(url).path  # no query or fragment
-                if url.startswith(SITE) and Path(path).suffix in MEDIA_TYPES:
+                try:
+                    here = _origin(url) == _origin(SITE)  # https://NULAVIO.net:443/ is this origin too
+                except ValueError:  # a port that is not a number
+                    continue
+                if here and Path(path).suffix in MEDIA_TYPES:
                     self.paths.add(path[1:])
 
 
@@ -100,7 +108,8 @@ def media(dist: Path) -> list[str]:
 
 def _origin(url: str) -> tuple[str, str | None, int | None]:
     parts = urllib.parse.urlsplit(url)
-    return parts.scheme.lower(), parts.hostname, parts.port or (443 if parts.scheme.lower() == "https" else None)
+    default = 443 if parts.scheme.lower() == "https" else None
+    return parts.scheme.lower(), parts.hostname, default if parts.port is None else parts.port  # :0 is not :443
 
 
 class SameOrigin(urllib.request.HTTPRedirectHandler):
@@ -131,11 +140,16 @@ def fetch(url: str) -> tuple[int, dict[str, str], bytes]:
     if not url.startswith("https://"):
         raise ValueError(f"not an https URL: {url}")
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"})  # noqa: S310 - https only, checked above
+    # A media file is judged by its status and headers only: its body is not read, so a slow download cannot hold
+    # the check past its time (problems() starts no request after it; each read waits TIMEOUT at most).
+    whole = Path(urllib.parse.urlsplit(url).path).suffix not in MEDIA_TYPES
     try:
         with OPENER.open(request, timeout=TIMEOUT) as response:  # https only, checked above; SameOrigin on redirects
-            return response.status, {k.lower(): v for k, v in response.headers.items()}, response.read()
+            return response.status, {k.lower(): v for k, v in response.headers.items()}, response.read() if whole else b""
     except urllib.error.HTTPError as e:
-        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read() if whole else b""
+    except ValueError as e:  # urllib could not read a redirect's address
+        raise OSError(f"cannot follow the reply: {e}") from e
 
 
 def problems(

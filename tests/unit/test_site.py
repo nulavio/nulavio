@@ -3150,6 +3150,7 @@ class VerifyLiveTest(unittest.TestCase):
             ("https://cdn.example/link-routed-en-US.webm", "https://cdn.example"),
             ("http://nulavio.net/assets/clips/link-routed-en-US.webm", "http://nulavio.net"),
             ("https://nulavio.net:8443/assets/clips/link-routed-en-US.webm", "https://nulavio.net"),
+            ("https://nulavio.net:0/assets/clips/link-routed-en-US.webm", "https://nulavio.net"),  # :0 is not :443
             ("https://nulavio.net:x/a.webm", "an address that cannot be read"),
         ):
             fp = io.BytesIO(b"moved")
@@ -3168,8 +3169,19 @@ class VerifyLiveTest(unittest.TestCase):
             mock.patch.object(verify_live.OPENER, "open", return_value=reply) as opened,
             mock.patch.object(urllib.request, "urlopen", side_effect=AssertionError("not through OPENER")),
         ):
-            self.assertEqual(verify_live.fetch(url), (200, {"content-type": "video/webm"}, b"clip"))
-        self.assertEqual(opened.call_args.args[0].full_url, url)
+            # A media file is judged by its status and headers: its body is not read, so a slow one cannot hold
+            # the check past its time. A page's body is read and compared.
+            self.assertEqual(verify_live.fetch(url), (200, {"content-type": "video/webm"}, b""))
+            reply.read.assert_not_called()
+            self.assertEqual(verify_live.fetch("https://nulavio.net/en/"), (200, {"content-type": "video/webm"}, b"clip"))
+        self.assertEqual(opened.call_args_list[0].args[0].full_url, url)
+        # An address urllib cannot read in a redirect is that file's failure, not the end of the check.
+        with (
+            mock.patch.object(verify_live.OPENER, "open", side_effect=ValueError("Invalid IPv6 URL")),
+            self.assertRaises(OSError) as raised,
+        ):
+            verify_live.fetch(url)
+        self.assertIn("Invalid IPv6 URL", str(raised.exception))
 
     def test_media_by_address_or_relative_path_count_and_other_origins_do_not(self):
         # A page may name a file by its https://nulavio.net/ address or by a path relative to itself (#1580 review).
@@ -3178,10 +3190,17 @@ class VerifyLiveTest(unittest.TestCase):
             '<video poster="https://nulavio.net/assets/clips/absolute-poster.webp#t"></video>'
             '<img srcset="https://cdn.example/elsewhere.webp 1x, //cdn.example/protocol.webp 2x">'
             '<img src="http://nulavio.net/assets/shots/plain-http.webp">'
-            '<img src="here.webp">',
+            '<img src="here.webp">'
+            '<img srcset="tabbed.webp\t2x, ,  spaced.webp  1x">'
+            '<img src="https://NULAVIO.net:443/assets/shots/upper.webp">'
+            '<img src="https://nulavio.net:x/assets/shots/bad-port.webp">',
             encoding="utf-8",
         )
         found = verify_live.media(self.dist)
+        # HTML whitespace (a tab) separates a srcset URL from its descriptor; the origin is compared, not the text.
+        for path in ("en/tabbed.webp", "en/spaced.webp", "assets/shots/upper.webp"):
+            self.assertIn(path, found)
+        self.assertFalse([p for p in found if "bad-port" in p], found)
         self.assertIn("assets/shots/relative.webp", found)
         self.assertIn("assets/clips/absolute-poster.webp", found)
         self.assertIn("en/here.webp", found)
