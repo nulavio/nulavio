@@ -170,7 +170,7 @@ class WebrtcBaselineTest(unittest.TestCase):
         self.assertNotIn(answer, ("granted", "pending"), "the screen was shared, or the page was never answered")
 
     def test_04_with_the_default_prefs_nothing_is_shared_unasked(self):
-        # Headless there is nothing to offer: refused before any prompt. With a display: asked, then refused.
+        # Headless there is nothing to offer: refused before any prompt. When a prompt is shown: refused after it.
         shown, answer = self._ask_to_share_the_screen()
         self.assertEqual(answer, "NotAllowedError" if shown else "NotFoundError", f"prompt shown: {shown}")
 
