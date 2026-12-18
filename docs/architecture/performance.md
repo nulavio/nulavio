@@ -121,9 +121,30 @@ What the numbers say:
 - **The distance to Firefox is almost all still there:** the first start is 39 % slower (it was 46 % for 0.6 in this run), Speedometer 32 % lower (34 %), memory with 10 tabs 33 % higher (34 %). NFR-02 is still not met.
 - **So the missing C++ LTO was a small part of the difference.** The baseline's guess named two things Mozilla's builds have and Nulavio's did not; this one accounts for about two points of Speedometer's 34. What is left has not been diagnosed. Profile-guided optimisation is the other thing named; that it explains the rest is a guess until a build with it is measured.
 - **Nulavio's LTO is not Mozilla's.** Both are cross-language; Mozilla's Linux x86_64 release builds are full LTO with PGO, and Nulavio's is thin without PGO. The engine's configure chooses: `--enable-lto=cross` alone becomes full only in a PGO build in Mozilla's automation, where its comment says the pair is what pays on Speedometer (`build/moz.configure/lto-pgo.configure`). Full LTO without PGO was not tried here; it needs more memory at the link than thin.
-- **What ships, and the gap that is left.** Nulavio ships thin cross-language LTO without PGO, until [#612](https://github.com/nulavio/nulavio/issues/612) (After 1.0) is done. Mozilla's Linux release is full cross-language LTO with PGO. The gap, from the run above: Speedometer 32 % lower than Firefox 160.0 (13.1 against 19.1), first start 39 % slower (950 ms against 685 ms), memory with 10 tabs 33 % higher (593 MiB against 446 MiB). PGO was moved out of 1.0 by the maintainer on 2026-11-24: by the estimate he decided on, which the coordinating agent gave and nobody measured, it would about double the release build's time, against the internal 24-hour target for urgent security releases (the commitment is 72 hours, [update policy](update-policy.md#urgency)). With this build NFR-02 is not met; the 1.0 candidate is measured again by the [release criteria](../product/release-criteria.md). How much of the first start's gap is the Shell's own startup work is not measured yet ([#617](https://github.com/nulavio/nulavio/issues/617)).
+- **What ships, and the gap that is left.** Nulavio ships thin cross-language LTO without PGO, until [#612](https://github.com/nulavio/nulavio/issues/612) (After 1.0) is done. Mozilla's Linux release is full cross-language LTO with PGO. The gap, from the run above: Speedometer 32 % lower than Firefox 160.0 (13.1 against 19.1), first start 39 % slower (950 ms against 685 ms), memory with 10 tabs 33 % higher (593 MiB against 446 MiB). PGO was moved out of 1.0 by the maintainer on 2026-11-24: by the estimate he decided on, which the coordinating agent gave and nobody measured, it would about double the release build's time, against the internal 24-hour target for urgent security releases (the commitment is 72 hours, [update policy](update-policy.md#urgency)). With this build NFR-02 is not met; the 1.0 candidate is measured again by the [release criteria](../product/release-criteria.md). The [Shell startup measurement](#shell-startup-2026-12-18) below uses the same archive in an offline comparison.
 - **What it cost:** the build takes 20 min 26 s on the build machine where it took 17 min 49 s, with the same room in memory; and the engine's own networking check no longer runs in the build that ships, with Nulavio's reading and its attestation in its place ([build](build.md#the-networking-check-on-rust-code), [R79](../security/residual-risks.md)).
 - Not measured here: frame time, JetStream and MotionMark.
+
+## Shell startup, 2026-12-18
+
+On the first start, registering the Shell added an estimated **167 ms** of the **322 ms** gap to Firefox in this run ([#617](https://github.com/nulavio/nulavio/issues/617)). The second start's estimate was 51 ms, but its interval includes zero. The remaining gaps include the build, patches, preferences, policy and profile setup. This comparison cannot assign them to PGO or LTO.
+
+| Process to session restored | First start (ms) | Second start (ms) |
+|---|---:|---:|
+| Nulavio with Shell | 1,344 | 666.5 |
+| Same build without Shell registration | 1,177 | 615.5 |
+| Firefox 160.0 | 1,022 | 508.5 |
+| Total gap to Firefox | 322 (212.5 to 439.5) | 158 (105.5 to 207) |
+| Shell contribution | 167 (21.5 to 262.5) | 51 (−17.5 to 124) |
+| Gap left without the Shell | 155 (70.5 to 281.5) | 107 (67.5 to 157.5) |
+
+**Method.** Two disposable copies of the [rehearsal at 43a41674](https://github.com/nulavio/nulavio/actions/runs/44025025108) (160.0, BuildID 20261117053356) and the suite's pinned Mozilla Firefox 160.0, each checked against its archive digest. Both copies had `browser/omni.ja` repacked the same way. Of 5,708 entries, only `chrome/browser/content/browser/built_in_addons.json` differed in content. One copy omitted the registration of `shell@nulavio.net`. No product code or installed browser changed.
+
+Each block ran all three sides in turn, with a fresh profile per side and one restart on that profile. The six permutations of Shell, no Shell and Firefox ran twice in that order (lexicographic by indices 1, 2 and 3). One warm-up block was excluded. The startup portion of [the suite](../../scripts/perf/run.py) at 69e1161e supplied the sessions and `startup_ms`. Each start checked the active extensions and content sandbox level (6). The suite's process sandbox check passed on every second start.
+
+[Raw measurements](../research/evidence/perf-shell-startup-2026-12-18/measures.json) are in block order. The table gives medians of 12 runs per side and differences of medians. For each 95% interval, resample the 12 blocks together with replacement 2,000 times (Python `random.Random(0).choices(range(12), k=12)`), subtract the two medians each time and take indices 49 and 1,949 of the sorted differences, counting from zero.
+
+**Limits.** Headless on a Ryzen 7 5825U running Fedora 45 with other local tests running. All three sides had only loopback networking. The policy could not download uBlock Origin, which was inactive throughout. These measurements isolate the effect of registering the Shell under those conditions. They do not split the November figures, measure a cold start or describe the current release. NFR-02 remains unmet.
 
 ## A new profile's first minute, 2026-11-17
 
