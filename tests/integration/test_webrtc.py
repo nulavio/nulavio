@@ -10,7 +10,8 @@ the test pins that it keeps calls working, and reports which candidate types wer
 Headless, the engine has no window or screen to offer, and since Firefox 162.0.1 a page is offered
 tabs only with `media.getusermedia.browser.enabled` (off by default): with nothing to offer, the
 request is refused without a prompt. The prompt test turns tabs on for itself, so the prompt has
-something to list; with the default prefs, nothing is shared either way (#1521).
+something to list; with the default prefs, a request with nothing to offer is refused before any prompt,
+and one that is asked is refused by the person (#1521).
 """
 
 from __future__ import annotations
@@ -139,17 +140,22 @@ class WebrtcBaselineTest(unittest.TestCase):
         self.m.navigate(self.server.url("/webrtc"))
         self.m.send("WebDriver:ElementClick", {"id": self.m.find_element("#share")})  # a real click: user activation
         shown = harness.wait_until(lambda: self.m.chrome(PROMPT)["shown"], 10)
-        if shown:
-            # "Não permitir": the prompt's first secondary action, as a person's click on it.
-            self.m.chrome(
-                "const n = PopupNotifications.getNotification('webRTC-shareDevices', gBrowser.selectedBrowser);"
-                "n.secondaryActions[0].callback({});"
+        try:
+            if shown:
+                # "Não permitir": the prompt's first secondary action, as a person's click on it.
+                self.m.chrome(
+                    "const n = PopupNotifications.getNotification('webRTC-shareDevices', gBrowser.selectedBrowser);"
+                    "n.secondaryActions[0].callback({});"
+                )
+            answer = self.m.execute_async(
+                "const done = arguments[arguments.length - 1];"
+                "Promise.race([window.shared, new Promise(r => setTimeout(() => r('pending'), 10000))])"
+                ".then(done, e => done(String(e)));"
             )
-        answer = self.m.execute_async(
-            "const done = arguments[arguments.length - 1];"
-            "Promise.race([window.shared, new Promise(r => setTimeout(() => r('pending'), 10000))])"
-            ".then(done, e => done(String(e)));"
-        )
+        finally:
+            # The refusal blocks the screen for this tab for a while (a temporary permission): later asks would be
+            # refused without a prompt. Cleared as Mozilla's own test does, so each test starts from nothing.
+            self.m.chrome("SitePermissions.removeFromPrincipal(null, 'screen', gBrowser.selectedBrowser);")
         print(f"screen: shown={shown} {answer}", file=sys.stderr)
         return bool(shown), answer
 
@@ -164,8 +170,9 @@ class WebrtcBaselineTest(unittest.TestCase):
         self.assertNotIn(answer, ("granted", "pending"), "the screen was shared, or the page was never answered")
 
     def test_04_with_the_default_prefs_nothing_is_shared_unasked(self):
+        # Headless there is nothing to offer: refused before any prompt. With a display: asked, then refused.
         shown, answer = self._ask_to_share_the_screen()
-        self.assertNotIn(answer, ("granted", "pending"), f"prompt shown: {shown}; the screen was shared, or never answered")
+        self.assertEqual(answer, "NotAllowedError" if shown else "NotFoundError", f"prompt shown: {shown}")
 
 
 if __name__ == "__main__":
