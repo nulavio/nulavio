@@ -5,8 +5,11 @@
 
 The pages in CHECKED must come back byte for byte as built (so the deploy is live
 and nothing on the way, such as email obfuscation, rewrote them), and the home page
-must carry every header of the build's _headers. Retries until --wait seconds
-have passed, because a new deployment can take a moment to reach every edge.
+must carry every header of the build's _headers. Every recording and picture the
+built pages reference (MEDIA_TYPES: the clips, their captions and stills, the
+captures) must come back with HTTP 200, its own Content-Type and
+X-Content-Type-Options: nosniff. Retries until --wait seconds have passed,
+because a new deployment can take a moment to reach every edge.
 Exit status 0 when everything matches, 1 otherwise. Standard library only.
 """
 
@@ -19,6 +22,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from html.parser import HTMLParser
 from pathlib import Path
 
 # URL path -> file in the build.
@@ -31,6 +35,9 @@ CHECKED = {
     "rpm/nulavio.repo": "rpm/nulavio.repo",
     "apt/nulavio.sources": "apt/nulavio.sources",
 }
+# Extension -> the media type the host must send for it (docs/design/site-redesign.md, "Hosting and the policy"): a browser
+# told nosniff plays or shows a file only under its own type.
+MEDIA_TYPES = {".webm": "video/webm", ".mp4": "video/mp4", ".vtt": "text/vtt", ".webp": "image/webp"}
 USER_AGENT = "nulavio-site-verify (+https://nulavio.net/)"
 
 Fetch = Callable[[str], tuple[int, dict[str, str], bytes]]
@@ -51,6 +58,29 @@ def expected_headers(dist: Path) -> dict[str, str]:
     if not headers:
         raise SystemExit("verify_live: no headers for /* in _headers")
     return headers
+
+
+class _MediaLinks(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.paths: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        for name, value in attrs:
+            if not value or name not in ("src", "poster", "href", "srcset"):
+                continue
+            for candidate in value.split(",") if name == "srcset" else [value]:
+                path = candidate.strip().split(" ")[0].split("#")[0].split("?")[0]
+                if path.startswith("/") and not path.startswith("//") and Path(path).suffix in MEDIA_TYPES:
+                    self.paths.add(path[1:])
+
+
+def media(dist: Path) -> list[str]:
+    """URL paths (no leading slash) of the files in MEDIA_TYPES that the built pages reference on this origin."""
+    links = _MediaLinks()
+    for page in sorted(dist.rglob("*.html")):
+        links.feed(page.read_text(encoding="utf-8"))
+    return sorted(links.paths)
 
 
 def fetch(url: str) -> tuple[int, dict[str, str], bytes]:
@@ -85,6 +115,22 @@ def problems(dist: Path, base: str, get: Fetch) -> list[str]:
             for header, value in want_headers.items():
                 if headers.get(header) != value:
                     found.append(f"{url}: {header} is {headers.get(header)!r}, _headers says {value!r}")
+    for path in media(dist):
+        url = base + path
+        try:
+            status, headers, _ = get(url)
+        except OSError as e:
+            found.append(f"{url}: {e}")
+            continue
+        if status != 200:
+            found.append(f"{url}: HTTP {status}")
+            continue
+        want = MEDIA_TYPES[Path(path).suffix]
+        got = headers.get("content-type")
+        if (got or "").partition(";")[0].strip().lower() != want:
+            found.append(f"{url}: content-type is {got!r}, {want!r} expected")
+        if headers.get("x-content-type-options") != "nosniff":
+            found.append(f"{url}: x-content-type-options is {headers.get('x-content-type-options')!r}, 'nosniff' expected")
     return found
 
 
@@ -101,7 +147,8 @@ def main() -> int:
     while True:
         found = problems(args.dist, base, fetch)
         if not found:
-            print(f"{base} serves this build: {', '.join(base + p for p in CHECKED)} and the _headers headers")
+            pages = ", ".join(base + p for p in CHECKED)
+            print(f"{base} serves this build: {pages}, the _headers headers and {len(media(args.dist))} media files")
             return 0
         if time.monotonic() >= deadline:
             print("\n".join(f"verify_live: {p}" for p in found), file=sys.stderr)

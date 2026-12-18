@@ -3000,6 +3000,10 @@ class VerifyLiveTest(unittest.TestCase):
         self.served = {
             "https://nulavio.net/" + path: (dist_file, dict(self.headers)) for path, dist_file in verify_live.CHECKED.items()
         }
+        # The recordings and pictures the pages reference, with the type Cloudflare Pages sends for each.
+        types = {".webm": "video/webm", ".mp4": "video/mp4", ".vtt": "text/vtt; charset=utf-8", ".webp": "image/webp"}
+        for path in verify_live.media(self.dist):
+            self.served["https://nulavio.net/" + path] = (path, {**self.headers, "content-type": types[Path(path).suffix]})
 
     def fetch(self, url):
         name, headers = self.served[url]
@@ -3033,6 +3037,60 @@ class VerifyLiveTest(unittest.TestCase):
 
         found = verify_live.problems(self.dist, "https://nulavio.net/", missing)
         self.assertEqual(found, ["https://nulavio.net/.well-known/security.txt: HTTP 404"])
+
+    def test_media_are_every_recording_and_picture_the_pages_reference(self):
+        found = verify_live.media(self.dist)
+        self.assertEqual(found, sorted(set(found)))
+        self.assertEqual({Path(path).suffix for path in found}, {".webm", ".mp4", ".vtt", ".webp"})
+        # Every clip the engineering pages play, with its captions, poster and still, in both languages.
+        recordings = json.loads((CLIPS / "manifest.json").read_text(encoding="utf-8"))["recordings"]
+        self.assertEqual(len(recordings), 6)
+        for recording in recordings:
+            for suffix in (".webm", ".mp4", ".vtt", "-poster.webp", "-still.webp"):
+                self.assertIn(f"assets/clips/{recording}{suffix}", found)
+        self.assertIn("assets/shots/window-corner-pt-BR-light.webp", found)  # a srcset candidate
+        for path in found:
+            self.assertTrue((self.dist / path).is_file(), path)
+
+    def test_media_with_the_wrong_type_or_no_nosniff_fail(self):
+        clip, vtt, still = (
+            "assets/clips/link-routed-en-US.webm",
+            "assets/clips/link-routed-pt-BR.vtt",
+            "assets/shots/window-corner-pt-BR-light.webp",
+        )
+
+        def sniffable(url):
+            status, headers, body = self.fetch(url)
+            if url.endswith(clip):
+                headers = {**headers, "content-type": "application/octet-stream"}
+            if url.endswith(vtt):
+                headers = {**headers, "content-type": "text/plain; charset=utf-8"}
+            if url.endswith(still):
+                headers = {k: v for k, v in headers.items() if k != "x-content-type-options"}
+            return status, headers, body
+
+        found = verify_live.problems(self.dist, "https://nulavio.net/", sniffable)
+        self.assertEqual(
+            found,
+            [
+                f"https://nulavio.net/{clip}: content-type is 'application/octet-stream', 'video/webm' expected",
+                f"https://nulavio.net/{vtt}: content-type is 'text/plain; charset=utf-8', 'text/vtt' expected",
+                f"https://nulavio.net/{still}: x-content-type-options is None, 'nosniff' expected",
+            ],
+        )
+
+    def test_media_missing_or_unreachable_fail(self):
+        clip, still = "assets/clips/profile-opens-pt-BR.mp4", "assets/clips/profile-opens-en-US-still.webp"
+
+        def broken(url):
+            if url.endswith(still):
+                raise OSError("connection reset")
+            status, headers, body = self.fetch(url)
+            # An error page: only its status is reported, not its type.
+            return (404, {"content-type": "text/html"}, b"") if url.endswith(clip) else (status, headers, body)
+
+        found = verify_live.problems(self.dist, "https://nulavio.net/", broken)
+        self.assertEqual(found, [f"https://nulavio.net/{still}: connection reset", f"https://nulavio.net/{clip}: HTTP 404"])
 
 
 def throwaway_key(home: Path) -> tuple[str, str]:
