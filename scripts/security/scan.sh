@@ -131,6 +131,16 @@ check_gitleaks() {
         echo "gitleaks: this clone is shallow; the check needs every commit (actions/checkout: fetch-depth: 0)" >&2
         return 1
     fi
+    # Before the first commit the branch named by HEAD does not exist. Only a confirmed
+    # missing branch (exit 2) has no history to scan. The separate staged check still runs.
+    local branch ref_status=0
+    if [[ $history_scope == HEAD ]] && branch=$(git symbolic-ref -q HEAD) && [[ $branch == refs/heads/* ]]; then
+        git show-ref --exists "$branch" 2>/dev/null || ref_status=$?
+        if ((ref_status == 2)); then
+            echo "gitleaks: no commits on the current branch"
+            return 0
+        fi
+    fi
     # gitleaks' own `git log` shows no diff for a merge and leaves out type changes (a symlink
     # replaced by a file). --remerge-diff shows what a merge's resolution added; git skips it for
     # octopus merges, so the second pass reads those against their first parent. --text: binary

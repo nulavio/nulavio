@@ -27,7 +27,7 @@ scripts/security/scan.sh gitleaks shellcheck  # every ref for secrets, plus Shel
 scripts/security/scan.sh shell-files          # the files the shellcheck check reads
 ```
 
-With no arguments and neither `CI` nor `GITHUB_ACTIONS` set to a non-empty value, gitleaks reads the whole history of the current commit, including merged branches, then runs the same staged check as the hook below. This keeps unrelated branches and other worktrees’ checkpoints out of the local scan ([#597](https://github.com/nulavio/nulavio/issues/597)). To include all refs locally, run `scripts/security/scan.sh gitleaks staged`. CI names `gitleaks` explicitly and scans all refs. Both history scopes require a non-shallow clone.
+With no arguments and neither `CI` nor `GITHUB_ACTIONS` set to a non-empty value, gitleaks reads the whole history of the current commit, including merged branches, then runs the same staged check as the hook below. Before the first commit on a branch, only the staged check has changes to scan for secrets. This keeps unrelated branches and other worktrees’ checkpoints out of the local scan ([#597](https://github.com/nulavio/nulavio/issues/597)). To include all refs locally, run `scripts/security/scan.sh gitleaks staged`. CI names `gitleaks` explicitly and scans all refs. Both history scopes require a non-shallow clone.
 
 The tools are cached in `~/.cache/nulavio-security-tools` (or `$NULAVIO_SECURITY_TOOLS`). Without `GH_TOKEN` in the environment, zizmor runs its offline audits only. Run them before pushing a change to workflows, shell scripts, privileged JavaScript, the launcher or the Companion app. They take a few seconds.
 

@@ -323,7 +323,7 @@ class GitleaksHistoryTest(unittest.TestCase):
     def test_a_clean_history_passes(self):
         self.assertEqual(self.findings(), set())
 
-    def test_local_default_scans_head_history_and_index_and_ci_scans_every_ref(self):
+    def stub_other_scanners(self):
         # Run the default command offline with the real pinned gitleaks and stand-ins for the other tools.
         security = self.repo / "scripts/security"
         (security / "fetch_tools.sh").rename(security / "fetch-real.sh")
@@ -333,6 +333,16 @@ class GitleaksHistoryTest(unittest.TestCase):
         for tool in TOOLS - {"gitleaks"}:
             (Path(self.env["NULAVIO_SECURITY_TOOLS"]) / tool).symlink_to(shutil.which("true"))
 
+    def test_local_default_before_the_first_commit_still_checks_the_index(self):
+        self.git("update-ref", "-d", "refs/heads/main")  # leave the index populated with the initial files
+        self.stub_other_scanners()
+        self.assertEqual(self.findings(None), set())
+        (self.repo / "staged.txt").write_text(f'token = "{fake_token()}"\n')
+        self.git("add", "staged.txt")
+        self.assertEqual(self.findings(None), {("github-pat", "staged.txt", "")})
+
+    def test_local_default_scans_head_history_and_index_and_ci_scans_every_ref(self):
+        self.stub_other_scanners()
         self.git("switch", "-q", "-c", "unrelated")
         (self.repo / "other.txt").write_text(f'token = "{fake_token()}"\n')
         other = self.commit("another worktree")
