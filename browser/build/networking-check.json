@@ -1,11 +1,11 @@
 {
   "comment": "The Firefox release whose Rust code passed the engine's networking check (check_networking: the Rust library imports no recv, send, gethostby*, getserv* or getproto* function). Written by scripts/build/networking_check.py from a reading of libgkrust.a in a build with the mozconfig.no-lto variant; scripts/release/rehearse_release.sh --precheck runs it. A unit test requires this record to name the release engine.json pins, and release_manifest.py refuses to publish any other. It is a statement by whoever ran the script, reviewed in the pull request that lands it: CI checks that it names the pinned release, not that the build happened. Only the maintainer may pin a release without the check: \"result\": \"accepted\" with \"accepted_in\" naming the issue or pull request where he said so, and \"built_with\" as `networking_check.py <version> --inputs` prints it.",
-  "firefox": "162.0",
-  "source_sha256": "a153aa09209517df35a7adf2c74a2b91d10f0a7f39603387e6cd926c3074d635",
+  "firefox": "162.0.1",
+  "source_sha256": "7fd0dd43adb05edd1bb2b323d5779739fda959b65031ce55d5ddb388a108c76f",
   "result": "passed",
-  "checked": "2026-12-16",
-  "how": "scripts/build/networking_check.py read libgkrust.a of a build with Rust's own link-time optimisation and no cross-language LTO or sanitiser: 277270 symbols, 7008 undefined names; by the engine's rule it imports none of the engine's 21 networking functions.",
-  "library_sha256": "c12e863cc3783d63c53ed4ce4102940e4d9a96d62a64949b3a4eb91d5ce18cac",
+  "checked": "2026-12-17",
+  "how": "scripts/build/networking_check.py read libgkrust.a of a build with Rust's own link-time optimisation and no cross-language LTO or sanitiser: 277400 symbols, 7009 undefined names; by the engine's rule it imports none of the engine's 21 networking functions.",
+  "library_sha256": "c915dc159abf71c39182efde670f0de20cbc01c80e27d02e9f3fd6408b83140f",
   "built_with": {
     "mozconfig_sha256": "2e45964e937939f184ab80d921ffd36b857432838fb2b8e667999d5bc0287fdb",
     "variant_sha256": "913ccfc5fe248ffbaa52157c6c41f4d4aa56e32b22a4d2a4390c76d225762390",
