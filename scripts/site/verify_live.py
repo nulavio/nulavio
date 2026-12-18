@@ -7,9 +7,11 @@ The pages in CHECKED must come back byte for byte as built (so the deploy is liv
 and nothing on the way, such as email obfuscation, rewrote them), and the home page
 must carry every header of the build's _headers. Every recording and picture the
 built pages reference (MEDIA_TYPES: the clips, their captions and stills, the
-captures) must come back with HTTP 200, its own Content-Type and
-X-Content-Type-Options: nosniff. Retries until --wait seconds have passed,
-because a new deployment can take a moment to reach every edge.
+captures, referenced by path, by a path relative to the page or by an https://nulavio.net/ address) must come
+back with HTTP 200, its own Content-Type and X-Content-Type-Options: nosniff. A redirect is followed only on the
+verified origin: the site's policy would block a file served from another. Retries until --wait seconds have passed,
+because a new deployment can take a moment to reach every edge; the last try gets PASS_BUDGET seconds more at most,
+and what it could not fetch by then is reported as not checked.
 Exit status 0 when everything matches, 1 otherwise. Standard library only.
 """
 
@@ -17,9 +19,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from html.parser import HTMLParser
@@ -39,6 +43,13 @@ CHECKED = {
 # told nosniff plays or shows a file only under its own type.
 MEDIA_TYPES = {".webm": "video/webm", ".mp4": "video/mp4", ".vtt": "text/vtt", ".webp": "image/webp"}
 USER_AGENT = "nulavio-site-verify (+https://nulavio.net/)"
+SITE = "https://nulavio.net/"  # where the built pages are served: the origin of their absolute and relative references
+# Seconds the last try may run past --wait (the default 300): site.yml's job has 15 minutes for the build, its unit
+# tests, the deploy and this check, and one try reads 6 pages and every media file one after another.
+PASS_BUDGET = 240
+TIMEOUT = 30  # seconds for each socket wait of a request
+# A request that fails: network errors, and http.client's own (a reply cut short, IncompleteRead), which are not OSErrors.
+UNAVAILABLE = (OSError, http.client.HTTPException)
 
 Fetch = Callable[[str], tuple[int, dict[str, str], bytes]]
 
@@ -61,8 +72,9 @@ def expected_headers(dist: Path) -> dict[str, str]:
 
 
 class _MediaLinks(HTMLParser):
-    def __init__(self) -> None:
+    def __init__(self, page: str) -> None:
         super().__init__()
+        self.page = page  # the page's own URL, which its relative references resolve against
         self.paths: set[str] = set()
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -70,17 +82,49 @@ class _MediaLinks(HTMLParser):
             if not value or name not in ("src", "poster", "href", "srcset"):
                 continue
             for candidate in value.split(",") if name == "srcset" else [value]:
-                path = candidate.strip().split(" ")[0].split("#")[0].split("?")[0]
-                if path.startswith("/") and not path.startswith("//") and Path(path).suffix in MEDIA_TYPES:
+                url = urllib.parse.urljoin(self.page, candidate.strip().split(" ")[0])
+                path = urllib.parse.urlsplit(url).path  # no query or fragment
+                if url.startswith(SITE) and Path(path).suffix in MEDIA_TYPES:
                     self.paths.add(path[1:])
 
 
 def media(dist: Path) -> list[str]:
     """URL paths (no leading slash) of the files in MEDIA_TYPES that the built pages reference on this origin."""
-    links = _MediaLinks()
+    paths: set[str] = set()
     for page in sorted(dist.rglob("*.html")):
+        links = _MediaLinks(SITE + page.relative_to(dist).as_posix())
         links.feed(page.read_text(encoding="utf-8"))
-    return sorted(links.paths)
+        paths |= links.paths
+    return sorted(paths)
+
+
+def _origin(url: str) -> tuple[str, str | None, int | None]:
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme.lower(), parts.hostname, parts.port or (443 if parts.scheme.lower() == "https" else None)
+
+
+class SameOrigin(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only on the requested origin (scheme, host and port): urllib's own handler follows one to
+    any host, and a file served from there would pass here while the site's policy blocks it in the browser."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            same = _origin(newurl) == _origin(req.full_url)
+        except ValueError:  # a port that is not a number, say
+            same = False
+        if not same:
+            if fp is not None:
+                fp.close()
+            try:
+                scheme, host, _ = _origin(newurl)
+                target = f"{scheme}://{host}"
+            except ValueError:
+                target = "an address that cannot be read"
+            raise OSError(f"HTTP {code} redirects to {target}, another origin")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+OPENER = urllib.request.build_opener(SameOrigin)
 
 
 def fetch(url: str) -> tuple[int, dict[str, str], bytes]:
@@ -88,23 +132,35 @@ def fetch(url: str) -> tuple[int, dict[str, str], bytes]:
         raise ValueError(f"not an https URL: {url}")
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"})  # noqa: S310 - https only, checked above
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 - https only, checked above
+        with OPENER.open(request, timeout=TIMEOUT) as response:  # https only, checked above; SameOrigin on redirects
             return response.status, {k.lower(): v for k, v in response.headers.items()}, response.read()
     except urllib.error.HTTPError as e:
         return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
 
 
-def problems(dist: Path, base: str, get: Fetch) -> list[str]:
-    """What the live site does differently from the build; empty when it serves the build."""
+def problems(
+    dist: Path, base: str, get: Fetch, until: float | None = None, clock: Callable[[], float] = time.monotonic
+) -> list[str]:
+    """What the live site does differently from the build; empty when it serves the build. No request starts once
+    clock() reaches until: what is left is reported as not checked."""
     found = []
     want_headers = expected_headers(dist)
+
+    def fetched(url: str) -> tuple[int, dict[str, str], bytes] | None:
+        if until is not None and clock() >= until:
+            found.append(f"{url}: not checked, out of time")
+            return None
+        try:
+            return get(url)
+        except UNAVAILABLE as e:
+            found.append(f"{url}: {e}")
+            return None
+
     for path, name in CHECKED.items():
         url = base + path
-        try:
-            status, headers, body = get(url)
-        except OSError as e:
-            found.append(f"{url}: {e}")
+        if (reply := fetched(url)) is None:
             continue
+        status, headers, body = reply
         want = (dist / name).read_bytes()
         if status != 200:
             found.append(f"{url}: HTTP {status}")
@@ -117,11 +173,9 @@ def problems(dist: Path, base: str, get: Fetch) -> list[str]:
                     found.append(f"{url}: {header} is {headers.get(header)!r}, _headers says {value!r}")
     for path in media(dist):
         url = base + path
-        try:
-            status, headers, _ = get(url)
-        except OSError as e:
-            found.append(f"{url}: {e}")
+        if (reply := fetched(url)) is None:
             continue
+        status, headers, _ = reply
         if status != 200:
             found.append(f"{url}: HTTP {status}")
             continue
@@ -145,7 +199,7 @@ def main() -> int:
         parser.error("--base must be an https URL")
     deadline = time.monotonic() + args.wait
     while True:
-        found = problems(args.dist, base, fetch)
+        found = problems(args.dist, base, fetch, until=deadline + PASS_BUDGET)
         if not found:
             pages = ", ".join(base + p for p in CHECKED)
             print(f"{base} serves this build: {pages}, the _headers headers and {len(media(args.dist))} media files")
