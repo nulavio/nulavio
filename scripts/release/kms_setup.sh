@@ -14,8 +14,10 @@
 # --check only reads (#1575): run it before starting a release run. It exits 1,
 # naming each difference, when GitHub's OIDC provider is missing or does not
 # accept sts.amazonaws.com, when the role's trust policy or its permission is not
-# the reviewed file in ci/aws/, or when a key is missing, not enabled, not the
-# kind above, or has another key policy. Nothing is created or changed.
+# the reviewed file in ci/aws/ (or the role has any other policy), or when a key is missing, not enabled, not the
+# kind above, or has another key policy; and when the `release` environment's
+# variables (read with gh) do not name that key, that role and that region.
+# Nothing is created or changed.
 #
 # Reads before it writes: what exists is kept and checked, not replaced. The
 # policies are in ci/aws/ (reviewed in git); the key policy lets only that role
@@ -39,6 +41,7 @@ policies=$repo_root/ci/aws
 role=nulavio-release-signing
 alias=alias/nulavio-release
 companion_alias=alias/nulavio-companion
+repo=nulavio/nulavio
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -84,13 +87,42 @@ if [[ $mode == check ]]; then
             problem "key $name's key policy is not ci/aws/release-key-policy.json (or cannot be read)"
         fi
     done
-    if [[ -n ${key_arn:-} && -n ${companion_arn:-} ]]; then
+    # sign-with-release-key is the role's only permission: another inline or attached policy would widen it.
+    if aws iam list-role-policies --role-name "$role" --query PolicyNames --output text >"$work/inline" 2>/dev/null &&
+        aws iam list-attached-role-policies --role-name "$role" --query 'AttachedPolicies[].PolicyArn' --output text \
+            >"$work/attached" 2>/dev/null; then
+        # None at all is named below, where sign-with-release-key is read.
+        [[ $(<"$work/inline") == @(|sign-with-release-key) ]] ||
+            problem "role $role's inline policies are '$(tr '\t' ' ' <"$work/inline")', not only sign-with-release-key"
+        [[ -z $(<"$work/attached") ]] ||
+            problem "role $role has attached policies: $(tr '\t' ' ' <"$work/attached")"
+    else
+        problem "role $role's policies cannot be listed"
+    fi
+    # Read whether or not both keys were found, so a missing permission is named in the same run.
+    if ! aws iam get-role-policy --role-name "$role" --policy-name sign-with-release-key --query PolicyDocument \
+        --output json >"$work/role-policy-live.json" 2>"$work/err"; then
+        problem "role $role's permission sign-with-release-key is missing (or cannot be read): $(head -c 300 "$work/err")"
+    elif [[ -z ${key_arn:-} || -z ${companion_arn:-} ]]; then
+        problem "role $role's permission sign-with-release-key was not compared: a key above is missing"
+    else
         render release-signing-role-policy.json
-        if ! { aws iam get-role-policy --role-name "$role" --policy-name sign-with-release-key --query PolicyDocument \
-            --output json >"$work/role-policy-live.json" 2>/dev/null &&
-            same_json "$work/role-policy-live.json" "$work/release-signing-role-policy.json"; }; then
-            problem "role $role's permission sign-with-release-key is not ci/aws/release-signing-role-policy.json (or cannot be read)"
-        fi
+        same_json "$work/role-policy-live.json" "$work/release-signing-role-policy.json" ||
+            problem "role $role's permission sign-with-release-key is not ci/aws/release-signing-role-policy.json"
+    fi
+    # The release workflow takes the key, the role and the region from the `release` environment's variables, not
+    # from the alias: a key made again (a new ARN) behind the same alias must be in them too.
+    if gh variable list --env release -R "$repo" --json name,value >"$work/variables.json" 2>"$work/err"; then
+        for pair in "NULAVIO_KMS_KEY_ARN=${key_arn:-}" "NULAVIO_SIGNING_ROLE_ARN=arn:aws:iam::$account:role/$role" \
+            "NULAVIO_AWS_REGION=$AWS_REGION"; do
+            [[ -n ${pair#*=} ]] || continue  # the key is missing: named above
+            value=$(python3 -I -c 'import json, sys
+print({v["name"]: v["value"] for v in json.load(open(sys.argv[1]))}.get(sys.argv[2], ""))' "$work/variables.json" "${pair%%=*}")
+            [[ -n $value && $value == "${pair#*=}" ]] ||
+                problem "the release environment's ${pair%%=*} is '${value}', not '${pair#*=}'"
+        done
+    else
+        problem "the release environment's variables of $repo cannot be read with gh: $(head -c 300 "$work/err")"
     fi
     if ((problems)); then
         echo "kms_setup --check: $problems problem(s); a release run's sign job would fail or sign with what was not reviewed" >&2
