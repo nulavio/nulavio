@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import http.client
 import itertools
 import html as html_module
 import inspect
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
 from unittest import mock
@@ -3000,6 +3002,10 @@ class VerifyLiveTest(unittest.TestCase):
         self.served = {
             "https://nulavio.net/" + path: (dist_file, dict(self.headers)) for path, dist_file in verify_live.CHECKED.items()
         }
+        # The recordings and pictures the pages reference, with the type Cloudflare Pages sends for each.
+        types = {".webm": "video/webm", ".mp4": "video/mp4", ".vtt": "text/vtt; charset=utf-8", ".webp": "image/webp"}
+        for path in verify_live.media(self.dist):
+            self.served["https://nulavio.net/" + path] = (path, {**self.headers, "content-type": types[Path(path).suffix]})
 
     def fetch(self, url):
         name, headers = self.served[url]
@@ -3033,6 +3039,172 @@ class VerifyLiveTest(unittest.TestCase):
 
         found = verify_live.problems(self.dist, "https://nulavio.net/", missing)
         self.assertEqual(found, ["https://nulavio.net/.well-known/security.txt: HTTP 404"])
+
+    def test_media_are_every_recording_and_picture_the_pages_reference(self):
+        found = verify_live.media(self.dist)
+        self.assertEqual(found, sorted(set(found)))
+        self.assertEqual({Path(path).suffix for path in found}, {".webm", ".mp4", ".vtt", ".webp"})
+        # Every clip the engineering pages play, with its captions, poster and still, in both languages.
+        recordings = json.loads((CLIPS / "manifest.json").read_text(encoding="utf-8"))["recordings"]
+        self.assertEqual(len(recordings), 6)
+        for recording in recordings:
+            for suffix in (".webm", ".mp4", ".vtt", "-poster.webp", "-still.webp"):
+                self.assertIn(f"assets/clips/{recording}{suffix}", found)
+        self.assertIn("assets/shots/window-corner-pt-BR-light.webp", found)  # a srcset candidate
+        for path in found:
+            self.assertTrue((self.dist / path).is_file(), path)
+
+    def test_media_with_the_wrong_type_or_no_nosniff_fail(self):
+        clip, vtt, still = (
+            "assets/clips/link-routed-en-US.webm",
+            "assets/clips/link-routed-pt-BR.vtt",
+            "assets/shots/window-corner-pt-BR-light.webp",
+        )
+
+        def sniffable(url):
+            status, headers, body = self.fetch(url)
+            if url.endswith(clip):
+                headers = {**headers, "content-type": "application/octet-stream"}
+            if url.endswith(vtt):
+                headers = {**headers, "content-type": "text/plain; charset=utf-8"}
+            if url.endswith(still):
+                headers = {k: v for k, v in headers.items() if k != "x-content-type-options"}
+            return status, headers, body
+
+        found = verify_live.problems(self.dist, "https://nulavio.net/", sniffable)
+        self.assertEqual(
+            found,
+            [
+                f"https://nulavio.net/{clip}: content-type is 'application/octet-stream', 'video/webm' expected",
+                f"https://nulavio.net/{vtt}: content-type is 'text/plain; charset=utf-8', 'text/vtt' expected",
+                f"https://nulavio.net/{still}: x-content-type-options is None, 'nosniff' expected",
+            ],
+        )
+
+    def test_media_missing_or_unreachable_fail(self):
+        clip, still = "assets/clips/profile-opens-pt-BR.mp4", "assets/clips/profile-opens-en-US-still.webp"
+
+        def broken(url):
+            if url.endswith(still):
+                raise OSError("connection reset")
+            status, headers, body = self.fetch(url)
+            # An error page: only its status is reported, not its type.
+            return (404, {"content-type": "text/html"}, b"") if url.endswith(clip) else (status, headers, body)
+
+        found = verify_live.problems(self.dist, "https://nulavio.net/", broken)
+        self.assertEqual(found, [f"https://nulavio.net/{still}: connection reset", f"https://nulavio.net/{clip}: HTTP 404"])
+
+    def test_a_reply_cut_short_is_reported_and_the_check_goes_on(self):
+        # http.client.IncompleteRead is an HTTPException, not an OSError: it must not stop the check (#1580 review).
+        clip = "assets/clips/profile-opens-pt-BR.mp4"
+
+        def truncated(url):
+            if url.endswith("/en/") or url.endswith(clip):
+                raise http.client.IncompleteRead(b"abc", 7)
+            return self.fetch(url)
+
+        found = verify_live.problems(self.dist, "https://nulavio.net/", truncated)
+        self.assertEqual(
+            found,
+            [
+                "https://nulavio.net/en/: IncompleteRead(3 bytes read, 7 more expected)",
+                f"https://nulavio.net/{clip}: IncompleteRead(3 bytes read, 7 more expected)",
+            ],
+        )
+
+    def test_what_the_time_left_no_room_for_is_reported_not_checked(self):
+        # One tick per request: the first three are made, nothing starts at or after until (#1580 review).
+        ticks = itertools.count()
+        asked = []
+
+        def counted(url):
+            asked.append(url)
+            return self.fetch(url)
+
+        found = verify_live.problems(self.dist, "https://nulavio.net/", counted, until=3, clock=lambda: next(ticks))
+        urls = ["https://nulavio.net/" + p for p in [*verify_live.CHECKED, *verify_live.media(self.dist)]]
+        self.assertEqual(asked, urls[:3])
+        self.assertEqual(found, [f"{url}: not checked, out of time" for url in urls[3:]])
+        # main() gives each try that limit: --wait from its start, plus PASS_BUDGET.
+        argv = ["verify_live.py", str(self.dist), "--wait", "300"]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(verify_live.time, "monotonic", return_value=1000.0),
+            mock.patch.object(verify_live, "problems", return_value=[]) as checked,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(verify_live.main(), 0)
+        self.assertEqual(checked.call_args.kwargs["until"], 1000.0 + 300 + verify_live.PASS_BUDGET)
+        # No request starts after --wait (300) plus PASS_BUDGET, and the one under way waits TIMEOUT per socket read:
+        # about five of the job's 15 minutes stay for the build, its unit tests and the deploy.
+        site = (ROOT / ".github" / "workflows" / "site.yml").read_text(encoding="utf-8")
+        self.assertIn("timeout-minutes: 15", site)
+        self.assertLessEqual(300 + verify_live.PASS_BUDGET + verify_live.TIMEOUT, (15 - 5) * 60)
+
+    def test_a_redirect_is_followed_only_on_the_same_origin(self):
+        # A file redirected elsewhere would pass while the site's policy blocks it in the browser (#1580 review).
+        handler = verify_live.SameOrigin()
+        self.assertTrue(any(isinstance(h, verify_live.SameOrigin) for h in verify_live.OPENER.handlers))
+        url = "https://nulavio.net/assets/clips/link-routed-en-US.webm"
+        for elsewhere, origin in (
+            ("https://cdn.example/link-routed-en-US.webm", "https://cdn.example"),
+            ("http://nulavio.net/assets/clips/link-routed-en-US.webm", "http://nulavio.net"),
+            ("https://nulavio.net:8443/assets/clips/link-routed-en-US.webm", "https://nulavio.net"),
+            ("https://nulavio.net:0/assets/clips/link-routed-en-US.webm", "https://nulavio.net"),  # :0 is not :443
+            ("https://nulavio.net:x/a.webm", "an address that cannot be read"),
+        ):
+            fp = io.BytesIO(b"moved")
+            with self.assertRaises(OSError) as raised:
+                handler.redirect_request(urllib.request.Request(url), fp, 302, "Found", {}, elsewhere)
+            self.assertEqual(str(raised.exception), f"HTTP 302 redirects to {origin}, another origin")
+            self.assertTrue(fp.closed)
+        same = "https://NULAVIO.net:443/assets/clips/v2/link-routed-en-US.webm"
+        new = handler.redirect_request(urllib.request.Request(url), io.BytesIO(), 301, "Moved", {}, same)
+        self.assertEqual(new.full_url, same)
+        # fetch() opens every request through that opener, not urllib's default one, which follows any redirect.
+        reply = mock.MagicMock(status=200, headers={"Content-Type": "video/webm"})
+        reply.__enter__.return_value = reply
+        reply.read.return_value = b"clip"
+        with (
+            mock.patch.object(verify_live.OPENER, "open", return_value=reply) as opened,
+            mock.patch.object(urllib.request, "urlopen", side_effect=AssertionError("not through OPENER")),
+        ):
+            # A media file is judged by its status and headers: its body is not read, so a slow one cannot hold
+            # the check past its time. A page's body is read and compared.
+            self.assertEqual(verify_live.fetch(url), (200, {"content-type": "video/webm"}, b""))
+            reply.read.assert_not_called()
+            self.assertEqual(verify_live.fetch("https://nulavio.net/en/"), (200, {"content-type": "video/webm"}, b"clip"))
+        self.assertEqual(opened.call_args_list[0].args[0].full_url, url)
+        # An address urllib cannot read in a redirect is that file's failure, not the end of the check.
+        with (
+            mock.patch.object(verify_live.OPENER, "open", side_effect=ValueError("Invalid IPv6 URL")),
+            self.assertRaises(OSError) as raised,
+        ):
+            verify_live.fetch(url)
+        self.assertIn("Invalid IPv6 URL", str(raised.exception))
+
+    def test_media_by_address_or_relative_path_count_and_other_origins_do_not(self):
+        # A page may name a file by its https://nulavio.net/ address or by a path relative to itself (#1580 review).
+        (self.dist / "en" / "extra.html").write_text(
+            '<img src="../assets/shots/relative.webp?v=2">'
+            '<video poster="https://nulavio.net/assets/clips/absolute-poster.webp#t"></video>'
+            '<img srcset="https://cdn.example/elsewhere.webp 1x, //cdn.example/protocol.webp 2x">'
+            '<img src="http://nulavio.net/assets/shots/plain-http.webp">'
+            '<img src="here.webp">'
+            '<img srcset="tabbed.webp\t2x, ,  spaced.webp  1x">'
+            '<img src="https://NULAVIO.net:443/assets/shots/upper.webp">'
+            '<img src="https://nulavio.net:x/assets/shots/bad-port.webp">',
+            encoding="utf-8",
+        )
+        found = verify_live.media(self.dist)
+        # HTML whitespace (a tab) separates a srcset URL from its descriptor; the origin is compared, not the text.
+        for path in ("en/tabbed.webp", "en/spaced.webp", "assets/shots/upper.webp"):
+            self.assertIn(path, found)
+        self.assertFalse([p for p in found if "bad-port" in p], found)
+        self.assertIn("assets/shots/relative.webp", found)
+        self.assertIn("assets/clips/absolute-poster.webp", found)
+        self.assertIn("en/here.webp", found)
+        self.assertFalse([p for p in found if "elsewhere" in p or "protocol" in p or "plain-http" in p], found)
 
 
 def throwaway_key(home: Path) -> tuple[str, str]:
