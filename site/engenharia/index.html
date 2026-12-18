@@ -404,8 +404,8 @@
 <div class="claim" id="s3-4">
 <div class="claim-text">
 <h3><span class="num">3.4</span> Extensões assinadas e o uBlock Origin</h3>
-<p>Extensões só carregam com a assinatura da Mozilla. O uBlock Origin é instalado por uma política do build: na primeira abertura, o navegador baixa do addons.mozilla.org a versão registrada pelo projeto (hoje a {{ubo}}) e confere a assinatura da Mozilla. Depois disso, ele se atualiza como qualquer extensão, e as listas de filtros dele também se atualizam pela rede. Ele funciona nas janelas privadas, e você pode desativá-lo ou desligá-lo só num site.</p>
-<p class="limit"><strong>Limite:</strong> Nesse caminho, o motor confere a assinatura, mas não o SHA-256 registrado no projeto. O SHA-256 é conferido quando o Nulavio instala uma extensão de senhas (seção 9).</p>
+<p>Extensões só carregam com a assinatura da Mozilla. O uBlock Origin é instalado por uma política do build: na primeira abertura, o navegador baixa do addons.mozilla.org a versão registrada pelo projeto (hoje a {{ubo}}) e confere a assinatura da Mozilla, além do SHA-256 e da versão registrados no projeto: um arquivo diferente não é instalado. Depois disso, ele se atualiza como qualquer extensão, e as listas de filtros dele também se atualizam pela rede. Ele funciona nas janelas privadas, e você pode desativá-lo ou desligá-lo só num site.</p>
+<p class="limit"><strong>Limite:</strong> O SHA-256 vale só para essa primeira instalação, a partir do Nulavio 162.0.1-0.1. Se o addons.mozilla.org deixar de servir o arquivo registrado, um perfil novo fica sem o uBlock Origin até uma atualização do Nulavio registrar outro; a nova aba avisa. As versões seguintes são conferidas pela assinatura da Mozilla, como as de qualquer extensão.</p>
 <p class="limit"><strong>Limite:</strong> Na primeira abertura de um perfil novo, o uBlock Origin leva alguns segundos para começar a filtrar: de 10 a 17 segundos nas medições de novembro de 2026, numa rede rápida, e cerca de 40 em três de dezoito. Numa rede lenta leva mais; se o download dele pelo addons.mozilla.org falhar, ele não filtra até ser instalado. Uma página aberta nesse intervalo, como um link de outro app que abre o navegador, pode pedir o que as listas dele bloqueariam. Depois disso, os pedidos que as listas dele bloqueiam pelo endereço foram bloqueados, também nas abas abertas antes; o que ele esconde dentro de uma página carregada antes não foi medido. A proteção contra rastreamento do motor vale desde o primeiro instante.</p>
 </div>
 <div class="receipt">
@@ -415,10 +415,13 @@
 <dd><code class="ref" translate="no">browser/build/mozconfig (MOZ_REQUIRE_SIGNING=1)</code></dd>
 <dd><code class="ref" translate="no">browser/distribution/extensions.lock.json</code></dd>
 <dd><code class="ref" translate="no">scripts/build/make_distribution.py (política normal_installed)</code></dd>
+<dd><code class="ref" translate="no">browser/patches/0017-policies-an-extensions-first-install-is-bound-to-a-hash-and-version.patch</code></dd>
 <dt>Teste</dt>
 <dd><code class="ref" translate="no">tests/integration/test_engine_slice.py › test_08_ublock_blocks_and_is_reversible</code></dd>
+<dd><code class="ref" translate="no">tests/integration/test_content_filter_pin.py</code></dd>
 <dt>Risco</dt>
 <dd><code class="ref" translate="no">docs/security/residual-risks.md › R6</code></dd>
+<dd><code class="ref" translate="no">docs/security/residual-risks.md › R96</code></dd>
 <dt>No navegador</dt>
 <dd><code class="ref" translate="no">about:policies</code></dd>
 <dd><code class="ref" translate="no">about:addons</code></dd>
