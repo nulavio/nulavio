@@ -3125,6 +3125,16 @@ class VerifyLiveTest(unittest.TestCase):
         urls = ["https://nulavio.net/" + p for p in [*verify_live.CHECKED, *verify_live.media(self.dist)]]
         self.assertEqual(asked, urls[:3])
         self.assertEqual(found, [f"{url}: not checked, out of time" for url in urls[3:]])
+        # main() gives each try that limit: --wait from its start, plus PASS_BUDGET.
+        argv = ["verify_live.py", str(self.dist), "--wait", "300"]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(verify_live.time, "monotonic", return_value=1000.0),
+            mock.patch.object(verify_live, "problems", return_value=[]) as checked,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(verify_live.main(), 0)
+        self.assertEqual(checked.call_args.kwargs["until"], 1000.0 + 300 + verify_live.PASS_BUDGET)
         # No request starts after --wait (300) plus PASS_BUDGET, and the one under way waits TIMEOUT per socket read:
         # about five of the job's 15 minutes stay for the build, its unit tests and the deploy.
         site = (ROOT / ".github" / "workflows" / "site.yml").read_text(encoding="utf-8")
@@ -3150,6 +3160,16 @@ class VerifyLiveTest(unittest.TestCase):
         same = "https://NULAVIO.net:443/assets/clips/v2/link-routed-en-US.webm"
         new = handler.redirect_request(urllib.request.Request(url), io.BytesIO(), 301, "Moved", {}, same)
         self.assertEqual(new.full_url, same)
+        # fetch() opens every request through that opener, not urllib's default one, which follows any redirect.
+        reply = mock.MagicMock(status=200, headers={"Content-Type": "video/webm"})
+        reply.__enter__.return_value = reply
+        reply.read.return_value = b"clip"
+        with (
+            mock.patch.object(verify_live.OPENER, "open", return_value=reply) as opened,
+            mock.patch.object(urllib.request, "urlopen", side_effect=AssertionError("not through OPENER")),
+        ):
+            self.assertEqual(verify_live.fetch(url), (200, {"content-type": "video/webm"}, b"clip"))
+        self.assertEqual(opened.call_args.args[0].full_url, url)
 
     def test_media_by_address_or_relative_path_count_and_other_origins_do_not(self):
         # A page may name a file by its https://nulavio.net/ address or by a path relative to itself (#1580 review).
