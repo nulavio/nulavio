@@ -969,9 +969,10 @@ class ReleaseWorkflowTest(unittest.TestCase):
         # Review of #738 (REVIEW.md I11): a change to a release check is recorded in the security changelog, as #729
         # recorded the build job's reads, and states what a signature does not prove.
         changelog = (ROOT / "docs" / "security" / "changelog.md").read_text(encoding="utf-8")
-        start = changelog.index("\n## Unreleased")
-        unreleased = changelog[start : changelog.index("\n## Nulavio ", start)]
-        entries = [line for line in unreleased.splitlines() if line.startswith("- **") and "(#738)" in line]
+        # #738 shipped in 162.0.1-0.1: its entry is in that release's section, the first after Unreleased.
+        start = changelog.index("\n## Nulavio 162.0.1-0.1 ")
+        shipped = changelog[start : changelog.index("\n## Nulavio ", start + 1)]
+        entries = [line for line in shipped.splitlines() if line.startswith("- **") and "(#738)" in line]
         self.assertEqual(len(entries), 1)
         entry = entries[0]
         self.assertIn("`publish` job", entry)
