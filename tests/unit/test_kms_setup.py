@@ -70,8 +70,12 @@ elif (service, op) == ("iam", "get-role"):
     role = state["roles"].get(opt("--role-name"))
     if role is None:
         missing("Role")
-    asked("Role.AssumeRolePolicyDocument", "json")
-    print(json.dumps(role["trust"]))
+    if opt("--query") == "Role.PermissionsBoundary.PermissionsBoundaryArn":
+        asked("Role.PermissionsBoundary.PermissionsBoundaryArn", "text")
+        print(role.get("boundary", "None"))  # the CLI prints None for a missing field in text output
+    else:
+        asked("Role.AssumeRolePolicyDocument", "json")
+        print(json.dumps(role["trust"]))
 elif (service, op) == ("iam", "get-role-policy"):
     role = state["roles"].get(opt("--role-name"))
     if role is None or opt("--policy-name") not in role["policies"]:
@@ -284,6 +288,11 @@ class KmsSetupCheckTest(unittest.TestCase):
             "inline policies are 'sign-with-release-key more', not only sign-with-release-key",
             "has attached policies: arn:aws:iam::aws:policy/AdministratorAccess",
         )
+
+    def test_a_permissions_boundary_is_named(self):
+        state = ready_state()
+        state["roles"][ROLE]["boundary"] = f"arn:aws:iam::{ACCOUNT}:policy/deny-sign"
+        self.assert_refused(state, f"role {ROLE} has a permissions boundary: arn:aws:iam::{ACCOUNT}:policy/deny-sign")
 
     def test_a_missing_permission_is_named_beside_a_missing_key(self):
         state = ready_state()

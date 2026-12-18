@@ -14,7 +14,7 @@
 # --check only reads (#1575): run it before starting a release run. It exits 1,
 # naming each difference, when GitHub's OIDC provider is missing or does not
 # accept sts.amazonaws.com, when the role's trust policy or its permission is not
-# the reviewed file in ci/aws/ (or the role has any other policy), or when a key is missing, not enabled, not the
+# the reviewed file in ci/aws/ (or the role has any other policy or a permissions boundary), or when a key is missing, not enabled, not the
 # kind above, has another key policy or is not the published key; and when the `release` environment's
 # variables (read with gh) do not name that key, that role and that region.
 # Nothing is created or changed.
@@ -87,6 +87,10 @@ if [[ $mode == check ]]; then
     if aws iam get-role --role-name "$role" --query Role.AssumeRolePolicyDocument --output json >"$work/trust-live.json" 2>"$work/err"; then
         same_json "$work/trust-live.json" "$work/release-signing-trust.json" ||
             problem "role $role's trust policy is not ci/aws/release-signing-trust.json"
+        # A permissions boundary caps what every policy grants: one could take kms:Sign away unseen.
+        boundary=$(aws iam get-role --role-name "$role" --query Role.PermissionsBoundary.PermissionsBoundaryArn --output text) ||
+            boundary="(cannot be read)"
+        [[ $boundary == None ]] || problem "role $role has a permissions boundary: $boundary"
     else
         problem "role $role is missing (or cannot be read): $(head -c 300 "$work/err")"
     fi
