@@ -143,12 +143,11 @@ class TokensTest(unittest.TestCase):
             self.assertIn((f"color.{theme}.status.secure", f"color.{theme}.status.secureTint"), checked)
 
     def test_the_status_illustrations_refuse_a_value_that_is_not_a_colour(self):
-        # The value goes into the SVG as it is: one the engine cannot read would leave the shield without
-        # its outline or its mark, and the generator would still succeed. Only #RRGGBB is taken: the
-        # rgba() form contrast.py reads allows a vertical tab (not XML), digits outside ASCII and "226."
-        # (not CSS), and every one of the spellings below is a colour to contrast.rgba.
-        for value in NOT_WRITTEN_AS_HEX[:4]:
-            self.assertEqual(contrast.rgba(value), (226.0, 235.0, 238.0, 1.0), value)
+        # The status SVGs still require hex even for a valid, opaque rgba() colour.
+        self.assertEqual(contrast.rgba(NOT_WRITTEN_AS_HEX[0]), (226.0, 235.0, 238.0, 1.0))
+        for value in NOT_WRITTEN_AS_HEX[1:4]:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                contrast.rgba(value)
         cases = (
             (build_tokens.build_shield_ok, "secure"),
             (build_tokens.build_shield_ok, "secureTint"),
