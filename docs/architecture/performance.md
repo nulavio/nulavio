@@ -127,24 +127,26 @@ What the numbers say:
 
 ## Shell startup, 2026-12-18
 
-On the first start, registering the Shell added an estimated **167 ms** of the **322 ms** gap to Firefox in this run ([#617](https://github.com/nulavio/nulavio/issues/617)). The second start's estimate was 51 ms, but its interval includes zero. The remaining gaps include the build, patches, preferences, policy and profile setup. This comparison cannot assign them to PGO or LTO.
+In the offline run after the unit suites finished, registering the Shell accounted for about half of the gap to Firefox on both starts ([#617](https://github.com/nulavio/nulavio/issues/617)). The estimated cost was **120 ms on first start** and **69.5 ms on restart**. The remaining 126.5 ms and 70.5 ms include the build, patches, preferences, policy and profile setup. This comparison cannot assign them to PGO or LTO.
 
 | Process to session restored | First start (ms) | Second start (ms) |
 |---|---:|---:|
-| Nulavio with Shell | 1,344 | 666.5 |
-| Same build without Shell registration | 1,177 | 615.5 |
-| Firefox 160.0 | 1,022 | 508.5 |
-| Total gap to Firefox | 322 (212.5 to 439.5) | 158 (105.5 to 207) |
-| Shell contribution | 167 (21.5 to 262.5) | 51 (−17.5 to 124) |
-| Gap left without the Shell | 155 (70.5 to 281.5) | 107 (67.5 to 157.5) |
+| Nulavio with Shell | 996 | 515.5 |
+| Same build without Shell registration | 876 | 446 |
+| Firefox 160.0 | 749.5 | 375.5 |
+| Total gap to Firefox | 246.5 (237.5 to 264.5) | 140 (131.5 to 150.5) |
+| Shell contribution | 120 (107 to 135.5) | 69.5 (56 to 76.5) |
+| Gap left without the Shell | 126.5 (121 to 139) | 70.5 (65.5 to 84) |
+
+**Sensitivity to load.** The [earlier run alongside the unit suites](../research/evidence/perf-shell-startup-2026-12-18/concurrent.json) had wider intervals. The Shell estimate was 167 ms (21.5 to 262.5) out of 322 ms on the first start and 51 ms (−17.5 to 124) out of 158 ms on restart. Both intervals contain the corresponding estimate above. The earlier restart estimate alone could not be distinguished from noise. Each run used 12 blocks and was analysed separately.
 
 **Method.** Two disposable copies of the [rehearsal at 43a41674](https://github.com/nulavio/nulavio/actions/runs/44025025108) (160.0, BuildID 20261117053356) and the suite's pinned Mozilla Firefox 160.0, each checked against its archive digest. Both copies had `browser/omni.ja` repacked the same way. Of 5,708 entries, only `chrome/browser/content/browser/built_in_addons.json` differed in content. One copy omitted the registration of `shell@nulavio.net`. No product code or installed browser changed.
 
-Each block ran all three sides in turn, with a fresh profile per side and one restart on that profile. The six permutations of Shell, no Shell and Firefox ran twice in that order (lexicographic by indices 1, 2 and 3). One warm-up block was excluded. The startup portion of [the suite](../../scripts/perf/run.py) at 69e1161e supplied the sessions and `startup_ms`. Each start checked the active extensions and content sandbox level (6). The suite's process sandbox check passed on every second start.
+Each block ran all three sides in turn, with a fresh profile per side and one restart on that profile. The six permutations of Shell, no Shell and Firefox ran twice in that order (lexicographic by indices 1, 2 and 3). A single warm-up block before the earlier run is excluded from both samples. The startup portion of [the suite](../../scripts/perf/run.py) at 69e1161e supplied the sessions and `startup_ms`. Each start checked the active extensions and content sandbox level (6). The suite's process sandbox check passed on every second start.
 
 [Raw measurements](../research/evidence/perf-shell-startup-2026-12-18/measures.json) are in block order. The table gives medians of 12 runs per side and differences of medians. For each 95% interval, resample the 12 blocks together with replacement 2,000 times (Python `random.Random(0).choices(range(12), k=12)`), subtract the two medians each time and take indices 49 and 1,949 of the sorted differences, counting from zero.
 
-**Limits.** Headless on a Ryzen 7 5825U running Fedora 45 with other local tests running. All three sides had only loopback networking. The policy could not download uBlock Origin, which was inactive throughout. These measurements isolate the effect of registering the Shell under those conditions. They do not split the November figures, measure a cold start or describe the current release. NFR-02 remains unmet.
+**Limits.** Headless on a Ryzen 7 5825U running Fedora 45. All three sides had only loopback networking. The policy could not download uBlock Origin, which was inactive throughout. These measurements isolate the effect of registering the Shell under those conditions. They do not split the November figures, measure a cold start or describe the current release. NFR-02 remains unmet.
 
 ## A new profile's first minute, 2026-11-17
 
