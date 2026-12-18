@@ -15,7 +15,7 @@
 # naming each difference, when GitHub's OIDC provider is missing or does not
 # accept sts.amazonaws.com, when the role's trust policy or its permission is not
 # the reviewed file in ci/aws/ (or the role has any other policy), or when a key is missing, not enabled, not the
-# kind above, or has another key policy; and when the `release` environment's
+# kind above, has another key policy or is not the published key; and when the `release` environment's
 # variables (read with gh) do not name that key, that role and that region.
 # Nothing is created or changed.
 #
@@ -50,6 +50,26 @@ render() { sed -e "s|__ACCOUNT__|$account|g" -e "s|__ROLE__|$role|g" -e "s|__KEY
 
 same_json() { python3 -I -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])) != json.load(open(sys.argv[2])))' "$1" "$2"; }
 
+# The key that signs must be the published one, as openpgp_sign.py and apk_sign.py require at signing:
+# the release key's RSA numbers in nulavio-packages.asc, the Companion's in its certificate.
+same_public_key() {  # <file with KMS's base64 SubjectPublicKeyInfo> <published key, relative to the repository>
+    python3 -I - "$1" "$repo_root" "$2" <<'PY'
+import base64, sys
+from pathlib import Path
+root = Path(sys.argv[2])
+sys.path.insert(0, str(root / "scripts" / "release"))
+import apk_sign, openpgp_sign
+live = openpgp_sign.der_rsa_public_key(base64.b64decode(Path(sys.argv[1]).read_text(encoding="ascii").strip()))
+published = (root / sys.argv[3]).read_bytes()
+if sys.argv[3].endswith(".asc"):
+    key = openpgp_sign.primary_key(published)
+    want = (key.modulus, key.exponent)
+else:
+    want = apk_sign.certificate_key(published)[1:]
+sys.exit(live != want)
+PY
+}
+
 if [[ $mode == check ]]; then
     # Read only: every aws call below is a get or a describe. Each difference is named; the exit status is 1
     # if there is any, so a release run is not started on an account that would refuse its sign job.
@@ -82,6 +102,11 @@ if [[ $mode == check ]]; then
         [[ $spec == RSA_4096 && $usage == SIGN_VERIFY && $origin == EXTERNAL ]] ||
             problem "key $name is $spec $usage $origin, not an RSA_4096 SIGN_VERIFY key with imported material"
         [[ $state == Enabled ]] || problem "key $name is $state, not Enabled"
+        if [[ $name == "$alias" ]]; then published=site/keys/nulavio-packages.asc; else published=site/keys/nulavio-companion.der; fi
+        if ! { aws kms get-public-key --key-id "$arn" --query PublicKey --output text >"$work/public" 2>/dev/null &&
+            same_public_key "$work/public" "$published"; }; then
+            problem "key $name's public key is not the one in $published (or cannot be read)"
+        fi
         if ! { aws kms get-key-policy --key-id "$arn" --policy-name default --query Policy --output text \
             >"$work/key-policy-live.json" 2>/dev/null && same_json "$work/key-policy-live.json" "$work/release-key-policy.json"; }; then
             problem "key $name's key policy is not ci/aws/release-key-policy.json (or cannot be read)"
@@ -113,14 +138,18 @@ if [[ $mode == check ]]; then
     # The release workflow takes the key, the role and the region from the `release` environment's variables, not
     # from the alias: a key made again (a new ARN) behind the same alias must be in them too.
     if gh variable list --env release -R "$repo" --json name,value >"$work/variables.json" 2>"$work/err"; then
-        for pair in "NULAVIO_KMS_KEY_ARN=${key_arn:-}" "NULAVIO_SIGNING_ROLE_ARN=arn:aws:iam::$account:role/$role" \
-            "NULAVIO_AWS_REGION=$AWS_REGION"; do
-            [[ -n ${pair#*=} ]] || continue  # the key is missing: named above
-            value=$(python3 -I -c 'import json, sys
-print({v["name"]: v["value"] for v in json.load(open(sys.argv[1]))}.get(sys.argv[2], ""))' "$work/variables.json" "${pair%%=*}")
-            [[ -n $value && $value == "${pair#*=}" ]] ||
-                problem "the release environment's ${pair%%=*} is '${value}', not '${pair#*=}'"
-        done
+        # Compared in Python, byte for byte: a value with a trailing newline is another ARN to the workflow.
+        python3 -I - "$work/variables.json" "NULAVIO_KMS_KEY_ARN=${key_arn:-}" \
+            "NULAVIO_SIGNING_ROLE_ARN=arn:aws:iam::$account:role/$role" "NULAVIO_AWS_REGION=$AWS_REGION" \
+            >"$work/variables-wrong" <<'PY'
+import json, sys
+have = {v["name"]: v["value"] for v in json.load(open(sys.argv[1], encoding="utf-8"))}
+for pair in sys.argv[2:]:
+    name, _, want = pair.partition("=")
+    if want and have.get(name) != want:  # no want: that key is missing, and named above
+        print(f"the release environment's {name} is {have.get(name)!r}, not {want!r}")
+PY
+        while IFS= read -r line; do problem "$line"; done <"$work/variables-wrong"
     else
         problem "the release environment's variables of $repo cannot be read with gh: $(head -c 300 "$work/err")"
     fi

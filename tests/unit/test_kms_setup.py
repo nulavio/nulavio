@@ -13,9 +13,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import base64
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts" / "release"))
+import apk_sign  # noqa: E402
+import openpgp_sign  # noqa: E402
+
 SETUP = ROOT / "scripts" / "release" / "kms_setup.sh"
 ACCOUNT = "123456789012"
 ROLE = "nulavio-release-signing"
@@ -32,6 +37,7 @@ READ_ONLY = {
     ("iam", "list-attached-role-policies"),
     ("kms", "describe-key"),
     ("kms", "get-key-policy"),
+    ("kms", "get-public-key"),
     ("variable", "list"),  # gh: the release environment's variables
 }
 
@@ -91,6 +97,10 @@ elif (service, op) == ("variable", "list"):
         sys.stderr.write("HTTP 404: Not Found\n")
         sys.exit(1)
     print(json.dumps([{"name": k, "value": v} for k, v in state["variables"].items()]))
+elif (service, op) == ("kms", "get-public-key"):
+    key = next(k for k in state["keys"].values() if k["arn"] == opt("--key-id"))
+    asked("PublicKey", "text")
+    print(key["public"])
 elif (service, op) == ("kms", "get-key-policy"):
     key = next(k for k in state["keys"].values() if k["arn"] == opt("--key-id"))
     assert opt("--policy-name") == "default", args
@@ -107,6 +117,16 @@ def render(name, **values):
     for key, value in {"__ACCOUNT__": ACCOUNT, "__ROLE__": ROLE, **values}.items():
         text = text.replace(key, value)
     return text
+
+
+def published_spki(alias):
+    """The base64 SubjectPublicKeyInfo KMS gives for a key holding the published key material."""
+    if alias == "alias/nulavio-release":
+        key = openpgp_sign.primary_key((ROOT / "site" / "keys" / "nulavio-packages.asc").read_bytes())
+        spki = apk_sign.rsa_spki(key.modulus, key.exponent)
+    else:
+        spki = apk_sign.certificate_key((ROOT / "site" / "keys" / "nulavio-companion.der").read_bytes())[0]
+    return base64.b64encode(spki).decode("ascii")
 
 
 def ready_state():
@@ -139,6 +159,7 @@ def ready_state():
                 "usage": "SIGN_VERIFY",
                 "origin": "EXTERNAL",
                 "state": "Enabled",
+                "public": published_spki(alias),
                 # KMS returns the policy as it was given; key order and spacing do not matter to the check.
                 "policy": json.dumps(json.loads(render("release-key-policy.json")), indent=None),
             }
@@ -280,7 +301,24 @@ class KmsSetupCheckTest(unittest.TestCase):
         self.assert_refused(
             state,
             f"the release environment's NULAVIO_KMS_KEY_ARN is 'arn:aws:kms:us-east-1:{ACCOUNT}:key/0000old0",
-            "the release environment's NULAVIO_AWS_REGION is '', not 'us-east-1'",
+            "the release environment's NULAVIO_AWS_REGION is None, not 'us-east-1'",
+        )
+
+    def test_a_value_with_a_trailing_newline_is_named(self):
+        # The workflow would pass the newline on with the ARN; a shell comparison would strip it.
+        state = ready_state()
+        state["variables"]["NULAVIO_KMS_KEY_ARN"] += "\n"
+        self.assert_refused(state, f"NULAVIO_KMS_KEY_ARN is '{KEYS['alias/nulavio-release']}\\n', not")
+
+    def test_a_key_with_other_key_material_is_named(self):
+        # openpgp_sign.py and apk_sign.py refuse such a key at signing; the check names it before the run.
+        state = ready_state()
+        release, companion = state["keys"]["alias/nulavio-release"], state["keys"]["alias/nulavio-companion"]
+        release["public"], companion["public"] = companion["public"], release["public"]
+        self.assert_refused(
+            state,
+            "key alias/nulavio-release's public key is not the one in site/keys/nulavio-packages.asc",
+            "key alias/nulavio-companion's public key is not the one in site/keys/nulavio-companion.der",
         )
 
     def test_unreadable_environment_variables_are_named(self):
