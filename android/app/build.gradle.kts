@@ -45,6 +45,12 @@ android {
     }
 }
 
+// There is no Kotlin source here. This keeps the kotlin-stdlib that AndroidX brings into the APK at its
+// own version, instead of following the Kotlin plugin of the build (../build.gradle.kts).
+kotlin {
+    coreLibrariesVersion = "2.2.10"
+}
+
 dependencies {
     implementation(project(":nv1"))
     testImplementation("junit:junit:4.13.2")

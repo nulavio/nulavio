@@ -32,6 +32,20 @@ def active_at_first_answer(sample: object, answered: float) -> float | None:
     return None
 
 
+def asked_while_held(record: dict) -> list[dict]:
+    """The early page and the new tabs asked for once uBlock Origin surely held requests (#898): from the latest moment
+    its toolbar button can have turned to its loading icon, which it sets as it begins to hold them, in its last start.
+    Empty when the toolbar trace could not be read or never showed that icon: the run says nothing about them."""
+    trace = record.get("ublock_trace")
+    loading = [e for e in trace if e["icon"] == "loading" and "at" in e] if isinstance(trace, list) else []
+    if not loading:
+        return []
+    last = max(e["start"] for e in loading)
+    held_from = min(e["at"][1] for e in loading if e["start"] == last)
+    readings = [record["first_page"]] if "first_page" in record else []
+    return [r for r in [*readings, *record.get("probes", [])] if r["asked"] >= held_from]
+
+
 def save(directory: Path, case: str, stamp: str, record: dict) -> str:
     """Write the record into `directory` under a name no other run took, and return that name.
 
