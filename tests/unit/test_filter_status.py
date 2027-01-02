@@ -1438,6 +1438,10 @@ class MeasurementRecordTest(unittest.TestCase):
         # Asked for in the first start and let go after it was gone: no hold of uBlock Origin let it out.
         crossing = {"asked": 6.9, "leaked": True, "leaked_at": 7.4}
         self.assertEqual(held({**record, "ublock_trace": again, "probes": [*probes[1:3], crossing]}), probes[1:3])
+        # A button read again after it could not be has no earliest moment: the start's first entry says when it began.
+        regained = {"icon": "own", "at": [None, 7.6], "start": 2}
+        unsteady = [*trace[:3], button("own", 7.2, 2), button("unreadable", 7.4, 2), regained]
+        self.assertEqual(held({**record, "ublock_trace": unsteady}), probes[1:3])
         self.assertEqual(held({**record, "ublock_trace": [trace[0], button("own", 3.0)]}), [], "no loading icon seen")
         for unread in (None, {"unreadable": "x"}, [], [button("none", 1.6, 0), button("unreadable", 2.0)]):
             with self.assertRaisesRegex(AssertionError, "could not measure", msg=str(unread)):

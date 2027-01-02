@@ -47,8 +47,9 @@ def asked_while_held(record: dict) -> list[dict]:
     held = []
     for start in sorted({e["start"] for e in trace if e["icon"] == "loading"}):
         since = min(e["at"][1] for e in trace if e["start"] == start and e["icon"] == "loading")
-        # A later start always has an earliest moment: the sample just before it saw the start before (TRACE_START).
-        until = min((e["at"][0] for e in trace if e["start"] > start), default=math.inf)
+        # The first entry of a later start always has an earliest moment: the sample just before it saw the start before
+        # (TRACE_START). The ones after it may have none.
+        until = next((e["at"][0] for e in trace if e["start"] > start), math.inf)
         held += [r for r in readings if since <= r["asked"] < until and not (r["leaked"] and r["leaked_at"] >= until)]
     return held
 
