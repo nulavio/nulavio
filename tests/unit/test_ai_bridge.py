@@ -12352,11 +12352,11 @@ class DisconnectTest(Home):
         self.addCleanup(os.close, read_fd)
         self.stderr_on(read_fd, write_fd, encoding="utf-8-sig")
         log = self.fresh_log(dropped=1)
-        log.log("one")
-        log.log("ç" * log.LINE)  # cut to fit, the mark not counted twice
-        log.log("three")
         out = b""
-        while not out.endswith(b"three\n"):
+        # Each line is read before the next: a user with many pipes open gets new ones of two pages
+        # (/proc/sys/fs/pipe-user-pages-soft), where a third line finds no room and is dropped, as it should.
+        for line in ("one", "ç" * log.LINE, "three"):  # the second is cut to fit, the mark not counted twice
+            log.log(line)
             out += self.read_now(read_fd)
         note = b"nulavio-ai: 1 log line dropped: stderr was not read\n"
         self.assertEqual(out, b"\xef\xbb\xbf" + note + b"one\n" + "ç".encode() * ((log.LINE - 1) // 2) + b"\nthree\n")
