@@ -78,6 +78,15 @@ const browser = gBrowser.selectedBrowser;
 return { shown: browser.currentURI.spec, there: browser.browsingContext.currentWindowGlobal?.documentURI?.spec ?? null };
 """
 
+# uBlock Origin, installed by the policy on a new profile, holds the page requests made while it loads its lists (R91),
+# so a page asked for then shows late: on Firefox 162.0.2's pre-check, later than the 10 s these loads had.
+HELD = 60
+FILTER = """
+const { NulavioPrivacy } = ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioPrivacy.sys.mjs");
+const { active, ready } = NulavioPrivacy.filter();
+return { active, ready };
+"""
+
 
 # #238: the toolbar and the side tab list as drawn: where each box is, and whether it is in view (shown, not slid out).
 PARTS = """
@@ -322,7 +331,7 @@ class ImmersiveTest(unittest.TestCase):
                 # The tab shows this address (the reason is "page" from the address before as well, and the next
                 # load would overtake one that had not begun).
                 shown = lambda address=address: self.m.chrome(DOCUMENT)["shown"] == address  # noqa: E731
-                self.assertTrue(harness.wait_until(shown, 10), (address, self.m.chrome(DOCUMENT)))
+                self.assertTrue(harness.wait_until(shown, HELD), (address, self.m.chrome(DOCUMENT), self.m.chrome(FILTER)))
                 self.assertTrue(harness.wait_until(lambda: self.window()["off"] == "page", 10), self.window())
                 state = self.settled(True)
                 self.assertEqual((state["on"], state["toolbar"]), (False, True), state)
@@ -332,7 +341,8 @@ class ImmersiveTest(unittest.TestCase):
             " {triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal()});",
             [self.page],
         )
-        self.assertTrue(harness.wait_until(lambda: self.m.chrome(DOCUMENT)["there"] == self.page, 15), self.m.chrome(DOCUMENT))
+        back = harness.wait_until(lambda: self.m.chrome(DOCUMENT)["there"] == self.page, HELD)
+        self.assertTrue(back, (self.m.chrome(DOCUMENT), self.m.chrome(FILTER)))
         self.assertTrue(harness.wait_until(lambda: self.window()["on"], 10), (self.window(), self.m.chrome(DOCUMENT)))
 
     def test_04_a_panel_on_the_toolbar_holds_it_and_a_menu_on_the_page_does_not(self):
