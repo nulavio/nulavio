@@ -10,7 +10,7 @@ Everything Nulavio pins, except the Firefox engine, and how it stays current. Th
 | ruff (development only) | `requirements/dev.txt` | version and SHA-256 of every wheel and the sdist, wheels only (`--require-hashes`, `--only-binary=:all:`) | Dependabot, monthly | the daily watch; Dependabot alerts once enabled |
 | Hypothesis and sortedcontainers (fuzzing only, #149) | `requirements/fuzz.txt` | version and SHA-256 of every Hypothesis wheel and its sdist, and of sortedcontainers' wheel; wheels only (`--require-hashes`, `--only-binary=:all:`) | Dependabot, monthly (same directory) | the daily watch; Dependabot alerts once enabled |
 | Gradle | `android/gradle/wrapper/gradle-wrapper.properties` | version and `distributionSha256Sum` | Dependabot, monthly | the daily watch (OSV lists Gradle's own advisories under "Bitnami") |
-| Companion libraries and the Android Gradle plugin | `android/*/build.gradle.kts` | version, SHA-256 of every artifact in `android/gradle/verification-metadata.xml`, and the APK's classpath in `android/app/gradle.lockfile` (`nv1` in `android/nv1/gradle.lockfile`) | Dependabot, monthly, plus a local step (below) | the daily watch, for every component in the metadata (213 today), build-time ones included |
+| Companion libraries and the Android Gradle plugin | `android/*/build.gradle.kts` | version, SHA-256 of every artifact in `android/gradle/verification-metadata.xml`, and the APK's classpath in `android/app/gradle.lockfile` (`nv1` in `android/nv1/gradle.lockfile`) | Dependabot, monthly, plus a local step (below) | the daily watch, for every component in the metadata (224 on 2027-01-01), build-time ones included |
 | Base images | `ci/containers/*.Containerfile` | `tag@sha256:digest`; the release scripts read it there (`scripts/release/base_image.sh`) | Dependabot, monthly (new digest of the same release) | the daily watch reports a newer build |
 | Extensions | `browser/distribution/extensions.lock.json` | version and SHA-256 | `scripts/upstream/refresh_extensions_lock.py`, with review; it also re-copies uBlock Origin's list registry (`browser/distribution/ublock-origin/`), which new profiles start from | the daily watch: Mozilla's blocklist, a replaced or removed file for the pinned version, a published security advisory of the extension's repository that covers the pin, more than 30 days since AMO first published a newer version |
 | Security scanners | `scripts/security/fetch_tools.sh` | version and SHA-256 | by hand ([code scanning](code-scanning.md#updating-a-tool)) | none yet: read the tool's advisories when bumping it (next steps) |
@@ -65,7 +65,9 @@ When it fails: update the dependency (any day, without waiting for Dependabot's 
 
 `docs/security/vulnerability-exceptions.json` lists accepted findings. Each entry names one advisory (`id`, or one of its aliases), one package and one exact version, with a reason and an expiry date (`until`, at most a year ahead; the unit test checks this). A version change is therefore looked at again. An expired entry fails the watch again; an entry that matches nothing is reported so it gets removed. Accepting a risk is the maintainer's decision.
 
-The first entries (2026-10-27, until 2026-12-31) are advisories in tooling of the Android Gradle plugin 9.4.1 (ten then, nine since one went with a tooling update), the latest stable release: Bouncy Castle 1.80.2, Guava, jdom2, jose4j, HttpClient, Commons Lang and the Kotlin Gradle plugin. None is in the APK (it ships Bouncy Castle 1.86, which is fixed). The build reads only this repository and artifacts pinned by SHA-256, and uses no shared build cache. Re-check them at the next plugin update.
+The entries of 2027-01-01 accept no known weakness: each is an advisory that does not cover the pinned version, whose range the watch cannot read (uBlock Origin's GHSA-gq89-fr95-ggqc) or that OSV's copy reads too widely (`upload-sarif`).
+
+The Android Gradle plugin names versions of its own libraries with published advisories (Bouncy Castle, Guava, jdom2, jose4j, HttpClient, Commons Lang, the Kotlin Gradle plugin). From 2026-10-27 to 2026-12-31 they were exceptions; since 2027-01-01 `android/build.gradle.kts` raises them to fixed versions with dependency constraints (`fixedBuildTools`), on the build's own classpath and on the one Android lint runs with. They are build tools: none is in the APK. A newer Kotlin Gradle plugin would also raise the APK's `kotlin-stdlib`, so `android/app/build.gradle.kts` keeps that one at its version (`coreLibrariesVersion`). When the watch names one of these libraries again, raise its line; at each plugin update, drop the lines the plugin no longer needs.
 
 ## Dependabot pull requests
 
@@ -74,7 +76,7 @@ The first entries (2026-10-27, until 2026-12-31) are advisories in tooling of th
 - **Actions**, weekly on Wednesdays (Firefox releases on Tuesdays), with a 7-day cooldown so that a hijacked tag has time to be noticed. Check that the new SHA is the tag's commit (`git ls-remote https://github.com/<owner>/<repo> refs/tags/<tag>^{}`).
 - **pip**, monthly. Dependabot writes one hash per file PyPI publishes for the new version, including the source distribution (sdist). Keep `--only-binary=:all:` in each requirements file. On a platform without a compatible wheel, pip stops. Building the sdist would fetch build requirements outside the checked hashes.
 - **docker**, monthly, digest updates within the pinned release only. Moving to Fedora 45 or Ubuntu 27.04 is a product decision (major versions are ignored; Fedora's newest numeric tag is Rawhide). The release scripts follow the Containerfiles automatically. Ubuntu only: Dependabot cannot read `registry.fedoraproject.org` without credentials, so a newer Fedora 44 digest comes from the daily watch, and the update is the command below.
-- **gradle**, monthly (major versions wait 30 days). These pull requests fail CI until the step below is done.
+- **gradle**, monthly (major versions wait 30 days). These pull requests fail CI until the step below is done. The Kotlin Gradle plugin is left out, except for security updates: `fixedBuildTools` names it only as a floor.
 
 ## Finishing a Gradle pull request
 
@@ -104,7 +106,7 @@ Never use `--write-verification-metadata` with anything but `sha256`, and never 
 
 1. Delete the older versions it lists, if nothing uses them any more (Gradle never removes entries).
 2. Prove strict mode without the write flags: `android/gradlew -p android --no-daemon -q :nv1:test :app:lintDebug :app:assembleRelease && python3 -I tests/run.py unit`.
-3. Run the watch (`watch_dependencies.py`): a plugin update changes build-time versions, so exceptions may need a new look.
+3. Run the watch (`watch_dependencies.py`): a plugin update changes build-time versions, so the constraints in `android/build.gradle.kts` (`fixedBuildTools`) may need a new line or be able to lose one.
 4. Commit on the pull request's branch (`build(android): verification metadata and locks for <dependency>`), push, wait for green CI, merge. Remove the temporary `GRADLE_USER_HOME`.
 
 The first download is about 140 MB (Gradle) plus the dependencies. Rehearsed on 2026-10-27 with a simulated `com.google.zxing:core` change: two components added, checksums matched Maven Central's, both signed, and the strict build passed after the old version was removed.

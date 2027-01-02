@@ -2,9 +2,9 @@
 
 On a new profile's first start the build's policy installs uBlock Origin from addons.mozilla.org, and uBlock Origin
 then loads its lists. A request made before that is not filtered, and the requests made while it loads them are held
-back and then let through, filtered or not (docs/security/residual-risks.md, R91). This module measures that window
-on the real first start of a new profile, with the first-run sequence on as a person gets it, in the two ways a
-person can reach a page that early:
+back and then let through: filtered since 1.78, filtered or not up to 1.77.4 (docs/security/residual-risks.md, R91).
+This module measures that window on the real first start of a new profile, with the first-run sequence on as a person
+gets it, in the two ways a person can reach a page that early:
 
 - `test_01`: a link from another app starts the browser, so the page loads while the browser starts;
 - `test_02`: the person chooses "Use the defaults" on the welcome as soon as it shows and opens a page at once.
@@ -22,12 +22,14 @@ said it filters. A new tab opened after the early page and left open must turn t
 is ready, and in `test_02` the new tab the person sees before opening the page is read too.
 
 What is asserted holds however fast the network is: uBlock Origin is installed, a new tab is filtered within
-`READY_WITHIN` seconds of the start, and once it is, nothing the test asks for afterwards leaves, in new tabs or in
-the early tab (R91 says so). Whether the first page's image left, and how long each part of the window lasted, is
-recorded and not asserted: a JSON file per run in NULAVIO_TEST_ARTIFACTS and one line on stderr (a case that stops
-before its end, failed or skipped, still writes what it measured, with `complete` false). The times depend on
-the network, addons.mozilla.org and the machine, and the residual-risk entry gives what the runs measured. What
-uBlock Origin hides inside a page (by element, not by request) is not measured here.
+`READY_WITHIN` seconds of the start, a page asked for while uBlock Origin holds requests is filtered when it lets them
+go (its toolbar button says when it holds them: `asked_while_held`), and once a new tab is filtered, nothing the test
+asks for afterwards leaves, in new tabs or in the early tab (R91 says so). Whether the first page's image left, and
+how long each part of the window lasted, is recorded and not asserted: a JSON file per run in NULAVIO_TEST_ARTIFACTS
+and one line on stderr (a case that stops before its end, failed or skipped, still writes what it measured, with
+`complete` false). The times depend on the network, addons.mozilla.org and the machine, and the residual-risk entry
+gives what the runs measured. What uBlock Origin hides inside a page (by element, not by request) is not measured
+here.
 
 Two traces come from the browser's own clocks: the new tab's line and uBlock Origin's toolbar button. Each takes its
 clock's zero when its script runs, somewhere between the test sending the Marionette command and its answer, so each
@@ -52,7 +54,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
-from first_start_record import active_at_first_answer, save, startup_error
+from first_start_record import active_at_first_answer, asked_while_held, save, startup_error
 from trace_clock import ceil2, floor2, line_vs_toolbar, placed, said_active
 
 UBLOCK = "uBlock0@raymondhill.net"
@@ -405,9 +407,17 @@ class FirstStartFilterWindowTest(unittest.TestCase):
             f"/{len(r['new_tabs_after_ready'])}; uBlock Origin {r.get('ublock_version')}, engine {r['engine']}; {name}",
             file=sys.stderr,
         )
+        # Raises when the toolbar trace could not be read. A run that asked for nothing during the hold says so: how
+        # long the hold lasts depends on the network, so that alone is no failure.
+        asked_held = asked_while_held(r)
+        said_held = f"{len(asked_held)} pages asked for" if asked_held else "NOT CHECKED, no page was asked for"
+        print(f"first-start-filter {case}: {said_held} while uBlock Origin held requests; {name}", file=sys.stderr)
         # What R91 says of the time after the window: once a new tab is filtered, everything is, the early tab too.
         after = [*r["new_tabs_after_ready"], *r["early_page_after_ready"], r["early_tab_new_address"], r["early_tab_reload"]]
         self.assertEqual([e for e in after if e["leaked"]], [], f"a request left after the filter was ready: {name}")
+        # #898: a page asked for while uBlock Origin holds requests is filtered when it lets them go (since 1.78).
+        held = [e for e in asked_held if e["leaked"]]
+        self.assertEqual(held, [], f"a request uBlock Origin held while it loaded its lists was let go unfiltered: {name}")
         # #898: the new tab's line says "active" only once uBlock Origin filters, and says it once it does.
         probes = [*r["probes"], *r["new_tabs_after_ready"]]
         said_ready = [p for p in probes if p["shell_says_active"] and p["leaked"]]

@@ -12,8 +12,8 @@ android {
         applicationId = "net.nulavio.companion"
         minSdk = 30 // BiometricPrompt with a CryptoObject and device-credential fallback, per-use Keystore keys
         targetSdk = 37
-        versionCode = 5
-        versionName = "0.2.3"
+        versionCode = 6
+        versionName = "0.2.4"
     }
 
     buildTypes {
@@ -45,12 +45,18 @@ android {
     }
 }
 
+// There is no Kotlin source here. This keeps the kotlin-stdlib that AndroidX brings into the APK at its
+// own version, instead of following the Kotlin plugin of the build (../build.gradle.kts).
+kotlin {
+    coreLibrariesVersion = "2.2.10"
+}
+
 dependencies {
     implementation(project(":nv1"))
     testImplementation("junit:junit:4.13.2")
     // QR scanning with the camera (Apache-2.0), no Google services.
     implementation("com.journeyapps:zxing-android-embedded:4.3.0") { isTransitive = false }
-    implementation("com.google.zxing:core:3.5.4")
+    implementation("com.google.zxing:core:3.6.0")
 }
 
 // The APK's classpath is locked: gradle.lockfile lists every module it resolves, transitive ones

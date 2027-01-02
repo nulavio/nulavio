@@ -10370,11 +10370,15 @@ class DisconnectTest(Home):
 
     def test_a_browser_answer_read_after_the_cancel_is_a_denial(self):
         agent, _ = registry.add("b", "other", "restricted")
-        cancel = threading.Event()
+        cancel, approver_thread, real_sleep = threading.Event(), threading.current_thread(), time.sleep
 
-        def poll(_seconds):
+        def poll(seconds):
             """Between two looks of the approver: a Nulavio window takes the request; once the approver waits for the
-            answer, the person answers and the client goes away, both before it looks again."""
+            answer, the person answers and the client goes away, both before it looks again. The patch replaces
+            time.sleep for the whole process: a thread another test left sleeping would otherwise write `<id>.seen`
+            again after the approver removed it."""
+            if threading.current_thread() is not approver_thread:
+                return real_sleep(seconds)
             request = next(registry.requests_dir().glob("*.json"), None)
             if request is None:
                 return

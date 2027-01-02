@@ -59,19 +59,21 @@ async function extension(id) {
 /* uBlock Origin as the Shell reads it (NulavioPrivacy.filter): `ready`, whether it filters yet (#898), false while it
    loads its lists and null when the Shell cannot tell (then the add-on manager's word stands, as before); and
    `private`, whether it runs in private windows too and by whose choice (#1275), null when that cannot be read; and
-   `privateByPolicy`, whether the build's policy grants it that, readable before it is installed. */
+   `privateByPolicy`, whether the build's policy grants it that, readable before it is installed; and `running`, what
+   the engine itself knows of it while it runs (readFilter(), #1601). */
 async function filtering() {
   try {
     const filter = await browser.nulavioPrivacy?.filter();
-    return { ready: filter?.ready ?? null, private: filter?.private ?? null, privateByPolicy: filter?.privateByPolicy === true };
+    return { ready: filter?.ready ?? null, private: filter?.private ?? null, privateByPolicy: filter?.privateByPolicy === true,
+      running: filter?.active && filter.version ? { enabled: true, version: filter.version } : null };
   } catch {
-    return { ready: null, private: null, privateByPolicy: false };
+    return { ready: null, private: null, privateByPolicy: false, running: null };
   }
 }
 
 /* The content filter's line. On a new profile's first start uBlock Origin is active seconds before it filters:
-   until its lists are in memory the requests it holds are let through unfiltered (R91), so it is "loading its
-   lists", not "active", and the line is read again each second until it filters. */
+   until its lists are in memory it only holds requests back (and up to 1.77.4 let them through unfiltered, R91), so
+   it is "loading its lists", not "active", and the line is read again each second until it filters. */
 let filterAgain = 0;
 function showFilter(ublock, ready) {
   if (!ublock) show("filter", t("filterMissing"), "warn");
@@ -171,7 +173,12 @@ async function readFilter(newer = false) {
     filterShown = read;
     eventReading = { read, answer: new Promise(resolve => (answered = resolve)) };
   }
-  const [ublock, filter] = await Promise.all([extension(UBLOCK_ID), filtering()]);
+  const [described, filter] = await Promise.all([extension(UBLOCK_ID), filtering()]);
+  // management.get() fails while an extension reads its manifest, and that is when the install's event comes: on a new
+  // profile the line said "not installed" and no later event corrected it (#1601). While the engine says it runs, it is
+  // starting: "loading", so the line is read again until the add-on manager describes it.
+  const ublock = described ?? filter.running;
+  const ready = described ? filter.ready : false;
   // What follows is synchronous: whoever waits for this answer runs once its line is shown (or it is dropped).
   answered?.();
   if (eventReading?.read === read) {
@@ -190,7 +197,7 @@ async function readFilter(newer = false) {
   const before = line.dataset.level ? line.textContent : null;
   const note = id => document.getElementById(PRIVATE_NOTES[id]);
   const hiddenBefore = Object.keys(PRIVATE_NOTES).filter(id => note(id).hidden);
-  showFilter(ublock, filter.ready);
+  showFilter(ublock, ready);
   filterPrivate = filter.private;
   filterPrivateRoom ||= filter.privateByPolicy;
   notePrivate();

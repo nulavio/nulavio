@@ -25,6 +25,8 @@ import watch_dependencies as watch  # noqa: E402
 
 FIXTURES = ROOT / "tests" / "fixtures" / "advisories"
 UBO = json.loads((FIXTURES / "gorhill-uBlock.json").read_text())
+# Recorded 2027-01-01: its range is the free text "1.77.4", which reads at no pin; the exceptions file answers for it.
+UBO_UNREADABLE = json.loads((FIXTURES / "gorhill-uBlock-GHSA-gq89-fr95-ggqc.json").read_text())
 KEEPASSXC = json.loads((FIXTURES / "keepassxreboot-keepassxc-browser.json").read_text())
 LOCK = json.loads((ROOT / "browser" / "distribution" / "extensions.lock.json").read_text())
 UBO_SOURCE = {"key": "ublock-origin", "repo": "gorhill/uBlock", "monorepo": False}
@@ -233,13 +235,20 @@ class WatchTest(unittest.TestCase):
             return watch.advisory_rows(net, tree(versions or {}, Path(tmp)), list(exceptions), datetime.date(2026, 11, 18))
 
     def test_the_pinned_lock_has_no_finding_and_names_what_has_no_source(self):
-        net = AdvisoryNet()
-        rows = watch.advisory_rows(net, ROOT)
-        self.assertEqual([r.state for r in rows if r.state != "ok"], [])
+        net = AdvisoryNet(replies={"gorhill/uBlock": UBO + UBO_UNREADABLE})
+        rows = watch.advisory_rows(net, ROOT, today=datetime.date(2027, 1, 1))
+        # The one row that is not "ok" is the advisory with an unreadable range, answered by the repository's own entry.
+        self.assertEqual([(r.state, r.detail["id"]) for r in rows if r.state != "ok"], [("accepted", "GHSA-gq89-fr95-ggqc")])
         self.assertEqual(sorted(r.detail["key"] for r in rows if r.detail.get("source", 1) is None), ["1password", "proton-pass"])
         self.assertEqual(len(net.urls), 3)
         self.assertTrue(all(u.startswith("https://api.github.com/repos/") for u in net.urls))
         self.assertIn("1password, proton-pass: no public source", watch.report([], rows))
+
+    def test_an_unreadable_range_still_fails_at_another_pin(self):
+        exceptions = watch.load_exceptions(watch.EXCEPTIONS)
+        net = AdvisoryNet(replies={"gorhill/uBlock": UBO + UBO_UNREADABLE})
+        rows = self.run_rows(net, {"ublock-origin": "1.77.4"}, exceptions)
+        self.assertEqual([r.detail["id"] for r in rows if r.state == "fail"], ["GHSA-gq89-fr95-ggqc"])
 
     def test_the_old_ubo_pin_fails_the_run_with_the_advisory(self):
         rows = self.run_rows(AdvisoryNet(), {"ublock-origin": "1.75.0"})

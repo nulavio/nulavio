@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import os
 import stat
 import tempfile
@@ -30,6 +31,27 @@ def active_at_first_answer(sample: object, answered: float) -> float | None:
     if startup_error(sample) is None and sample.get("active") is True:
         return answered
     return None
+
+
+def asked_while_held(record: dict) -> list[dict]:
+    """The early page and the new tabs asked for while uBlock Origin surely held requests (#898), in each of its starts:
+    from the latest moment its toolbar button can have turned to its loading icon, which it sets as it begins to hold
+    them, to the earliest moment its next start can have begun. What left only after that is not counted: the start that
+    held it was gone. Empty when no start showed that icon or nothing was asked for then: the run says nothing about
+    them. Raises when the toolbar trace could not be read: the run could not measure it."""
+    trace = record.get("ublock_trace")
+    if not isinstance(trace, list) or not any(e["icon"] not in ("unreadable", "none") for e in trace):
+        raise AssertionError(f"could not measure: uBlock Origin's toolbar button could not be read: {trace!r}")
+    readings = [record["first_page"]] if "first_page" in record else []
+    readings += record.get("probes", [])
+    held = []
+    for start in sorted({e["start"] for e in trace if e["icon"] == "loading"}):
+        since = min(e["at"][1] for e in trace if e["start"] == start and e["icon"] == "loading")
+        # The first entry of a later start always has an earliest moment: the sample just before it saw the start before
+        # (TRACE_START). The ones after it may have none.
+        until = next((e["at"][0] for e in trace if e["start"] > start), math.inf)
+        held += [r for r in readings if since <= r["asked"] < until and not (r["leaked"] and r["leaked_at"] >= until)]
+    return held
 
 
 def save(directory: Path, case: str, stamp: str, record: dict) -> str:

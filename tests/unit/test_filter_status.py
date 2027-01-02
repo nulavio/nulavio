@@ -1,10 +1,10 @@
 """The new tab's content-filter line on a new profile's first start (#898, R91).
 
-uBlock Origin is active seconds before it filters: on the first start the requests it holds while it loads its lists
-are let through unfiltered when it releases them (docs/security/residual-risks.md, R91). The Shell tells the two apart
-by uBlock Origin's own toolbar button, whose icon is its loading one until its request listener takes over
-(NulavioPrivacy.filterReady). Here that reading runs under Node on the engine's data shapes, and the new tab's words are
-read from the sources; tests/integration/test_first_start_filter.py checks the line on a real first start.
+uBlock Origin is active seconds before it filters: on the first start it only holds requests while it loads its lists
+(and up to 1.77.4 let them through unfiltered when it released them: docs/security/residual-risks.md, R91). The Shell
+tells the two apart by uBlock Origin's own toolbar button, whose icon is its loading one until its request listener
+takes over (NulavioPrivacy.filterReady). Here that reading runs under Node on the engine's data shapes, and the new
+tab's words are read from the sources; tests/integration/test_first_start_filter.py checks the line on a real first start.
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ const { NulavioPrivacy } = await import(process.argv[1]);
 for (const [name, state] of Object.entries(cases)) {
   now = state;
   const filter = NulavioPrivacy.filter();
-  out[name] = { private: filter.private, by_policy: filter.privateByPolicy };
+  out[name] = { private: filter.private, by_policy: filter.privateByPolicy, version: filter.version };
 }
 console.log(JSON.stringify(out));
 """
@@ -142,13 +142,17 @@ let current;
 const answer = () => { let done; const promise = new Promise(r => (done = r)); pending.push(done); return promise; };
 const extension = () => { current = answer(); return current.then(a => a.ublock); };
 // NulavioPrivacy.filter() as the page reads it: whether it filters yet, and whether it runs in private windows (#1275).
-const filtering = () => current.then(a => ({ ready: a.ready, private: a.private ?? null, privateByPolicy: a.byPolicy === true }));
+const filtering = () => current.then(a => ({ ready: a.ready, private: a.private ?? null, privateByPolicy: a.byPolicy === true,
+  running: a.running ?? null }));
+// The readings the page asks to do again later: counted, never run.
+let rereads = 0;
 // start() is what firstRun() does with NulavioPrivacy.firstRun()'s answer, stage() what its show() does (#1369).
 const page = new Function("document", "t", "extension", "filtering", "setTimeout", "UBLOCK_ID", "browser",
   `${code}\nreturn { show, readFilter, summarise, notePrivate, seePrivate, factsRead: () => { factsRead = true; },
     start: (untold, active) => { privateUntold = untold; firstRunHere = active; notePrivate(); },
     stage: step => { firstRunHere = Boolean(step); notePrivate(); }, seenOn: () => privateSeenOn };`)(
-  document, (key, args = []) => [key, ...args].join(" "), extension, filtering, () => 1, "uBlock0@raymondhill.net", browser);
+  document, (key, args = []) => [key, ...args].join(" "), extension, filtering, () => ++rereads,
+  "uBlock0@raymondhill.net", browser);
 const ublock = { enabled: true, version: "1.77.4" };
 const settle = () => new Promise(r => setTimeout(r, 0));
 const state = () => ({ line: rows.filter.textContent, said: byId["filter-now"].textContent, copy: copy.textContent,
@@ -250,6 +254,32 @@ reading = page.readFilter(true); // management.onInstalled, then it filters
 pending.shift()({ ublock, ready: true, private: "policy" });
 await reading;
 out.again = state();
+console.log(JSON.stringify(out));
+"""
+)
+# uBlock Origin is installed by the policy while the page is open: when the install's event comes, the add-on manager
+# cannot describe it yet (management.get() fails while the extension reads its manifest), and no event follows (#1601).
+STARTING = (
+    SETUP
+    + r"""
+const running = { enabled: true, version: "1.77.4" };
+let reading = page.readFilter();
+pending.shift()({ ublock: null, ready: null });
+await reading;
+out.starting_before = { ...state(), rereads };
+reading = page.readFilter(true); // management.onInstalled
+pending.shift()({ ublock: null, ready: false, private: "policy", running });
+await reading;
+out.starting = { ...state(), rereads };
+reading = page.readFilter(); // the reading a second later
+pending.shift()({ ublock, ready: true, private: "policy", running });
+await reading;
+out.started = { ...state(), rereads };
+// Nothing can describe it and the engine says it filters: still not "active" before the add-on manager's word.
+reading = page.readFilter(true);
+pending.shift()({ ublock: null, ready: true, private: "policy", running });
+await reading;
+out.undescribed = { ...state(), rereads };
 console.log(JSON.stringify(out));
 """
 )
@@ -716,7 +746,10 @@ class FilterPrivateWindowsTest(unittest.TestCase):
         cases = {
             "not_installed": {"policy": None, "settings": None},
             "off": {"policy": {"active": False, "privateBrowsingAllowed": True}, "settings": {"private_browsing": True}},
-            "by_policy": {"policy": active, "settings": {"installation_mode": "normal_installed", "private_browsing": True}},
+            "by_policy": {
+                "policy": {**active, "extension": {"version": "1.78.2"}},
+                "settings": {"installation_mode": "normal_installed", "private_browsing": True},
+            },
             "by_hand": {"policy": active, "settings": {"installation_mode": "normal_installed"}},
             "by_hand_no_policies": {"policy": active, "settings": None},
             "not_allowed": {"policy": {"active": True, "privateBrowsingAllowed": False}, "settings": {"private_browsing": False}},
@@ -730,6 +763,12 @@ class FilterPrivateWindowsTest(unittest.TestCase):
         read = json.loads(done.stdout)
         cls.private = {name: value["private"] for name, value in read.items()}
         cls.by_policy = {name: value.get("by_policy") for name, value in read.items()}
+        cls.version = {name: value["version"] for name, value in read.items()}
+
+    def test_its_version_is_the_running_extensions_own(self):
+        # #1601: what the new tab says while the add-on manager cannot describe it yet.
+        self.assertEqual(self.version["by_policy"], "1.78.2")
+        self.assertIsNone(self.version["not_installed"])
 
     def test_granted_by_the_policy_is_told_apart_from_allowed_by_hand(self):
         self.assertEqual(self.private["by_policy"], "policy")
@@ -758,11 +797,22 @@ class FilterLineBehaviourTest(unittest.TestCase):
     def setUpClass(cls):
         newtab = (SHELL / "newtab" / "newtab.js").read_text(encoding="utf-8")
         cls.out = {}
-        scripts = (PAGE, EARLY, EVENT, EVENT_FIRST, NO_ROW, LATE, DRAWN, NO_POLICY, STARTUP)
+        scripts = (PAGE, EARLY, EVENT, STARTING, EVENT_FIRST, NO_ROW, LATE, DRAWN, NO_POLICY, STARTUP)
         for script in (*scripts, LEFT_EARLY, TOLD_IN_WELCOME, TOLD_BEFORE, BACKGROUND):  # the last four: #1369
             done = subprocess.run(["node", "--input-type=module", "-e", script, newtab],
                                   capture_output=True, text=True, timeout=60, check=True)  # fmt: skip
             cls.out.update(json.loads(done.stdout))
+
+    def test_an_install_the_add_on_manager_cannot_describe_yet_is_read_again(self):
+        # #1601: without this the welcome of a new profile said "no filter installed" until the page was loaded again.
+        before, starting, started = (self.out[name] for name in ("starting_before", "starting", "started"))
+        self.assertEqual((before["line"], before["rereads"]), ("filterMissing", 0))
+        self.assertEqual(starting["line"], "filterLoading 1.77.4")
+        self.assertEqual(starting["rereads"], 1, "nothing reads the line again, and no event follows the install's")
+        self.assertTrue(starting["note_hidden"])
+        self.assertEqual(started["line"], "filterActive 1.77.4")
+        self.assertFalse(started["note_hidden"])
+        self.assertEqual(self.out["undescribed"]["line"], "filterLoading 1.77.4")
 
     def test_the_first_reading_is_not_announced(self):
         first = self.out["first"]
@@ -1417,6 +1467,36 @@ class MeasurementRecordTest(unittest.TestCase):
         for sample in ({"active": False, "installs": []}, {"active": None, "installs": []}, {"error": "x"}, None):
             self.assertIsNone(at(sample, 1.84), sample)
 
+    def test_the_pages_asked_for_while_it_held_requests_are_the_ones_judged(self):
+        # #898: shaped like the recorded runs. The link's page came before the hold; 1.77.4 let two of the new tabs out.
+        def asked(at: float, leaked: bool = False) -> dict:
+            return {"asked": at, "leaked": leaked, "leaked_at": at + 0.5 if leaked else None}
+
+        def button(icon: str, latest: float, start: int = 1) -> dict:
+            return {"icon": icon, "at": [round(latest - 0.1, 2), latest], "start": start}
+
+        held = first_start_record.asked_while_held
+        trace = [button("none", 1.6, 0), button("loading", 2.4), button("own", 7.1), button("loading", 9.0)]
+        probes = [asked(2.3, True), asked(2.4, True), asked(5.0), asked(8.0)]
+        record = {"ublock_trace": trace, "first_page": asked(0.0, True), "probes": probes}
+        self.assertEqual(held(record), probes[1:], "from the first loading icon, not the one of a later reload")
+        # A new start of the add-on hides nothing of the one before (CodeRabbit on #1594). What was asked for between
+        # its background's end and the next one's loading icon was held by neither.
+        again = [*trace[:3], button("none", 7.2, 2), button("loading", 8.1, 2)]
+        late = [*probes, asked(8.2, True)]
+        self.assertEqual(held({**record, "ublock_trace": again, "probes": late}), [*probes[1:3], late[4]])
+        # Asked for in the first start and let go after it was gone: no hold of uBlock Origin let it out.
+        crossing = {"asked": 6.9, "leaked": True, "leaked_at": 7.4}
+        self.assertEqual(held({**record, "ublock_trace": again, "probes": [*probes[1:3], crossing]}), probes[1:3])
+        # A button read again after it could not be has no earliest moment: the start's first entry says when it began.
+        regained = {"icon": "own", "at": [None, 7.6], "start": 2}
+        unsteady = [*trace[:3], button("own", 7.2, 2), button("unreadable", 7.4, 2), regained]
+        self.assertEqual(held({**record, "ublock_trace": unsteady}), probes[1:3])
+        self.assertEqual(held({**record, "ublock_trace": [trace[0], button("own", 3.0)]}), [], "no loading icon seen")
+        for unread in (None, {"unreadable": "x"}, [], [button("none", 1.6, 0), button("unreadable", 2.0)]):
+            with self.assertRaisesRegex(AssertionError, "could not measure", msg=str(unread)):
+                held({**record, "ublock_trace": unread})
+
     def names(self) -> list[str]:
         return sorted(p.name for p in self.dir.iterdir())
 
@@ -1467,6 +1547,10 @@ class MeasurementRecordTest(unittest.TestCase):
         self.assertIn("error = startup_error(sample)", started)
         self.assertIn("raise AssertionError(", started.split("error = startup_error(sample)")[1])
         self.assertIn('installed = self.record.get("ublock_active_at")', method("wait_for_the_filter"))
+        finish = method("finish")
+        self.assertIn("asked_held = asked_while_held(r)\n", finish)
+        self.assertIn('held = [e for e in asked_held if e["leaked"]]\n', finish)
+        self.assertIn("self.assertEqual(held, [], ", finish)
         # The page given on the command line: its wait covers the longest hold measured (a control image at 31.0 s).
         held = int(re.search(r"\nHELD = (\d+)\n", source).group(1))
         self.assertGreaterEqual(held, 31)
