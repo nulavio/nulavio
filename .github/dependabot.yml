@@ -101,7 +101,8 @@ updates:
 
   # wrangler, only to upload the site to Cloudflare Pages (.github/workflows/site.yml), locked
   # with integrity hashes in ci/site/package-lock.json. GitHub also raises Dependabot alerts
-  # for this lockfile.
+  # for this lockfile. `overrides` in its package.json raises ws, which wrangler 4.177.0 still
+  # pins at a version with published advisories: remove it once wrangler asks for 8.23.4 or later.
   - package-ecosystem: "npm"
     directory: "/ci/site"
     schedule:
