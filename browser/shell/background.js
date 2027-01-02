@@ -154,8 +154,10 @@ function linkItemProfile(id) {
 }
 
 async function buildLinkMenu() {
-  await browser.menus.remove(LINK_MENU).catch(() => {}); // only this menu: others (send link) stay
+  // Read first, then replaced at once: every wake of this page builds the menu again, and one opened while the profiles
+  // were read, after the removal, had no item.
   const state = await browser.nulavioProfiles.list();
+  await browser.menus.remove(LINK_MENU).catch(() => {}); // only this menu: others (send link) stay
   // Every listed profile has a directory; one without could not be named by it, so it is not offered.
   const others = state.available ? state.profiles.filter(p => !p.isCurrent && p.id !== null && p.path) : [];
   if (!others.length) {
