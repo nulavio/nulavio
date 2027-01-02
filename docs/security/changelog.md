@@ -31,7 +31,8 @@ Urgency: <urgent | standard> (<reasons>). Source SHA-256 <digest> (Mozilla's sig
 
 - **Extensions pinned on 2027-01-01**: uBlock Origin 1.78.2, Proton Pass 1.46.0, KeePassXC-Browser 1.10.5.1, Bitwarden 2026.11.3 and 1Password 8.12.51.4. uBlock Origin 1.78.0 fixed a published weakness (GHSA-gq89-fr95-ggqc); the previous pin, 1.77.4, had it. A profile that already has uBlock Origin gets the fix from addons.mozilla.org's own updates.
 - **First seconds of a new profile** ([R91](residual-risks.md)): uBlock Origin 1.78 filters the requests it holds while it loads its lists, where 1.77.4 let some out unfiltered. A link from another app that starts the browser on a new profile is still requested before uBlock Origin runs.
-- **Companion's build tools**: nine accepted advisories in libraries the Android Gradle plugin asks for are gone; the build raises those libraries to fixed versions ([R53](residual-risks.md)). None of them was in the APK. The Companion is 0.2.4 because its build changed; the app itself is the same as 0.2.3.
+- **Companion's build tools**: nine accepted advisories in libraries the Android Gradle plugin asks for are gone; the build raises those libraries to fixed versions ([R53](residual-risks.md)). None of them was in the APK. Gradle is 9.9.4.
+- **Companion 0.2.4**: its QR code reader is ZXing 3.6.0 (was 3.5.4), which checks its input in more places and fixes several out-of-bounds reads and endless loops. Most are in formats the Companion does not read: it reads QR codes only.
 
 ## Nulavio 162.0.1-0.1 (Firefox 162.0.1), published 2026-12-18
 
