@@ -407,11 +407,16 @@ class FirstStartFilterWindowTest(unittest.TestCase):
             f"/{len(r['new_tabs_after_ready'])}; uBlock Origin {r.get('ublock_version')}, engine {r['engine']}; {name}",
             file=sys.stderr,
         )
+        # Raises when the toolbar trace could not be read. A run that asked for nothing during the hold says so: how
+        # long the hold lasts depends on the network, so that alone is no failure.
+        asked_held = asked_while_held(r)
+        said_held = f"{len(asked_held)} pages asked for" if asked_held else "NOT CHECKED, no page was asked for"
+        print(f"first-start-filter {case}: {said_held} while uBlock Origin held requests; {name}", file=sys.stderr)
         # What R91 says of the time after the window: once a new tab is filtered, everything is, the early tab too.
         after = [*r["new_tabs_after_ready"], *r["early_page_after_ready"], r["early_tab_new_address"], r["early_tab_reload"]]
         self.assertEqual([e for e in after if e["leaked"]], [], f"a request left after the filter was ready: {name}")
         # #898: a page asked for while uBlock Origin holds requests is filtered when it lets them go (since 1.78).
-        held = [e for e in asked_while_held(r) if e["leaked"]]
+        held = [e for e in asked_held if e["leaked"]]
         self.assertEqual(held, [], f"a request uBlock Origin held while it loaded its lists was let go unfiltered: {name}")
         # #898: the new tab's line says "active" only once uBlock Origin filters, and says it once it does.
         probes = [*r["probes"], *r["new_tabs_after_ready"]]

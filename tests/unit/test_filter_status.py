@@ -1420,20 +1420,28 @@ class MeasurementRecordTest(unittest.TestCase):
     def test_the_pages_asked_for_while_it_held_requests_are_the_ones_judged(self):
         # #898: shaped like the recorded runs. The link's page came before the hold; 1.77.4 let two of the new tabs out.
         def asked(at: float, leaked: bool = False) -> dict:
-            return {"asked": at, "leaked": leaked}
+            return {"asked": at, "leaked": leaked, "leaked_at": at + 0.5 if leaked else None}
 
         def button(icon: str, latest: float, start: int = 1) -> dict:
-            return {"icon": icon, "at": [None, latest], "start": start}
+            return {"icon": icon, "at": [round(latest - 0.1, 2), latest], "start": start}
 
         held = first_start_record.asked_while_held
         trace = [button("none", 1.6, 0), button("loading", 2.4), button("own", 7.1), button("loading", 9.0)]
         probes = [asked(2.3, True), asked(2.4, True), asked(5.0), asked(8.0)]
         record = {"ublock_trace": trace, "first_page": asked(0.0, True), "probes": probes}
         self.assertEqual(held(record), probes[1:], "from the first loading icon, not the one of a later reload")
-        # After a new start of the add-on, what was asked for between the two starts was held by neither.
-        self.assertEqual(held({**record, "ublock_trace": [*trace, button("loading", 7.5, 2)]}), [probes[3]])
-        for unread in (None, {"unreadable": "x"}, [button("none", 1.6, 0), button("own", 3.0)]):
-            self.assertEqual(held({**record, "ublock_trace": unread}), [], unread)
+        # A new start of the add-on hides nothing of the one before (CodeRabbit on #1594). What was asked for between
+        # its background's end and the next one's loading icon was held by neither.
+        again = [*trace[:3], button("none", 7.2, 2), button("loading", 8.1, 2)]
+        late = [*probes, asked(8.2, True)]
+        self.assertEqual(held({**record, "ublock_trace": again, "probes": late}), [*probes[1:3], late[4]])
+        # Asked for in the first start and let go after it was gone: no hold of uBlock Origin let it out.
+        crossing = {"asked": 6.9, "leaked": True, "leaked_at": 7.4}
+        self.assertEqual(held({**record, "ublock_trace": again, "probes": [*probes[1:3], crossing]}), probes[1:3])
+        self.assertEqual(held({**record, "ublock_trace": [trace[0], button("own", 3.0)]}), [], "no loading icon seen")
+        for unread in (None, {"unreadable": "x"}, [], [button("none", 1.6, 0), button("unreadable", 2.0)]):
+            with self.assertRaisesRegex(AssertionError, "could not measure", msg=str(unread)):
+                held({**record, "ublock_trace": unread})
 
     def names(self) -> list[str]:
         return sorted(p.name for p in self.dir.iterdir())
@@ -1486,7 +1494,8 @@ class MeasurementRecordTest(unittest.TestCase):
         self.assertIn("raise AssertionError(", started.split("error = startup_error(sample)")[1])
         self.assertIn('installed = self.record.get("ublock_active_at")', method("wait_for_the_filter"))
         finish = method("finish")
-        self.assertIn('held = [e for e in asked_while_held(r) if e["leaked"]]\n', finish)
+        self.assertIn("asked_held = asked_while_held(r)\n", finish)
+        self.assertIn('held = [e for e in asked_held if e["leaked"]]\n', finish)
         self.assertIn("self.assertEqual(held, [], ", finish)
         # The page given on the command line: its wait covers the longest hold measured (a control image at 31.0 s).
         held = int(re.search(r"\nHELD = (\d+)\n", source).group(1))
