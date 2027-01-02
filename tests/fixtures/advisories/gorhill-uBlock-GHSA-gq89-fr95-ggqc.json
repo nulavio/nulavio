@@ -1,0 +1,56 @@
+[
+  {
+    "ghsa_id": "GHSA-gq89-fr95-ggqc",
+    "cve_id": null,
+    "url": "https://api.github.com/repos/gorhill/uBlock/security-advisories/GHSA-gq89-fr95-ggqc",
+    "html_url": "https://github.com/gorhill/uBlock/security/advisories/GHSA-gq89-fr95-ggqc",
+    "summary": "Logger channel lets a page send content-script messages (uBO); picker scopes filters by document.baseURI (uBO Lite)",
+    "description": "(trimmed in the fixture)",
+    "severity": "medium",
+    "identifiers": [
+      {
+        "value": "GHSA-gq89-fr95-ggqc",
+        "type": "GHSA"
+      }
+    ],
+    "state": "published",
+    "created_at": null,
+    "updated_at": "2026-12-23T16:36:13Z",
+    "published_at": "2026-12-23T16:36:13Z",
+    "closed_at": null,
+    "withdrawn_at": null,
+    "submission": null,
+    "vulnerabilities": [
+      {
+        "package": {
+          "ecosystem": "",
+          "name": "uBlock Origin"
+        },
+        "vulnerable_version_range": "1.77.4",
+        "patched_versions": "1.78.0",
+        "vulnerable_functions": []
+      }
+    ],
+    "cvss_severities": {
+      "cvss_v3": {
+        "vector_string": null,
+        "score": null
+      },
+      "cvss_v4": {
+        "vector_string": null,
+        "score": null
+      }
+    },
+    "cwes": [],
+    "cwe_ids": [],
+    "credits": [],
+    "collaborating_users": null,
+    "collaborating_teams": null,
+    "private_fork": null,
+    "comments": 1,
+    "cvss": {
+      "vector_string": null,
+      "score": null
+    }
+  }
+]
