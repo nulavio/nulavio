@@ -27,9 +27,27 @@ Urgency: <urgent | standard> (<reasons>). Source SHA-256 <digest> (Mozilla's sig
 **Nulavio fixes**: <none, or the table above>.
 ```
 
-## Unreleased (on `main`, after 162.0.1-0.1)
+## Unreleased (on `main`, after 162.0.2-0.1)
 
-- **Firefox 162.0.2** ([#1588](https://github.com/nulavio/nulavio/issues/1588)), released by Mozilla on 2026-12-21 at 13:58:46 UTC. Standard urgency: Mozilla published no advisory for it, only fixes for crashes, blank pages and text. The 72-hour deadline, 2026-12-24 13:58:46 UTC, was **missed**: the watch opened the issue, and work on it began on 2027-01-01 at about 23:20 UTC. Source SHA-256 `179f6e2001555ac363f766f7cd1d846799e134b45f27edf870491ad776fd33e9`, from Mozilla's signed SHA256SUMS; all 17 patches apply unchanged. The pre-check build passed the networking check and the unit suite; its integration suite found the wrong line on the new tab of a new profile (#1601, below).
+## Nulavio 162.0.2-0.1 (Firefox 162.0.2), published 2027-01-02
+
+The engine update ([release](https://github.com/nulavio/nulavio/releases/tag/v162.0.2-0.1), [run 53274458738](https://github.com/nulavio/nulavio/actions/runs/53274458738)), built from `main` at `647b4810`, with Nulavio Companion 0.2.4. It was published 284.6 h after Mozilla's release of 162.0.2: the 72-hour deadline was missed by 212.6 h.
+
+- **The engine pin** (#1604, landed as `9b3a1390`): all 17 patches applied with no change to the series. The `networking-check` workflow made its own reading on `9b3a1390` ([run 53264304606](https://github.com/nulavio/nulavio/actions/runs/53264304606)), and the release run found that reading attested for its build before signing.
+- **Why the deadline was missed:** the `upstream` workflow opened #1588 before Mozilla's release and alerted at +8.3 h and, with the deadline passed, at +78.3 h. Nobody picked it up until 2027-01-01 at about 23:26 UTC (+273.5 h). It was response time, not fork or rebase cost. Mozilla published no advisory for 162.0.2, so it is not one of the security releases that ADR 0001's [reversal criterion 2](../adr/0001-engine-selection.md#reversal-criteria) counts.
+- **From the start of work to publication (11.1 h):** expired advisory exceptions and old extension pins kept a required check failing, so #1594 landed first (2027-01-02 00:37 UTC). The pin landed at 07:08 UTC. The first release run ([53265763379](https://github.com/nulavio/nulavio/actions/runs/53265763379)) stopped in the integration suite with 2 of 837 tests failing, and nothing was signed: one test expected an address that the newer uBlock Origin cleans (#1605), the other found a rare gap in the link menu that earlier versions have too (#1606, fixed on `main` after this release). The second run passed.
+- **The maintainer's exception:** the maintainer authorized the agent in chat on 2027-01-01, for this release only, to dispatch `release.yml`, give the `release` environment's approval and publish the draft, an exception to `scripts/release/AGENTS.md` recorded in the approval comment and on #1588. Before publishing, the agent checked `SHA256SUMS.asc` against the pinned key (`298A 9093 … 8DB1`), every asset against `SHA256SUMS`, the signatures of the RPM and the Companion, and the provenance of the packages.
+
+**Upstream**: Firefox 162.0.2, released by Mozilla 2026-12-21 13:58:46 UTC (no advisory). Urgency: standard (fixes for crashes, blank pages and text). Source SHA-256 `179f6e2001555ac363f766f7cd1d846799e134b45f27edf870491ad776fd33e9` (Mozilla's signed SHA256SUMS, primary `14F26682D0916CDD81E37B6D61B7B526D98F0353`, subkey `827E658608679618CD349F93678E455D76767AA3`). [Mozilla release notes](https://www.firefox.com/en-US/firefox/162.0.2/releasenotes/), [upstream tracking and timing](https://github.com/nulavio/nulavio/issues/1588).
+
+**Timing**
+
+| Mozilla's release | Detected | Ready to sign | Published | Target | Deadline |
+|---|---|---|---|---|---|
+| 162.0.2: 2026-12-21 13:58:46 UTC | staged, by the `upstream` workflow, −1.6 h (#1588 opened 2026-12-21 12:23 UTC); published seen +8.3 h; picked up +273.5 h (2027-01-01 about 23:26 UTC) | 2027-01-02 10:16 UTC, +284.3 h (release run built, tested and packaged) | 2027-01-02 10:31:59 UTC, +284.6 h | 72 h: missed by 212.6 h | 72 h: missed by 212.6 h |
+
+**Nulavio fixes**:
+
 - **Extensions pinned on 2027-01-01**: uBlock Origin 1.78.2, Proton Pass 1.46.0, KeePassXC-Browser 1.10.5.1, Bitwarden 2026.11.3 and 1Password 8.12.51.4. uBlock Origin 1.78.0 fixed a published weakness (GHSA-gq89-fr95-ggqc); the previous pin, 1.77.4, had it. A profile that already has uBlock Origin gets the fix from addons.mozilla.org's own updates.
 - **First seconds of a new profile** ([R91](residual-risks.md)): uBlock Origin 1.78 filters the requests it holds while it loads its lists, where 1.77.4 let some out unfiltered. A link from another app that starts the browser on a new profile is still requested before uBlock Origin runs.
 - **The new tab of a new profile** ([#1601](https://github.com/nulavio/nulavio/issues/1601)): its content-filter line could keep saying that no filter was installed while uBlock Origin was running, until the tab was opened again. It now says that the filter is loading, then that it is active. Only the line was wrong: uBlock Origin was installed and filtering.
