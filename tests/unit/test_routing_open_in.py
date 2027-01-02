@@ -1740,6 +1740,21 @@ const out = {};
   out.replaced = { item, calls: woken.calls, children: children() };
 }
 
+// A woken page builds the menu again, and the one it kept stays whole while the profiles are read: a menu opened
+// meanwhile still has the item.
+{
+  menus.clear();
+  const built = life([listed(work)], new Map());
+  await built.fire();
+  await built.answer();
+  const woken = life([listed(bank)], new Map());
+  await woken.fire();
+  const waiting = woken.pending();
+  const during = children().map(id => menus.get(id).title);
+  await woken.answer();
+  out.reading = { waiting, during, after: children().map(id => menus.get(id).title) };
+}
+
 // Items named by an older Shell (by id only, or by build and id) are never sent by id alone.
 {
   const woken = life([listed(work)], new Map([[1, "/profiles/here"], [2, "/profiles/work"]]));
@@ -1779,6 +1794,11 @@ class LinkMenuDriverTest(unittest.TestCase):
         self.assertEqual(overlap["titles"], ["Work"], overlap)
         self.assertEqual(overlap["children"], ["nulavio-open-link-in:2:%2Fprofiles%2Fwork"], overlap)
         self.assertEqual(overlap["parents"], 1, overlap)
+
+    def test_the_menu_stays_whole_while_the_profiles_are_read(self):
+        # Each wake of the event page builds the menu again; removed before list() answered, a link menu opened in
+        # between had no item (162.0.2's first release run, test_routing test_14d).
+        self.assertEqual(self.menu["reading"], {"waiting": 1, "during": ["Work"], "after": ["Bank"]})
 
     def test_a_click_that_wakes_a_fresh_page_still_sends(self):
         woken = self.menu["woken"]
