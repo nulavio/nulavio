@@ -406,7 +406,8 @@ class Privacy {
    * uBlock Origin's own state, as the add-on manager reports it, and `ready`: whether it filters yet (filterReady),
    * or null when its toolbar button cannot be read (the engine's browserAction API is not there), and `private`:
    * whether it runs in private windows too, and by whose choice (ublockPrivate), and `privateByPolicy`: whether the
-   * build's policy grants it that, also before it is installed (ublockPrivateByPolicy).
+   * build's policy grants it that, also before it is installed (ublockPrivateByPolicy), and `version`, known before
+   * the add-on manager can describe an extension that is still starting (#1601).
    */
   filter() {
     const policy = WebExtensionPolicy.getByID(UBLOCK);
@@ -417,6 +418,7 @@ class Privacy {
       ready: active ? ublockReady(policy) : false,
       private: active ? ublockPrivate(policy) : false,
       privateByPolicy: ublockPrivateByPolicy(),
+      version: policy?.extension?.version ?? null,
     };
   }
 

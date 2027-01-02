@@ -59,7 +59,7 @@ const { NulavioPrivacy } = await import(process.argv[1]);
 for (const [name, state] of Object.entries(cases)) {
   now = state;
   const filter = NulavioPrivacy.filter();
-  out[name] = { private: filter.private, by_policy: filter.privateByPolicy };
+  out[name] = { private: filter.private, by_policy: filter.privateByPolicy, version: filter.version };
 }
 console.log(JSON.stringify(out));
 """
@@ -142,13 +142,17 @@ let current;
 const answer = () => { let done; const promise = new Promise(r => (done = r)); pending.push(done); return promise; };
 const extension = () => { current = answer(); return current.then(a => a.ublock); };
 // NulavioPrivacy.filter() as the page reads it: whether it filters yet, and whether it runs in private windows (#1275).
-const filtering = () => current.then(a => ({ ready: a.ready, private: a.private ?? null, privateByPolicy: a.byPolicy === true }));
+const filtering = () => current.then(a => ({ ready: a.ready, private: a.private ?? null, privateByPolicy: a.byPolicy === true,
+  running: a.running ?? null }));
+// The readings the page asks to do again later: counted, never run.
+let rereads = 0;
 // start() is what firstRun() does with NulavioPrivacy.firstRun()'s answer, stage() what its show() does (#1369).
 const page = new Function("document", "t", "extension", "filtering", "setTimeout", "UBLOCK_ID", "browser",
   `${code}\nreturn { show, readFilter, summarise, notePrivate, seePrivate, factsRead: () => { factsRead = true; },
     start: (untold, active) => { privateUntold = untold; firstRunHere = active; notePrivate(); },
     stage: step => { firstRunHere = Boolean(step); notePrivate(); }, seenOn: () => privateSeenOn };`)(
-  document, (key, args = []) => [key, ...args].join(" "), extension, filtering, () => 1, "uBlock0@raymondhill.net", browser);
+  document, (key, args = []) => [key, ...args].join(" "), extension, filtering, () => ++rereads,
+  "uBlock0@raymondhill.net", browser);
 const ublock = { enabled: true, version: "1.77.4" };
 const settle = () => new Promise(r => setTimeout(r, 0));
 const state = () => ({ line: rows.filter.textContent, said: byId["filter-now"].textContent, copy: copy.textContent,
@@ -250,6 +254,32 @@ reading = page.readFilter(true); // management.onInstalled, then it filters
 pending.shift()({ ublock, ready: true, private: "policy" });
 await reading;
 out.again = state();
+console.log(JSON.stringify(out));
+"""
+)
+# uBlock Origin is installed by the policy while the page is open: when the install's event comes, the add-on manager
+# cannot describe it yet (management.get() fails while the extension reads its manifest), and no event follows (#1601).
+STARTING = (
+    SETUP
+    + r"""
+const running = { enabled: true, version: "1.77.4" };
+let reading = page.readFilter();
+pending.shift()({ ublock: null, ready: null });
+await reading;
+out.starting_before = { ...state(), rereads };
+reading = page.readFilter(true); // management.onInstalled
+pending.shift()({ ublock: null, ready: false, private: "policy", running });
+await reading;
+out.starting = { ...state(), rereads };
+reading = page.readFilter(); // the reading a second later
+pending.shift()({ ublock, ready: true, private: "policy", running });
+await reading;
+out.started = { ...state(), rereads };
+// Nothing can describe it and the engine says it filters: still not "active" before the add-on manager's word.
+reading = page.readFilter(true);
+pending.shift()({ ublock: null, ready: true, private: "policy", running });
+await reading;
+out.undescribed = { ...state(), rereads };
 console.log(JSON.stringify(out));
 """
 )
@@ -716,7 +746,10 @@ class FilterPrivateWindowsTest(unittest.TestCase):
         cases = {
             "not_installed": {"policy": None, "settings": None},
             "off": {"policy": {"active": False, "privateBrowsingAllowed": True}, "settings": {"private_browsing": True}},
-            "by_policy": {"policy": active, "settings": {"installation_mode": "normal_installed", "private_browsing": True}},
+            "by_policy": {
+                "policy": {**active, "extension": {"version": "1.78.2"}},
+                "settings": {"installation_mode": "normal_installed", "private_browsing": True},
+            },
             "by_hand": {"policy": active, "settings": {"installation_mode": "normal_installed"}},
             "by_hand_no_policies": {"policy": active, "settings": None},
             "not_allowed": {"policy": {"active": True, "privateBrowsingAllowed": False}, "settings": {"private_browsing": False}},
@@ -730,6 +763,12 @@ class FilterPrivateWindowsTest(unittest.TestCase):
         read = json.loads(done.stdout)
         cls.private = {name: value["private"] for name, value in read.items()}
         cls.by_policy = {name: value.get("by_policy") for name, value in read.items()}
+        cls.version = {name: value["version"] for name, value in read.items()}
+
+    def test_its_version_is_the_running_extensions_own(self):
+        # #1601: what the new tab says while the add-on manager cannot describe it yet.
+        self.assertEqual(self.version["by_policy"], "1.78.2")
+        self.assertIsNone(self.version["not_installed"])
 
     def test_granted_by_the_policy_is_told_apart_from_allowed_by_hand(self):
         self.assertEqual(self.private["by_policy"], "policy")
@@ -758,11 +797,22 @@ class FilterLineBehaviourTest(unittest.TestCase):
     def setUpClass(cls):
         newtab = (SHELL / "newtab" / "newtab.js").read_text(encoding="utf-8")
         cls.out = {}
-        scripts = (PAGE, EARLY, EVENT, EVENT_FIRST, NO_ROW, LATE, DRAWN, NO_POLICY, STARTUP)
+        scripts = (PAGE, EARLY, EVENT, STARTING, EVENT_FIRST, NO_ROW, LATE, DRAWN, NO_POLICY, STARTUP)
         for script in (*scripts, LEFT_EARLY, TOLD_IN_WELCOME, TOLD_BEFORE, BACKGROUND):  # the last four: #1369
             done = subprocess.run(["node", "--input-type=module", "-e", script, newtab],
                                   capture_output=True, text=True, timeout=60, check=True)  # fmt: skip
             cls.out.update(json.loads(done.stdout))
+
+    def test_an_install_the_add_on_manager_cannot_describe_yet_is_read_again(self):
+        # #1601: without this the welcome of a new profile said "no filter installed" until the page was loaded again.
+        before, starting, started = (self.out[name] for name in ("starting_before", "starting", "started"))
+        self.assertEqual((before["line"], before["rereads"]), ("filterMissing", 0))
+        self.assertEqual(starting["line"], "filterLoading 1.77.4")
+        self.assertEqual(starting["rereads"], 1, "nothing reads the line again, and no event follows the install's")
+        self.assertTrue(starting["note_hidden"])
+        self.assertEqual(started["line"], "filterActive 1.77.4")
+        self.assertFalse(started["note_hidden"])
+        self.assertEqual(self.out["undescribed"]["line"], "filterLoading 1.77.4")
 
     def test_the_first_reading_is_not_announced(self):
         first = self.out["first"]
