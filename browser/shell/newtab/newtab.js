@@ -70,8 +70,8 @@ async function filtering() {
 }
 
 /* The content filter's line. On a new profile's first start uBlock Origin is active seconds before it filters:
-   until its lists are in memory the requests it holds are let through unfiltered (R91), so it is "loading its
-   lists", not "active", and the line is read again each second until it filters. */
+   until its lists are in memory it only holds requests back (and up to 1.77.4 let them through unfiltered, R91), so
+   it is "loading its lists", not "active", and the line is read again each second until it filters. */
 let filterAgain = 0;
 function showFilter(ublock, ready) {
   if (!ublock) show("filter", t("filterMissing"), "warn");

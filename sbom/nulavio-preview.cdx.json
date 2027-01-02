@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:eee4ce10-3b3f-5057-a725-ce3a7ab13960",
+  "serialNumber": "urn:uuid:b77b8257-8562-5532-ad0a-d5e63ddab007",
   "version": 1,
   "metadata": {
     "component": {
@@ -72,18 +72,18 @@
       "type": "library",
       "bom-ref": "xpi:uBlock0@raymondhill.net",
       "name": "uBlock Origin",
-      "version": "1.77.4",
+      "version": "1.78.2",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "5ffd52b863d5a02a639423e90252f7a7f8866c5599e360970f4d1f69dfc4b74a"
+          "content": "8e2ab7a53250b3543318fe5bf98c5017333296b5d24d6070add67142818d10fe"
         }
       ],
       "scope": "required",
       "externalReferences": [
         {
           "type": "distribution",
-          "url": "https://addons.mozilla.org/firefox/downloads/file/5316374/ublock_origin-1.77.4.xpi"
+          "url": "https://addons.mozilla.org/firefox/downloads/file/5456990/ublock_origin-1.78.2.xpi"
         },
         {
           "type": "website",
@@ -97,11 +97,11 @@
         },
         {
           "name": "nulavio:redistributed",
-          "value": "assets/assets.json (sha256 e994253fe9987f987149bec99bf366e1e3636f166e6acf444bfe0702fc15cfcc) in distribution/policies.json"
+          "value": "assets/assets.json (sha256 47dd52747e9da4a2a50d607b21891e934a968162867bab8b41e17006c37397cc) in distribution/policies.json"
         }
       ],
-      "purl": "pkg:generic/addons.mozilla.org/ublock-origin@1.77.4",
-      "cpe": "cpe:2.3:a:ublockorigin:ublock_origin:1.77.4:*:*:*:*:*:*:*",
+      "purl": "pkg:generic/addons.mozilla.org/ublock-origin@1.78.2",
+      "cpe": "cpe:2.3:a:ublockorigin:ublock_origin:1.78.2:*:*:*:*:*:*:*",
       "licenses": [
         {
           "license": {
@@ -114,18 +114,18 @@
       "type": "library",
       "bom-ref": "xpi:78272b6fa58f4a1abaac99321d503a20@proton.me",
       "name": "Proton Pass",
-      "version": "1.44.0",
+      "version": "1.46.0",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "f53440bff8e754c1be060e1a015a0f4df62a4669917564fe09c7e3709fe41c60"
+          "content": "7fa431629d8ca37227179f692ec9f9208943ae1eace29ca90f1075d8f0aeb409"
         }
       ],
       "scope": "optional",
       "externalReferences": [
         {
           "type": "distribution",
-          "url": "https://addons.mozilla.org/firefox/downloads/file/5271799/proton_pass-1.44.0.xpi"
+          "url": "https://addons.mozilla.org/firefox/downloads/file/5426167/proton_pass-1.46.0.xpi"
         },
         {
           "type": "website",
@@ -138,7 +138,7 @@
           "value": "credential-provider"
         }
       ],
-      "purl": "pkg:generic/addons.mozilla.org/proton-pass@1.44.0",
+      "purl": "pkg:generic/addons.mozilla.org/proton-pass@1.46.0",
       "licenses": [
         {
           "license": {
@@ -151,18 +151,18 @@
       "type": "library",
       "bom-ref": "xpi:keepassxc-browser@keepassxc.org",
       "name": "KeePassXC-Browser",
-      "version": "1.10.4.1",
+      "version": "1.10.5.1",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "ae41157a3f017b0773abba2097d5b0056241631d0a38ad36d68d0b24b1a409c1"
+          "content": "a75986b38f3872d237d88f49a12495226cdeccd1afe19211676d09857809ecbb"
         }
       ],
       "scope": "optional",
       "externalReferences": [
         {
           "type": "distribution",
-          "url": "https://addons.mozilla.org/firefox/downloads/file/5078406/keepassxc_browser-1.10.4.1.xpi"
+          "url": "https://addons.mozilla.org/firefox/downloads/file/5444121/keepassxc_browser-1.10.5.1.xpi"
         },
         {
           "type": "website",
@@ -175,8 +175,8 @@
           "value": "credential-provider"
         }
       ],
-      "purl": "pkg:generic/addons.mozilla.org/keepassxc-browser@1.10.4.1",
-      "cpe": "cpe:2.3:a:keepassxc:keepassxc-browser:1.10.4.1:*:*:*:*:*:*:*",
+      "purl": "pkg:generic/addons.mozilla.org/keepassxc-browser@1.10.5.1",
+      "cpe": "cpe:2.3:a:keepassxc:keepassxc-browser:1.10.5.1:*:*:*:*:*:*:*",
       "licenses": [
         {
           "license": {
@@ -189,18 +189,18 @@
       "type": "library",
       "bom-ref": "xpi:{446900e4-71c2-419f-a6a7-df9c091e268b}",
       "name": "Bitwarden Password Manager",
-      "version": "2026.11.0",
+      "version": "2026.11.3",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "607d6433d9de151a4c51135ad9e70882460d0e0493a9b585f15a9848d5f10b97"
+          "content": "a0dd86d3aaac4ac187ca7a28d79b4afa07768a8a0ef5dc0c2be2dd26cbccada0"
         }
       ],
       "scope": "optional",
       "externalReferences": [
         {
           "type": "distribution",
-          "url": "https://addons.mozilla.org/firefox/downloads/file/5278513/bitwarden_password_manager-2026.11.0.xpi"
+          "url": "https://addons.mozilla.org/firefox/downloads/file/5492877/bitwarden_password_manager-2026.11.3.xpi"
         },
         {
           "type": "website",
@@ -213,8 +213,8 @@
           "value": "credential-provider"
         }
       ],
-      "purl": "pkg:generic/addons.mozilla.org/bitwarden@2026.11.0",
-      "cpe": "cpe:2.3:a:bitwarden:bitwarden:2026.11.0:*:*:*:browser:*:*:*",
+      "purl": "pkg:generic/addons.mozilla.org/bitwarden@2026.11.3",
+      "cpe": "cpe:2.3:a:bitwarden:bitwarden:2026.11.3:*:*:*:browser:*:*:*",
       "licenses": [
         {
           "license": {
@@ -227,18 +227,18 @@
       "type": "library",
       "bom-ref": "xpi:{d634138d-c276-4fc8-924b-40a0ea21d284}",
       "name": "1Password \u2013 Password Manager",
-      "version": "8.12.46.29",
+      "version": "8.12.51.4",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "c10426d7f091a518ec6c93152409c99a2d44544e487a7884c00c2b36df42c134"
+          "content": "4ebb03f812e265164b699a233666230035a4996da9683b5fc49d19a97647dcdc"
         }
       ],
       "scope": "optional",
       "externalReferences": [
         {
           "type": "distribution",
-          "url": "https://addons.mozilla.org/firefox/downloads/file/5266358/1password_x_password_manager-8.12.46.29.xpi"
+          "url": "https://addons.mozilla.org/firefox/downloads/file/5492900/1password_x_password_manager-8.12.51.4.xpi"
         },
         {
           "type": "website",
@@ -251,7 +251,7 @@
           "value": "credential-provider"
         }
       ],
-      "purl": "pkg:generic/addons.mozilla.org/1password@8.12.46.29",
+      "purl": "pkg:generic/addons.mozilla.org/1password@8.12.51.4",
       "licenses": [
         {
           "license": {

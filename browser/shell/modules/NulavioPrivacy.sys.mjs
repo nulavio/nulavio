@@ -59,11 +59,11 @@ export const PREF_SEEDED = "nulavio.privacy.seeded";
  * engine's ExtensionActions data for every tab): true once it does, false while it does not yet (#898, R91).
  *
  * Its background sets the button's icon to its loading one (`img/icon_*-loading.png`) as soon as it starts, and
- * back to its own icon only when its request listener takes over (vAPI.Net's constructor and setSuspendableListener
- * in js/vapi-background.js of the pinned 1.77.4, called from webRequest.start() in js/traffic.js once its lists are
- * in memory). Before its background has set any icon, the button shows the manifest's: nothing filters yet either.
- * On a new profile's first start the requests it holds meanwhile are released unfiltered (R91), so "active" waits
- * for this.
+ * back to its own icon only when its request listener takes over (js/vapi-toolbar.js and, right after
+ * webRequest.start() once its lists are in memory, js/start.js of the pinned 1.78.2). Before its background has set
+ * any icon, the button shows the manifest's: nothing filters yet either. Meanwhile the pinned version holds a tab's
+ * requests and then filters them; up to 1.77.4 it let those of a new profile's first start go out unfiltered (R91).
+ * Either way it does not filter yet, so "active" waits for this.
  */
 export function filterReady(globals) {
   if (!globals || !Object.hasOwn(globals, "icon")) {
