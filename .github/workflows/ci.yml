@@ -46,7 +46,7 @@ jobs:
       - name: libsodium and gocryptfs for the Vault tests (decisions D1, D2); Pillow for the site's capture tests (#1104)
         run: scripts/ci/apt_install.sh libsodium23 gocryptfs fuse3 python3-pil
       - name: Gradle wrapper JAR is an official Gradle release (Dependabot replaces it on wrapper updates)
-        uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       - name: Companion protocol library (Java; Gradle and dependencies checksum-verified; run again if Maven refuses, #516)
         env:
           NULAVIO_MAVEN_MIRROR: https://maven-central.storage-download.googleapis.com/maven2/ # Google's mirror of Maven Central, asked first; each artifact still checked against the verification metadata (#535)
@@ -145,7 +145,7 @@ jobs:
           # clone; a push or the weekly run skips it and keeps the one-commit checkout. 0 is false here, hence the order.
           fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}
       - name: Gradle wrapper JAR is an official Gradle release (Dependabot replaces it on wrapper updates)
-        uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       - name: App unit tests, lint and release build (Gradle and dependencies checksum-verified, run again if Maven refuses; no signing key in CI)
         env:
           NULAVIO_MAVEN_MIRROR: https://maven-central.storage-download.googleapis.com/maven2/ # Google's mirror of Maven Central, asked first; each artifact still checked against the verification metadata (#535)
