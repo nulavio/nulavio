@@ -122,8 +122,8 @@ class TextFragmentsTest(unittest.TestCase):
             # The engine reads its clean-link lists a moment after start-up; a menu opened before that keeps the
             # clean item disabled for as long as it is open. The wait reads the address the tab loaded: one that
             # navigation stripping emptied of its tracking parameters would never be cleanable (test_clean_links,
-            # #1371). This page's utm_* are not among the parameters Nulavio adds to the navigation list, and test_01
-            # checks that the copied link keeps the address as opened.
+            # #1371). test_01 puts this page's utm_* on the address after it has loaded, and checks that the copied
+            # link keeps them.
             can_clean = (
                 'const stripper = Cc["@mozilla.org/url-query-string-stripper;1"].getService(Ci.nsIURLQueryStringStripper);'
                 "try { return stripper.canStripForShare(gBrowser.selectedBrowser.currentURI); } catch (e) { return false; }"
@@ -148,7 +148,14 @@ class TextFragmentsTest(unittest.TestCase):
         return copied
 
     def test_01_both_items_copy_a_link_with_a_text_directive(self):
-        self.m.navigate(self.page)
+        # Not opened with its utm_*: on a new profile uBlock Origin's list of tracking parameters takes them off a
+        # navigation, and since 1.78 also off one asked for while the lists load (R91). The page puts them on its own
+        # address instead, as a link within the site keeps them (test_clean_links does the same, #1371).
+        self.m.navigate(self.server.url("/highlight?id=7"))
+        self.m.execute("history.replaceState(null, '', arguments[0]);", [self.page])
+        loaded = "return gBrowser.selectedBrowser.currentURI.spec;"
+        harness.wait_until(lambda: self.m.chrome(loaded) == self.page, 10)
+        self.assertEqual(self.m.chrome(loaded), self.page)
         link = self.copy_from_menu("copy")
         print(f"copied: {link}", file=sys.stderr)
         base, _, fragment = link.partition("#")
