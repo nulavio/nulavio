@@ -11,6 +11,88 @@ Update an installed Nulavio with `sudo dnf upgrade nulavio`. Only the latest rel
 
 <!-- releases -->
 
+<!-- release:v162.0.2-0.1 -->
+## [162.0.2-0.1](https://github.com/nulavio/nulavio/releases/tag/v162.0.2-0.1) — 2027-01-02
+
+Nulavio 162.0.2-0.1, built from Firefox 162.0.2 (commit 647b4810619b).
+
+### What's new
+
+The alpha moves to Firefox 162.0.2, which fixes crashing tabs, blank pages and Hebrew and Arabic text. New profiles get uBlock Origin 1.78.2, which fixes a security flaw in the extension.
+
+#### Fixes
+
+- The engine moves to Firefox 162.0.2. Mozilla published no security advisory for this version.
+- Tabs no longer crash on sites with certain SVG text effects, and some sites no longer show a blank page after you follow a link.
+- Hebrew and Arabic text shows its letters in the right order again on X and YouTube. Incoming calls work again in some web phone systems.
+- Deleting many history entries at once in the Library no longer crashes the browser.
+- New profiles install uBlock Origin 1.78.2, which fixes a security flaw in 1.77.4 and holds page requests better while it loads its lists. In existing profiles the extension updates itself.
+- In a new profile, the new tab no longer says that no filter is installed while uBlock Origin is still starting.
+- The Customize panel closes when its link opens Nulavio's Settings.
+- Nulavio Companion 0.2.4 reads the pairing QR code with a newer version of its library, which checks its input better.
+
+In Portuguese and English: https://nulavio.net/novidades/162.0.2-0.1/ and https://nulavio.net/en/whats-new/162.0.2-0.1/
+
+### Features
+
+- release: kms\_setup.sh --check reads the signing account first (#1578) ([c75c445ef6f1](https://github.com/nulavio/nulavio/commit/c75c445ef6f1bb7633679992bb076e65fde7953b))
+
+### Fixes
+
+- shell: the Customize panel closes once its Settings link opens Settings (#1581) ([69e1161e8993](https://github.com/nulavio/nulavio/commit/69e1161e8993dce2305bdd27bab3411d67fef752))
+- brand: validate resolved colours before generating files (#1584) ([156b9541a0a0](https://github.com/nulavio/nulavio/commit/156b9541a0a0c3bf57272a19448882e2699bef21))
+- security: limit local secret scans to HEAD and the index (#1586) ([7dab0f9db675](https://github.com/nulavio/nulavio/commit/7dab0f9db67542c58246c8c99f75a5b70dfc2654))
+- deps: clear the dependency gate: uBlock Origin 1.78.2, four extensions, Gradle build tools (#1594) ([6bdc06a2ea3e](https://github.com/nulavio/nulavio/commit/6bdc06a2ea3ed50088e1446d9f1741306889c9d4))
+- shell: read the content filter again when it is still starting (#1602) ([c4dd0f243d43](https://github.com/nulavio/nulavio/commit/c4dd0f243d430a34c889791f2f3f21976cccc2d5))
+
+### Documentation
+
+- security: 162.0.1-0.1 published 60.4 h after Firefox 162.0.1 (#1574) ([08de2fc6c8cb](https://github.com/nulavio/nulavio/commit/08de2fc6c8cb573ca00974a3096b97ff9d667d6b))
+- site: uBlock Origin's first install checks the hash since 162.0.1-0.1 (#1577) ([a838858cba5b](https://github.com/nulavio/nulavio/commit/a838858cba5b22661a4d061c55264dffda8dcc25))
+- perf: measure the Shell share of the startup gap (#1587) ([b6d7d8a92e77](https://github.com/nulavio/nulavio/commit/b6d7d8a92e774af742ee7924dab617a037ee6955))
+
+### Tests
+
+- site: verify\_live checks the deployed media's type and nosniff (#1580) ([cbb2e1f54cc9](https://github.com/nulavio/nulavio/commit/cbb2e1f54cc9cee9c977074b9bd6c4ae7bb8a7c7))
+- launcher: isolate the temporary profile locale (#1583) ([5b6a475e6422](https://github.com/nulavio/nulavio/commit/5b6a475e6422c0899c3f26999628d1bc2dd96247))
+- chooser: open the unlocked profile after the recovery note (#1585) ([569dca22b105](https://github.com/nulavio/nulavio/commit/569dca22b10514a9299168bd15fb2e4715ca0e5a))
+- chooser: ask for a fork server child only where the engine has one (#1595) ([62ca5800c1da](https://github.com/nulavio/nulavio/commit/62ca5800c1da2e447b656cfb5c6af777a7f5065a))
+- ai: only the approver's thread plays the person in the cancelled-answer test (#1599) ([9cd4eb1e4007](https://github.com/nulavio/nulavio/commit/9cd4eb1e40076732621676b092fce0265652872a))
+- shell: the copied-link test puts the tracking parameters on after the page loads (#1605) ([647b4810619b](https://github.com/nulavio/nulavio/commit/647b4810619bf22ff03ab71dbc41347623d8a3d2))
+
+### Maintenance
+
+- release: record v162.0.1-0.1 (#1573) ([d2440556032e](https://github.com/nulavio/nulavio/commit/d2440556032e12daaa33c648b006552a63e32fa3))
+
+### Build and CI
+
+- deps: ZXing 3.6.0 and Gradle 9.9.4 for the Companion (#1597) ([075cf8d34e63](https://github.com/nulavio/nulavio/commit/075cf8d34e638394529dd89f0fb874b7ed9891e1))
+- deps: January's updates of the actions, Python tools and wrangler (#1600) ([d2c1f282aaa3](https://github.com/nulavio/nulavio/commit/d2c1f282aaa3f3c0d4b7c6d1b046df8fc6ec3c55))
+- engine: prepare the alpha for Firefox 162.0.2 (#1604) ([9b3a13905f36](https://github.com/nulavio/nulavio/commit/9b3a13905f360aa23bdb991d7c0a665fbe1ded1a))
+- deps: raise ws in the site's uploader to 8.23.4 (#1603) ([0ba573bf6dc0](https://github.com/nulavio/nulavio/commit/0ba573bf6dc01d6a4bf93d747474e4a3e03e5a2a))
+
+[Full changelog](https://github.com/nulavio/nulavio/compare/v162.0.1-0.1...647b4810619bf22ff03ab71dbc41347623d8a3d2)
+
+### Install and verify
+
+Install or upgrade on Fedora or Ubuntu: https://nulavio.net/en/download/
+
+On Ubuntu, `nulavio.sources` from the download page has the SHA-256 `f77857a1515bcf9cb07a5e213f0525e36784e1d47bafb700f9d3e158fc537745`.
+
+Nulavio Companion, the Android app for phone unlock: `nulavio-companion-0.2.4.apk`. Its signing certificate's SHA-256 is `d78d255ac7d83cc3e70d946921a5921c76dd92d9b865fcd12893b36d2ae9d3be` (`apksigner verify --print-certs nulavio-companion-0.2.4.apk` prints it).
+
+`SHA256SUMS` lists every release asset except itself and its detached signature, `SHA256SUMS.asc`. First verify the signature with key `298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1` as shown on the download page. Every release asset also has a GitHub build-provenance attestation from the release workflow on `main`. Verify it with both options below.
+
+```sh
+gh attestation verify <file> --repo nulavio/nulavio \
+  --signer-workflow nulavio/nulavio/.github/workflows/release.yml --source-ref refs/heads/main
+```
+
+[Build and test run](https://github.com/nulavio/nulavio/actions/runs/53274458738).
+
+[Security changelog](https://github.com/nulavio/nulavio/blob/main/docs/security/changelog.md) and [published advisories](https://github.com/nulavio/nulavio/security/advisories). Commit categories are not a vulnerability assessment.
+
+
 <!-- release:v162.0.1-0.1 -->
 ## [162.0.1-0.1](https://github.com/nulavio/nulavio/releases/tag/v162.0.1-0.1) — 2026-12-18
 
