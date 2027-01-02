@@ -1,0 +1,32 @@
+{
+  "version": "162.0.2-0.1",
+  "date": "2027-01-02",
+  "channel": "alpha",
+  "firefox": "162.0.2",
+  "pt-BR": {
+    "summary": "A alpha passa ao Firefox 162.0.2, que corrige abas que fechavam sozinhas, páginas em branco e textos em hebraico e árabe. Perfis novos recebem o uBlock Origin 1.78.2, que corrige uma falha de segurança da extensão.",
+    "fixed": [
+      "O motor passa ao Firefox 162.0.2. A Mozilla não publicou avisos de segurança para esta versão.",
+      "Abas não fecham mais sozinhas em sites com certos efeitos de texto em SVG, e alguns sites deixam de mostrar uma página em branco depois de um clique em um link.",
+      "Textos em hebraico e árabe voltam a aparecer com as letras na ordem certa no X e no YouTube. Chamadas recebidas voltam a funcionar em alguns sistemas de telefonia pela web.",
+      "Apagar muitos itens do histórico de uma vez na Biblioteca não fecha mais o navegador.",
+      "Perfis novos instalam o uBlock Origin 1.78.2, que corrige uma falha de segurança da 1.77.4 e segura melhor os pedidos das páginas enquanto carrega as listas. Nos perfis que já existem, a extensão se atualiza sozinha.",
+      "Num perfil novo, a nova aba não diz mais que não há filtro instalado enquanto o uBlock Origin ainda está abrindo.",
+      "O painel Personalizar se fecha quando o link dele abre as Configurações do Nulavio.",
+      "O Nulavio Companion 0.2.4 lê o código QR do pareamento com uma versão mais nova da biblioteca, que confere melhor o que recebe."
+    ]
+  },
+  "en-US": {
+    "summary": "The alpha moves to Firefox 162.0.2, which fixes crashing tabs, blank pages and Hebrew and Arabic text. New profiles get uBlock Origin 1.78.2, which fixes a security flaw in the extension.",
+    "fixed": [
+      "The engine moves to Firefox 162.0.2. Mozilla published no security advisory for this version.",
+      "Tabs no longer crash on sites with certain SVG text effects, and some sites no longer show a blank page after you follow a link.",
+      "Hebrew and Arabic text shows its letters in the right order again on X and YouTube. Incoming calls work again in some web phone systems.",
+      "Deleting many history entries at once in the Library no longer crashes the browser.",
+      "New profiles install uBlock Origin 1.78.2, which fixes a security flaw in 1.77.4 and holds page requests better while it loads its lists. In existing profiles the extension updates itself.",
+      "In a new profile, the new tab no longer says that no filter is installed while uBlock Origin is still starting.",
+      "The Customize panel closes when its link opens Nulavio's Settings.",
+      "Nulavio Companion 0.2.4 reads the pairing QR code with a newer version of its library, which checks its input better."
+    ]
+  }
+}

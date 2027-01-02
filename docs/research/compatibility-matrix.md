@@ -21,6 +21,14 @@ and Ubuntu's `test_1password` popup smoke test. Run `47183774726` skipped engine
 and is outside the count. 1Password login, desktop-app unlock and autofill remain manual.
 [Run and job evidence for #815](https://github.com/nulavio/nulavio/issues/815#issuecomment-7397685621).
 
+**Nulavio 162.0.2 preparation, 2027-01-01.** On the Linux x86-64 Track B
+pre-check build (`20270101232628`), `test_password_extensions.py` passed all
+four popup checks in a disposable profile, with the pins of 2027-01-01:
+1Password 8.12.51.4, Bitwarden 2026.11.3, KeePassXC-Browser 1.10.5.1 and
+Proton Pass 1.46.0. The Shell and the lock were those of `main` at #1601.
+Account sign-in, unlock and autofill remain separate checks.
+[Engine update](https://github.com/nulavio/nulavio/issues/1588).
+
 **Nulavio 162.0.1 preparation, 2026-12-17.** On the Linux x86-64 Track B
 pre-check build (`20261217145901`), `test_password_extensions.py` passed all
 four popup checks in a disposable profile. 1Password 8.12.46.29, Bitwarden
