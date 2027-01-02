@@ -12,8 +12,8 @@ android {
         applicationId = "net.nulavio.companion"
         minSdk = 30 // BiometricPrompt with a CryptoObject and device-credential fallback, per-use Keystore keys
         targetSdk = 37
-        versionCode = 5
-        versionName = "0.2.3"
+        versionCode = 6
+        versionName = "0.2.4"
     }
 
     buildTypes {
@@ -43,6 +43,12 @@ android {
         lintConfig = file("lint.xml") // Android lint's security checks are errors (CI runs :app:lintDebug)
         checkDependencies = true // also check nv1, the protocol library this APK ships
     }
+}
+
+// There is no Kotlin source here. This keeps the kotlin-stdlib that AndroidX brings into the APK at its
+// own version, instead of following the Kotlin plugin of the build (../build.gradle.kts).
+kotlin {
+    coreLibrariesVersion = "2.2.10"
 }
 
 dependencies {

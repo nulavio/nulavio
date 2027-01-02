@@ -1,10 +1,10 @@
 """The new tab's content-filter line on a new profile's first start (#898, R91).
 
-uBlock Origin is active seconds before it filters: on the first start the requests it holds while it loads its lists
-are let through unfiltered when it releases them (docs/security/residual-risks.md, R91). The Shell tells the two apart
-by uBlock Origin's own toolbar button, whose icon is its loading one until its request listener takes over
-(NulavioPrivacy.filterReady). Here that reading runs under Node on the engine's data shapes, and the new tab's words are
-read from the sources; tests/integration/test_first_start_filter.py checks the line on a real first start.
+uBlock Origin is active seconds before it filters: on the first start it only holds requests while it loads its lists
+(and up to 1.77.4 let them through unfiltered when it released them: docs/security/residual-risks.md, R91). The Shell
+tells the two apart by uBlock Origin's own toolbar button, whose icon is its loading one until its request listener
+takes over (NulavioPrivacy.filterReady). Here that reading runs under Node on the engine's data shapes, and the new
+tab's words are read from the sources; tests/integration/test_first_start_filter.py checks the line on a real first start.
 """
 
 from __future__ import annotations
@@ -1417,6 +1417,36 @@ class MeasurementRecordTest(unittest.TestCase):
         for sample in ({"active": False, "installs": []}, {"active": None, "installs": []}, {"error": "x"}, None):
             self.assertIsNone(at(sample, 1.84), sample)
 
+    def test_the_pages_asked_for_while_it_held_requests_are_the_ones_judged(self):
+        # #898: shaped like the recorded runs. The link's page came before the hold; 1.77.4 let two of the new tabs out.
+        def asked(at: float, leaked: bool = False) -> dict:
+            return {"asked": at, "leaked": leaked, "leaked_at": at + 0.5 if leaked else None}
+
+        def button(icon: str, latest: float, start: int = 1) -> dict:
+            return {"icon": icon, "at": [round(latest - 0.1, 2), latest], "start": start}
+
+        held = first_start_record.asked_while_held
+        trace = [button("none", 1.6, 0), button("loading", 2.4), button("own", 7.1), button("loading", 9.0)]
+        probes = [asked(2.3, True), asked(2.4, True), asked(5.0), asked(8.0)]
+        record = {"ublock_trace": trace, "first_page": asked(0.0, True), "probes": probes}
+        self.assertEqual(held(record), probes[1:], "from the first loading icon, not the one of a later reload")
+        # A new start of the add-on hides nothing of the one before (CodeRabbit on #1594). What was asked for between
+        # its background's end and the next one's loading icon was held by neither.
+        again = [*trace[:3], button("none", 7.2, 2), button("loading", 8.1, 2)]
+        late = [*probes, asked(8.2, True)]
+        self.assertEqual(held({**record, "ublock_trace": again, "probes": late}), [*probes[1:3], late[4]])
+        # Asked for in the first start and let go after it was gone: no hold of uBlock Origin let it out.
+        crossing = {"asked": 6.9, "leaked": True, "leaked_at": 7.4}
+        self.assertEqual(held({**record, "ublock_trace": again, "probes": [*probes[1:3], crossing]}), probes[1:3])
+        # A button read again after it could not be has no earliest moment: the start's first entry says when it began.
+        regained = {"icon": "own", "at": [None, 7.6], "start": 2}
+        unsteady = [*trace[:3], button("own", 7.2, 2), button("unreadable", 7.4, 2), regained]
+        self.assertEqual(held({**record, "ublock_trace": unsteady}), probes[1:3])
+        self.assertEqual(held({**record, "ublock_trace": [trace[0], button("own", 3.0)]}), [], "no loading icon seen")
+        for unread in (None, {"unreadable": "x"}, [], [button("none", 1.6, 0), button("unreadable", 2.0)]):
+            with self.assertRaisesRegex(AssertionError, "could not measure", msg=str(unread)):
+                held({**record, "ublock_trace": unread})
+
     def names(self) -> list[str]:
         return sorted(p.name for p in self.dir.iterdir())
 
@@ -1467,6 +1497,10 @@ class MeasurementRecordTest(unittest.TestCase):
         self.assertIn("error = startup_error(sample)", started)
         self.assertIn("raise AssertionError(", started.split("error = startup_error(sample)")[1])
         self.assertIn('installed = self.record.get("ublock_active_at")', method("wait_for_the_filter"))
+        finish = method("finish")
+        self.assertIn("asked_held = asked_while_held(r)\n", finish)
+        self.assertIn('held = [e for e in asked_held if e["leaked"]]\n', finish)
+        self.assertIn("self.assertEqual(held, [], ", finish)
         # The page given on the command line: its wait covers the longest hold measured (a control image at 31.0 s).
         held = int(re.search(r"\nHELD = (\d+)\n", source).group(1))
         self.assertGreaterEqual(held, 31)
