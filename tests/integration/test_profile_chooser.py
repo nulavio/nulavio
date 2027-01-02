@@ -861,12 +861,19 @@ class ProfileChooserTest(unittest.TestCase):
         )
 
         # #1074 round 2: a fork server's child is retitled to one string, which must start with its own executable's
-        # path for either reader to take it for a child. The fork server is on by default on Linux.
-        self.assertEqual(
-            harness.wait_until(lambda: live_child_readings(retitled_only=True), timeout=10),
-            (False, False),
-            "a live fork server child across both readings",
+        # path for either reader to take it for a child. The fork server is on by default on Linux, except in an
+        # AddressSanitizer build, where the engine's own default is off and no child is retitled (#1593).
+        asan, fork_server = self.call(
+            "const { AppConstants } = ChromeUtils.importESModule('resource://gre/modules/AppConstants.sys.mjs');"
+            "return [AppConstants.ASAN, Services.prefs.getBoolPref('dom.ipc.forkserver.enable', false)];"
         )
+        self.assertEqual(fork_server, not asan, "the fork server is on, except under AddressSanitizer")
+        if fork_server:
+            self.assertEqual(
+                harness.wait_until(lambda: live_child_readings(retitled_only=True), timeout=10),
+                (False, False),
+                "a live fork server child across both readings",
+            )
         other = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)
