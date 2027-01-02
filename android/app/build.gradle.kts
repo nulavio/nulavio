@@ -56,7 +56,7 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // QR scanning with the camera (Apache-2.0), no Google services.
     implementation("com.journeyapps:zxing-android-embedded:4.3.0") { isTransitive = false }
-    implementation("com.google.zxing:core:3.5.4")
+    implementation("com.google.zxing:core:3.6.0")
 }
 
 // The APK's classpath is locked: gradle.lockfile lists every module it resolves, transitive ones

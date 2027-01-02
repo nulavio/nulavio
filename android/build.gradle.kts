@@ -14,7 +14,7 @@ buildscript {
             "org.bouncycastle:bcpkix-jdk18on:1.87",
             "org.bouncycastle:bcprov-jdk18on:1.87",
             "org.jdom:jdom2:2.0.6.1",
-            "org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.21",
+            "org.jetbrains.kotlin:kotlin-gradle-plugin:2.5.0",
         )
     extra["fixedBuildTools"] = fixedBuildTools // for the subprojects block below
     dependencies {
