@@ -63,6 +63,11 @@ updates:
       android:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+    # Named in android/build.gradle.kts only as a floor against an advisory; the version to run is the
+    # Android Gradle plugin's choice. Security updates still come: update-types covers version updates only.
+    ignore:
+      - dependency-name: "org.jetbrains.kotlin:kotlin-gradle-plugin"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
     commit-message:
       prefix: "build"
       include: "scope"
